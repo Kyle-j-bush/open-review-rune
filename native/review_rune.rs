@@ -405,7 +405,12 @@ pub(crate) fn view(app: &App, p: &Pal, ctx: &PanelViewCtx, original: impl FnOnce
             Part::Tool(tool)
                 if !busy || matches!(tool.status, ToolStatus::Running | ToolStatus::Pending) =>
             {
-                Some(tool.title())
+                let title = tool.title();
+                Some(if title.trim().is_empty() {
+                    tool.name.as_str().to_owned()
+                } else {
+                    title
+                })
             }
             _ => None,
         });

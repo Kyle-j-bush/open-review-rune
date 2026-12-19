@@ -6,6 +6,14 @@ A Rust/Rune review surface inside OpenCode Desktop. Open a session, then open **
 - **Git commits** reviews one commit at a time, against its first parent. It reads up to 12 recent first-parent commits from the session's local Git worktree. It never checks out a revision.
 - **Changes** opens OpenCode's original review. No part of the panel calls a model.
 
+## Before and after
+
+The same bundled sample session, rendered in stock OpenCode and the Rust MVP.
+
+| Before: workspace changes | After: selected model turn |
+| --- | --- |
+| [![Stock OpenCode Review](docs/before.png)](docs/before.png) | [![Open Review Rune](docs/after.png)](docs/after.png) |
+
 ## Try it
 
 Install [Rust via rustup](https://rustup.rs/) and the platform's native build tools (Xcode Command Line Tools on macOS). With OpenCode installed, run:
