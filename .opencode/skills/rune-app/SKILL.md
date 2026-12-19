@@ -1,0 +1,36 @@
+---
+name: Rune App
+description: Build, fix or review a standalone native Rust app on Anomaly's Rune framework (layout, input, background data, rune-kit, DiffView, tests, snapshots). Use for any Rune app work in this repo or a new Rune project.
+---
+
+# Rune App
+
+Docs: `docs/rune/` (start at `docs/rune/README.md`). Checked examples: `docs/rune/code/examples/`. Reference app: `app/`.
+
+## Workflow
+
+1. **Pin.** Match the app's Rune rev for every Rune crate. Read APIs from that rev's checkout (`docs/api-index.md` there lists every `El`/`Cx`/`Tx`/`App`/`AppSpec` method with file:line). Never guess an API; grep it.
+2. **Shape.** One `State` struct, a pure and cheap `view(&State, &mut Cx<State>) -> El`. Mutate on the UI thread in callbacks and lifecycle hooks (01).
+3. **Data off the UI thread.** `Latest` for request/response, a thread + `mpsc` + `Waker` for streams. Key every answer to the input that asked for it and drop stale ones (04).
+4. **Build the UI from parts.** `rune-kit` components and the Kit palette first, stable `.key()` on dynamic rows, `role`/`label` on everything interactive (02, 03, 05).
+5. **Scenes.** Add `AppSpec.scenes` with made-up data. Keep scenes off the network and away from user files (01, 06).
+6. **Verify.**
+   - `cargo clippy --all-targets` and `cargo test`. For the docs crate, run `cargo check --examples` and `cargo test --examples`.
+   - State logic tested without a window. Live tests `#[ignore]`d.
+   - Capture each scene: `cargo run -- --scene <name> --snap out.png --size WxH --theme dark --at 1.2 --settle`, then look at the image.
+   - Check one empty, one loading or error, and one populated state (06).
+
+## Rules that bite
+
+| Rule | Why |
+| --- | --- |
+| macOS GPU: `metal-backend` (01) | Built-in shaders work without `metal-wgsl-compiler` |
+| Captures: `tooling`, or `devtools` in debug (01, 06) | `a11y-tree` supplies semantics; `accessibility` adds OS adapters |
+| Headless `--at` is virtual time (06) | It won't wait for live data |
+| Avoid `Latest::debounce` on steady streams (04) | Superseded results drop; use dirty flags and `!is_busy()` |
+| Keep `ClientConfig::timeout` bounded (04) | Default 60 s total; no separate stream idle timeout |
+| Parse heavy data in the worker (04) | `poll` runs on the UI thread |
+| Prefer `.shrink()` under `max_h_frac` alone (02) | `.grow()` starts from zero basis |
+| `DiffState::set_files` resets per-file state (05) | Skip identical reloads; restore the current file by path |
+| Flush writers in `App::on_quit` (01, 04) | Detached threads die with the process |
+| Use one accent (05) | Reserve semantic colors for status |
