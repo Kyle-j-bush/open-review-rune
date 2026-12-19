@@ -1,5 +1,38 @@
 # Open Review Rune
 
+Two ways to review what OpenCode's agents changed, both native Rust/Rune and read-only (no model calls):
+
+1. **Open Review** (`app/`): a standalone app. Start it next to OpenCode; it connects on its own.
+2. **Review panel** (`native/`): a patch that puts a review surface inside OpenCode Desktop.
+
+## Open Review (standalone)
+
+![Open Review](docs/open-review.png)
+
+```sh
+sh review.sh
+```
+
+It reads OpenCode's local service file (`~/.local/state/opencode/service.json`), follows sessions live, and shows:
+
+- **Sessions** grouped by folder. A pulsing dot means an agent is working.
+- **Turns**: click one, Shift-click for a range, **All turns** for everything, or **Uncommitted** for the folder's Git changes.
+- **Changes**: every file with `+`/`−` counts and a **Viewed** box. Viewed files fold away. A changed patch clears its mark.
+- **Diff**: unified or split, word-level highlights, folded unchanged lines.
+
+| Key | Does |
+| --- | --- |
+| `j` `k` | Next / previous file |
+| `n` `p` | Next / previous hunk |
+| `v` | Toggle viewed, jump to next unviewed |
+| `s` | Unified ↔ split |
+| `↑` `↓` | Newer / older turn (`⇧` extends the range) |
+| `u` · `a` · `r` · `?` | Uncommitted · all turns · reload · hide keys |
+
+Made-up data for screenshots: `sh review.sh --scene demo` (also `range`, `offline`). Live check against your running OpenCode: `cd app && cargo test -- --ignored live`. Design rules: [docs/design-system.md](docs/design-system.md).
+
+## Review panel inside OpenCode Desktop
+
 A Rust/Rune review surface inside OpenCode Desktop. Open a session, then open **Review** (`⌃⌘R` on macOS, `Ctrl+Alt+R` elsewhere).
 
 - **Model turns** shows the workspace branch, the agent's latest tool activity, and the file diff for one model turn. Use **Older** and **Newer** to move through recent turns.
