@@ -29,8 +29,34 @@ fi
 
 cd "$source/packages/desktop"
 export OPENCODE_RUNE_BUNDLE_I18N=1
+build() {
+  cargo build --locked --profile dev-fast -p opencode-desktop --no-default-features --features knobs,stories
+}
 if [ "${1:-}" = --build-only ]; then
-  exec cargo build --locked --profile dev-fast -p opencode-desktop --no-default-features --features knobs,stories
+  build
+  exit
+fi
+if [ "${1:-}" = --watch ]; then
+  shift
+  [ "$#" -gt 0 ] || set -- --live
+  build
+  target/dev-fast/opencode-desktop "$@" &
+  app=$!
+  trap 'kill "$app" 2>/dev/null' EXIT
+  trap 'exit 130' INT TERM HUP
+  echo "Watching native/review_rune.rs. Press Ctrl-C to stop."
+  while sleep 1; do
+    cmp -s "$root/native/review_rune.rs" "$module" && continue
+    cp "$root/native/review_rune.rs" "$module"
+    echo "Change found, rebuilding..."
+    if build; then
+      kill "$app" 2>/dev/null && wait "$app" 2>/dev/null || true
+      target/dev-fast/opencode-desktop "$@" &
+      app=$!
+    else
+      echo "Build failed. The last working app is still open."
+    fi
+  done
 fi
 if [ "$#" -eq 0 ]; then
   set -- --live

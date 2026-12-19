@@ -24,6 +24,8 @@ sh run.sh
 
 The script builds a pinned copy of OpenCode Desktop v2.6.4 in `.build/`. The first compile takes several minutes. It runs a development build alongside the installed app. For a fixture run without a model or live session, use `sh run.sh --scene review-collapsed`.
 
+While working on the panel, run `sh run.sh --watch` (or `sh run.sh --watch --scene review-collapsed`). Each time you save `native/review_rune.rs`, it rebuilds and reopens the app, in about 10–25 seconds. If the build fails, the last working window stays open. Press Ctrl-C to stop.
+
 The workspace branch is the branch checked out now; older model turns are OpenCode snapshots. Turn browsing covers up to 12 runs in the loaded transcript. The live diff refreshes at assistant-step boundaries or with **Refresh**, and can include other edits made in the same worktree during the turn.
 
 ## Skills
