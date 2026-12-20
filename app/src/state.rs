@@ -1,17 +1,32 @@
 //! What the app knows and how it reacts: connection, loads, live updates, selection and keys.
 
+use std::rc::Rc;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
 
-use rune::{Key, KeyEvent, Latest, Tx, Waker};
+use rune::{Key, KeyEvent, Latest, Tx, WakeKey, Waker};
 use rune_kit::diff::{DiffMode, DiffState, FileDiff, parse_folded};
 
+use crate::activity::{self, Activity, Kind};
 use crate::client::{self, Endpoint, Event};
 use crate::model::{self, Change, Session, Turn};
 use crate::viewed::{self, Viewed};
 
 /// Live event kinds the app listens for.
-const EVENT_KINDS: &[&str] = &["session.created", "session.deleted", "session.status", "session.idle", "session.step.ended"];
+const EVENT_KINDS: &[&str] = &[
+    "session.created",
+    "session.deleted",
+    "session.moved",
+    "session.status",
+    "session.idle",
+    "session.step.ended",
+    "session.tool.called",
+    "session.tool.success",
+    "session.tool.failed",
+];
+
+/// Wakes `poll` so the elapsed clock and "4m ago" times move on their own.
+const CLOCK_WAKE: WakeKey = WakeKey::new(1);
 
 /// Unchanged lines kept around each change; the rest fold into an expandable row.
 const CONTEXT_LINES: u32 = 3;
@@ -26,6 +41,13 @@ pub enum Conn {
     Searching,
     Live(Endpoint),
     Down(String),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Picker {
+    Project,
+    Session,
+    Turn,
 }
 
 /// What the diff shows: the folder's uncommitted changes, or turns `a..=b` (oldest-first indices).
@@ -48,21 +70,29 @@ pub enum DiffKey {
     Turns { session: String, from: String, to: String },
 }
 
-impl DiffKey {
-    /// Scope for viewed marks.
-    fn scope(&self) -> String {
-        match self {
-            DiffKey::Working { directory, .. } => format!("git:{directory}"),
-            DiffKey::Turns { session, .. } => session.clone(),
-        }
-    }
+/// Which timeline a request is for: user message `from` up to `until` (the next turn's prompt).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ActKey {
+    pub session: String,
+    pub from: String,
+    pub until: Option<String>,
+    pub root: String,
 }
 
 /// A diff ready to show: parsed and marked off the UI thread.
-pub struct Loaded {
+#[derive(Default)]
+struct Loaded<F = Vec<FileDiff>> {
     pub changes: Vec<Change>,
-    pub files: Vec<FileDiff>,
+    pub files: F,
     pub marks: Vec<String>,
+    repo: Option<String>,
+}
+
+// Workers send owned files; the UI and Rune can share them without copying hunks.
+impl Loaded {
+    fn shared(self) -> Loaded<Rc<Vec<FileDiff>>> {
+        Loaded { files: Rc::new(self.files), changes: self.changes, marks: self.marks, repo: self.repo }
+    }
 }
 
 enum Live {
@@ -79,6 +109,7 @@ struct Dirty {
     sessions: bool,
     turns: bool,
     diff: bool,
+    activity: bool,
 }
 
 pub struct State {
@@ -97,16 +128,34 @@ pub struct State {
     /// Each change's viewed mark, computed once per load.
     marks: Vec<String>,
     pub changes_for: Option<DiffKey>,
+    snapshot: Loaded<Rc<Vec<FileDiff>>>,
+    history: Loaded<Rc<Vec<FileDiff>>>,
+    pub edit_pick: Option<usize>,
     pub diff_loading: bool,
     pub diff_error: Option<String>,
     pub diff: DiffState,
     pub viewed: Viewed,
     /// The full key list is open.
     pub keys_open: bool,
+    pub picker: Option<Picker>,
+    pub sidebar: crate::ui::sidebar::Sidebar,
+    pub activity_share: f32,
+    /// The command output panel is open.
+    pub output_open: bool,
+    /// The step whose output shows; `None` follows the latest command.
+    pub run_pick: Option<usize>,
+    /// The selected turns' timeline, once it has loaded for `activity_for`.
+    pub activity: Option<Activity>,
+    pub activity_for: Option<ActKey>,
+    pub activity_error: Option<String>,
+    activity_asked: Option<ActKey>,
+    /// Wall-clock time the view uses for "4m ago" and the elapsed clock, in ms; updated in `poll`.
+    pub now_ms: f64,
     dirty: Dirty,
     sessions_job: Latest<Answer<Vec<Session>>>,
     turns_job: Latest<(String, Answer<Vec<Turn>>)>,
     diff_job: Latest<(DiffKey, Answer<Loaded>)>,
+    activity_job: Latest<(ActKey, Answer<(Activity, Loaded)>)>,
     live: Option<Receiver<Live>>,
 }
 
@@ -125,15 +174,29 @@ impl State {
             changes: Vec::new(),
             marks: Vec::new(),
             changes_for: None,
+            snapshot: Loaded::default(),
+            history: Loaded::default(),
+            edit_pick: None,
             diff_loading: false,
             diff_error: None,
             diff: DiffState::new(Vec::new()),
             viewed,
             keys_open: false,
+            picker: None,
+            sidebar: Default::default(),
+            activity_share: 0.58,
+            output_open: false,
+            run_pick: None,
+            activity: None,
+            activity_for: None,
+            activity_error: None,
+            activity_asked: None,
+            now_ms: wall_clock_ms(),
             dirty: Dirty::default(),
             sessions_job: Latest::default(),
             turns_job: Latest::default(),
             diff_job: Latest::default(),
+            activity_job: Latest::default(),
             live: None,
         }
     }
@@ -143,6 +206,7 @@ impl State {
         self.sessions_job.set_waker(waker.clone());
         self.turns_job.set_waker(waker.clone());
         self.diff_job.set_waker(waker.clone());
+        self.activity_job.set_waker(waker.clone());
         let (tx, rx) = channel();
         self.live = Some(rx);
         spawn_watcher(tx, waker);
@@ -212,19 +276,106 @@ impl State {
             return;
         };
         self.diff_loading = true;
-        self.diff_job.request((ep, key), |(ep, key)| {
-            let changes = match &key {
-                DiffKey::Working { directory, .. } => model::load_working_diff(&ep, directory),
-                DiffKey::Turns { session, from, to } => model::load_turn_diff(&ep, session, from, to),
+        let first = self.turns.first().map(|t| t.id.clone());
+        self.diff_job.request((ep, key, first), |(ep, key, first)| {
+            let loaded = match &key {
+                DiffKey::Working { session, directory } => working(&ep, session, directory, first.as_deref()),
+                DiffKey::Turns { session, from, to } => model::load_turn_diff(&ep, session, from, to)
+                    .map(|changes| prepare(session, changes)),
             };
-            let loaded = changes.map(|changes| prepare(&key, changes));
             (key, loaded)
         });
     }
 
+    /// The timeline the selection asks for. Uncommitted changes follow the latest turn.
+    pub fn act_key(&self) -> Option<ActKey> {
+        let session = self.selected()?;
+        if !self.turns_ready() {
+            return None;
+        }
+        let last = self.turns.len().checked_sub(1)?;
+        let (lo, hi) = match self.source {
+            Source::Turns(a, b) => (a.min(b), a.max(b)),
+            Source::Working => (last, last),
+        };
+        Some(ActKey {
+            session: session.id.clone(),
+            from: self.turns.get(lo)?.id.clone(),
+            until: self.turns.get(hi + 1).map(|t| t.id.clone()),
+            root: session.directory.clone(),
+        })
+    }
+
+    /// The timeline, when it belongs to the current selection.
+    pub fn current_activity(&self) -> Option<&Activity> {
+        let key = self.act_key()?;
+        (self.activity_for.as_ref() == Some(&key)).then_some(self.activity.as_ref()).flatten()
+    }
+
+    fn request_activity(&mut self, key: Option<ActKey>) {
+        self.dirty.activity = false;
+        if key != self.activity_asked {
+            self.run_pick = None;
+            self.edit_pick = None;
+            self.activity = None;
+            self.activity_for = None;
+            self.activity_error = None;
+            self.history = Loaded::default();
+            self.display_changes(None);
+        }
+        self.activity_asked = key.clone();
+        let (Some(ep), Some(key)) = (self.endpoint().cloned(), key) else {
+            self.activity_job.cancel();
+            return;
+        };
+        self.activity_job.request((ep, key), |(ep, key)| {
+            let answer = activity::load_activity(&ep, &key.session, &key.from, key.until.as_deref(), &key.root)
+                .map(|a| prepare_history(&key.session, a));
+            (key, answer)
+        });
+    }
+
+    /// Shows `activity` as if it had just loaded for the current selection (fixtures and tests).
+    pub fn show_activity(&mut self, activity: Activity) {
+        let Some(key) = self.act_key() else { return };
+        self.activity_asked = Some(key.clone());
+        let answer = prepare_history(&key.session, activity);
+        self.apply_activity(key, Ok(answer), None);
+    }
+
+    /// The session is busy and the selection includes its latest turn.
+    pub fn live_now(&self) -> bool {
+        let latest = self.turns.len().checked_sub(1);
+        let on_latest = match self.source {
+            Source::Turns(a, b) => latest == Some(a.max(b)),
+            Source::Working => true,
+        };
+        on_latest && self.selected().is_some_and(|s| s.busy)
+    }
+
+    /// Selecting a command must respect the user's last choice of panel size.
+    pub fn pick_run(&mut self, step: usize) {
+        self.run_pick = Some(step);
+    }
+
+    pub fn pick_edit(&mut self, step: Option<usize>) {
+        self.edit_pick = step.filter(|i| self.edit_pick != Some(*i)
+            && self.current_activity().is_some_and(|a| a.steps.get(*i).is_some()));
+        self.display_changes(None);
+    }
+
+    pub fn using_history(&self) -> bool {
+        self.edit_pick.is_some() || (matches!(self.source, Source::Turns(..)) && self.snapshot.changes.is_empty()
+            && self.changes_for.is_some() && !self.history.changes.is_empty())
+    }
+
+    pub fn working_repo(&self) -> Option<&str> {
+        self.snapshot.repo.as_deref()
+    }
+
     /// Reloads everything (the `r` key, and each time the connection comes up).
     pub fn reload(&mut self) {
-        self.dirty = Dirty { sessions: true, turns: true, diff: true };
+        self.dirty = Dirty { sessions: true, turns: true, diff: true, activity: true };
     }
 
     /// Starts the refreshes events asked for, one at a time per kind.
@@ -238,11 +389,19 @@ impl State {
         if self.dirty.diff && !self.diff_job.is_busy() {
             self.request_diff();
         }
+        let key = self.act_key();
+        if key != self.activity_asked || (self.dirty.activity && !self.activity_job.is_busy()) {
+            self.request_activity(key);
+        }
     }
 
     // ---- selection ----
 
     pub fn select_session(&mut self, id: String) {
+        self.picker = None;
+        if let Some(session) = self.sessions.iter().find(|session| session.id == id) {
+            self.sidebar.expand(&session.directory);
+        }
         if self.session.as_deref() == Some(id.as_str()) {
             return;
         }
@@ -256,6 +415,7 @@ impl State {
     }
 
     fn clear_session(&mut self) {
+        self.picker = None;
         self.session = None;
         self.turns.clear();
         self.turns_for = None;
@@ -263,10 +423,13 @@ impl State {
         self.source = Source::Working;
         self.turns_job.cancel();
         self.clear_changes();
+        self.activity = None;
+        self.activity_for = None;
     }
 
     pub fn select_source(&mut self, source: Source) {
         if self.source == source {
+            self.pick_edit(None);
             return;
         }
         self.source = source;
@@ -290,7 +453,7 @@ impl State {
     }
 
     /// Up/Down walk the turns list (shown newest first). Shift extends the range.
-    fn step_turn(&mut self, newer: bool, extend: bool) {
+    pub fn step_turn(&mut self, newer: bool, extend: bool) {
         let Some(last) = self.turns.len().checked_sub(1) else { return };
         let Source::Turns(_, cursor) = self.source else {
             return self.click_turn(last, false);
@@ -300,6 +463,8 @@ impl State {
     }
 
     fn clear_changes(&mut self) {
+        self.edit_pick = None;
+        self.snapshot = Loaded::default();
         self.changes.clear();
         self.marks.clear();
         self.changes_for = None;
@@ -343,6 +508,14 @@ impl State {
     /// Applies whatever arrived since the last frame. Returns whether anything changed.
     pub fn poll(&mut self, tx: &mut Tx) -> bool {
         let mut changed = self.drain_live();
+        // While the agent works the elapsed clock ticks each second; otherwise "4m" times tick each minute.
+        let step = if self.live_now() { 1_000.0 } else { 60_000.0 };
+        let now = wall_clock_ms();
+        if (now / step).floor() != (self.now_ms / step).floor() {
+            changed = true;
+            self.now_ms = now;
+        }
+        tx.wake_after_key(CLOCK_WAKE, Duration::from_millis((step - now % step).max(1.0) as u64));
         if let Some(answer) = self.sessions_job.take() {
             changed = true;
             self.apply_sessions(answer);
@@ -354,6 +527,10 @@ impl State {
         if let Some((key, answer)) = self.diff_job.take() {
             changed = true;
             self.apply_diff(key, answer, Some(tx));
+        }
+        if let Some((key, answer)) = self.activity_job.take() {
+            changed = true;
+            self.apply_activity(key, answer, Some(tx));
         }
         self.pump();
         changed
@@ -377,10 +554,14 @@ impl State {
     }
 
     fn on_event(&mut self, event: &Event) {
-        self.dirty.sessions = true;
+        // Tool events come often and never change the session list.
+        let tool_event = event.kind.starts_with("session.tool.");
+        self.dirty.sessions |= !tool_event;
         let Some(selected) = self.selected() else { return };
         let event_session = event.session.as_deref();
         let same_session = event_session == Some(selected.id.as_str());
+        let child = event_session.is_some_and(|id| self.current_activity()
+            .is_some_and(|a| a.steps.iter().any(|step| step.child.as_deref() == Some(id))));
         let same_folder = event_session
             .and_then(|id| self.sessions.iter().find(|s| s.id == id))
             .is_some_and(|s| s.directory == selected.directory);
@@ -388,13 +569,36 @@ impl State {
             Source::Working => same_folder,
             Source::Turns(..) => same_session,
         };
-        self.dirty.turns |= same_session;
-        self.dirty.diff |= touches_diff && matches!(event.kind.as_str(), "session.step.ended" | "session.idle");
+        self.dirty.turns |= same_session && !tool_event;
+        self.dirty.activity |= same_session || child;
+        self.dirty.diff |= (touches_diff || child) && matches!(event.kind.as_str(), "session.step.ended" | "session.idle" | "session.moved");
+    }
+
+    fn apply_activity(&mut self, key: ActKey, answer: Answer<(Activity, Loaded)>, tx: Option<&mut Tx>) {
+        if self.act_key().as_ref() != Some(&key) {
+            return;
+        }
+        match answer {
+            Ok((activity, history)) => {
+                if let Some(i) = self.edit_pick
+                    && self.activity.as_ref().and_then(|a| a.steps.get(i)).map(|s| s.start) != activity.steps.get(i).map(|s| s.start)
+                {
+                    self.edit_pick = None;
+                }
+                self.history = history.shared();
+                self.activity = Some(activity);
+                self.activity_for = Some(key);
+                self.activity_error = None;
+                self.display_changes(tx);
+            }
+            Err(e) => self.activity_error = Some(e),
+        }
     }
 
     fn apply_sessions(&mut self, answer: Answer<Vec<Session>>) {
         match answer {
             Ok(sessions) => {
+                let before = self.diff_key();
                 self.sessions = sessions;
                 self.sessions_error = None;
                 if self.selected().is_none() {
@@ -402,6 +606,9 @@ impl State {
                     if let Some(first) = self.sessions.first().map(|s| s.id.clone()) {
                         self.select_session(first);
                     }
+                } else if self.diff_key() != before {
+                    self.clear_changes();
+                    self.request_diff();
                 }
             }
             Err(e) => self.sessions_error = Some(e),
@@ -454,7 +661,7 @@ impl State {
     /// Shows `changes` as if they had just loaded for `key` (fixtures and tests).
     pub fn show_changes(&mut self, key: DiffKey, changes: Vec<Change>) {
         self.changes_for = None;
-        let loaded = prepare(&key, changes);
+        let loaded = prepare(self.session.as_deref().unwrap_or_default(), changes);
         self.apply_diff(key, Ok(loaded), None);
     }
 
@@ -480,17 +687,30 @@ impl State {
             }
         };
         self.diff_error = None;
-        let same_source = self.changes_for.as_ref() == Some(&key);
-        if same_source && loaded.changes == self.changes {
+        self.snapshot = loaded.shared();
+        self.changes_for = Some(key);
+        self.display_changes(tx);
+    }
+
+    fn display_changes(&mut self, tx: Option<&mut Tx>) {
+        let loaded = if self.using_history() { &self.history } else { &self.snapshot };
+        let range = self.edit_pick.and_then(|i| {
+            let steps = &self.activity.as_ref()?.steps;
+            let len = steps.get(i)?.patches.len();
+            let first: usize = steps[..i].iter().map(|s| s.patches.len()).sum();
+            Some(first..first + len)
+        }).unwrap_or(0..loaded.changes.len());
+        if loaded.changes[range.clone()] == self.changes && loaded.marks[range.clone()] == self.marks {
             return; // Nothing new: keep scroll, folds and selection exactly as they are.
         }
-        let current = same_source.then(|| self.changes.get(self.diff.visible_file()).map(|c| c.file.clone())).flatten();
-        let mode = self.diff.mode();
-        self.diff = DiffState::new(loaded.files);
-        self.diff.set_mode(mode);
-        self.changes = loaded.changes;
-        self.marks = loaded.marks;
-        self.changes_for = Some(key);
+        let current = self.changes.get(self.diff.visible_file()).cloned();
+        if range.len() == loaded.files.len() {
+            self.diff.set_shared_files(loaded.files.clone());
+        } else {
+            self.diff.set_files(loaded.files[range.clone()].to_vec());
+        }
+        self.changes = loaded.changes[range.clone()].to_vec();
+        self.marks = loaded.marks[range].to_vec();
         for i in 0..self.changes.len() {
             if self.is_viewed(i) {
                 self.diff.set_collapsed(i, true);
@@ -498,7 +718,7 @@ impl State {
         }
         // A live refresh keeps you on the file you were reading.
         if let (Some(file), Some(tx)) = (current, tx)
-            && let Some(i) = self.changes.iter().position(|c| c.file == file)
+            && let Some(i) = self.changes.iter().position(|c| c == &file).or_else(|| self.changes.iter().position(|c| c.file == file.file))
         {
             self.diff.scroll_to_file(i, tx);
         }
@@ -513,7 +733,11 @@ impl State {
         match &ev.key {
             Key::Up => self.step_turn(true, ev.mods.shift),
             Key::Down => self.step_turn(false, ev.mods.shift),
-            Key::Escape if self.keys_open => self.keys_open = false,
+            Key::Escape if self.keys_open || self.picker.is_some() => {
+                self.keys_open = false;
+                self.picker = None;
+            }
+            Key::Escape if self.edit_pick.is_some() => self.pick_edit(None),
             Key::Text(t) => match t.as_str() {
                 "j" => _ = self.diff.next_file(true, tx),
                 "k" => _ = self.diff.next_file(false, tx),
@@ -527,6 +751,12 @@ impl State {
                 "u" if self.working_available() => self.select_source(Source::Working),
                 "a" => self.select_all_turns(),
                 "r" => self.reload(),
+                "o" => self.output_open = !self.output_open,
+                "t" if self.session.is_some() => self.picker = (self.picker != Some(Picker::Turn)).then_some(Picker::Turn),
+                "b" => self.sidebar.hidden = !self.sidebar.hidden,
+                "d" => self.sidebar.compact = !self.sidebar.compact,
+                "-" => self.activity_share = (self.activity_share - 0.1).max(0.0),
+                "=" => self.activity_share = (self.activity_share + 0.1).min(1.0),
                 "?" => self.keys_open = !self.keys_open,
                 _ => return self.diff.key(ev, tx),
             },
@@ -536,9 +766,12 @@ impl State {
     }
 }
 
+pub fn wall_clock_ms() -> f64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0.0, |d| d.as_millis() as f64)
+}
+
 /// Parses and folds each patch and computes its viewed mark. Runs on a worker thread.
-fn prepare(key: &DiffKey, changes: Vec<Change>) -> Loaded {
-    let scope = key.scope();
+fn prepare(scope: &str, changes: Vec<Change>) -> Loaded {
     let files = changes
         .iter()
         .map(|c| match parse_folded(&c.patch, CONTEXT_LINES).into_iter().next() {
@@ -546,8 +779,35 @@ fn prepare(key: &DiffKey, changes: Vec<Change>) -> Loaded {
             None => FileDiff::between(Some(c.file.clone()), Some(c.file.clone()), "", ""),
         })
         .collect();
-    let marks = changes.iter().map(|c| viewed::mark(&scope, &c.file, &c.patch)).collect();
-    Loaded { changes, files, marks }
+    let marks = changes.iter().map(|c| viewed::mark(scope, &c.file, &c.patch)).collect();
+    Loaded { changes, files, marks, repo: None }
+}
+
+fn prepare_history(session: &str, activity: Activity) -> (Activity, Loaded) {
+    let patches = activity.steps.iter().flat_map(|step| step.patches.iter().cloned()).collect();
+    (activity, prepare(session, patches))
+}
+
+fn git_root(path: &std::path::Path) -> Option<&std::path::Path> {
+    path.ancestors().find(|dir| dir.join(".git").exists())
+}
+
+fn working(ep: &Endpoint, session: &str, directory: &str, first: Option<&str>) -> Answer<Loaded> {
+    let dir = std::path::Path::new(directory);
+    let mut target = directory.to_owned();
+    if git_root(dir).is_none() && let Some(first) = first {
+        let activity = activity::load_activity(ep, session, first, None, directory)?;
+        target = activity.steps.iter().rev()
+            .filter(|s| matches!(s.kind, Kind::Edit | Kind::Agent) && s.status == activity::Status::Done)
+            .flat_map(|s| &s.files)
+            .find_map(|file| {
+                let path = dir.join(file);
+                git_root(path.parent()?)?.to_str().map(str::to_owned)
+            }).ok_or("No Git repository found in this session's edits")?;
+    }
+    let mut loaded = prepare(&format!("git:{target}"), model::load_working_diff(ep, &target)?);
+    loaded.repo = (target != directory).then_some(target);
+    Ok(loaded)
 }
 
 /// Watches for OpenCode until the app quits: finds it, streams its events, and retries when it goes away.
@@ -633,6 +893,18 @@ mod tests {
             status: model::Status::Modified,
             truncated: false,
         }
+    }
+
+    #[test]
+    fn picking_another_command_preserves_output_visibility() {
+        let mut s = with_session();
+        s.output_open = true;
+        s.pick_run(2);
+        assert!(s.output_open);
+        s.output_open = false;
+        s.pick_run(5);
+        assert_eq!(s.run_pick, Some(5));
+        assert!(!s.output_open);
     }
 
     #[test]
@@ -732,11 +1004,98 @@ mod tests {
     }
 
     #[test]
+    fn an_empty_snapshot_uses_each_saved_edit_and_selections_survive_refresh() {
+        for diff_first in [true, false] {
+            let mut s = with_session();
+            s.apply_turns("ses_1", Ok(turns(2)));
+            let key = s.diff_key().unwrap();
+            let mut a = Activity::default();
+            for (i, path) in ["a.rs", "b.rs", "a.rs"].into_iter().enumerate() {
+                let mut step = activity::made_up(Kind::Edit, "Edited", "", activity::Status::Done, i as f64, &[path]);
+                step.patches.push(change(path));
+                a.steps.push(step);
+            }
+            if diff_first {
+                s.show_changes(key.clone(), vec![]);
+            }
+            s.show_activity(a.clone());
+            if !diff_first {
+                s.show_changes(key.clone(), vec![]);
+            }
+            assert!(s.using_history());
+            assert_eq!(s.changes.len(), 3);
+            s.pick_edit(Some(1));
+            s.show_changes(key, vec![change("snapshot.rs")]);
+            s.show_activity(a);
+            assert_eq!(s.changes, [change("b.rs")]);
+            s.pick_edit(None);
+            assert_eq!(s.changes, [change("snapshot.rs")]);
+            s.pick_edit(Some(0));
+            s.click_turn(0, false);
+            assert!(s.changes.is_empty() && s.edit_pick.is_none());
+        }
+    }
+
+    #[test]
+    fn working_ignores_saved_turn_patches_even_when_git_is_clean() {
+        let mut s = State::new(Viewed::in_memory());
+        crate::fixture::demo(&mut s);
+        s.select_source(Source::Working);
+        s.show_changes(s.diff_key().unwrap(), vec![]);
+        assert!(s.changes.is_empty());
+        s.pick_edit(Some(2));
+        assert_eq!(s.changes.len(), 3);
+        s.pick_edit(Some(2));
+        assert!(s.changes.is_empty());
+    }
+
+    #[test]
     fn remote_workspaces_have_no_uncommitted_source() {
         let mut s = with_session();
         s.sessions[0].workspace = Some("wrk_1".into());
         assert!(!s.working_available());
         assert_eq!(s.diff_key(), None);
+    }
+
+    /// A moved session with parent and child edits, originally started outside Git.
+    #[test]
+    #[ignore]
+    fn recorded_cross_project_edits() {
+        let session = std::env::var("OPENCODE_SESSION_ID").unwrap();
+        let old_dir = std::env::var("OPEN_REVIEW_ORIGINAL_DIR").unwrap();
+        let ep = client::discover().unwrap();
+        let turns = model::load_turns(&ep, &session).unwrap();
+        let first = &turns[0].id;
+        let last = &turns.last().unwrap().id;
+        let repo = std::env::current_dir().unwrap();
+        let root = git_root(&repo).unwrap().to_str().unwrap();
+        let diff = model::load_turn_diff(&ep, &session, first, last).unwrap();
+        assert!(diff.is_empty());
+        let a = activity::load_activity(&ep, &session, first, None, root).unwrap();
+        let child = a.steps.iter().filter(|s| s.kind == Kind::Agent).map(|s| s.patches.len()).sum::<usize>();
+        assert!(child > 0);
+        let index = std::env::var("OPEN_REVIEW_TEST_TURN").unwrap().parse::<usize>().unwrap() - 1;
+        let mut s = with_session();
+        s.sessions[0].directory = root.into();
+        s.apply_turns("ses_1", Ok(turns.clone()));
+        s.click_turn(index, false);
+        let id = &turns[index].id;
+        let one = activity::load_activity(&ep, &session, id, turns.get(index + 1).map(|t| t.id.as_str()), root).unwrap();
+        let i = one.steps.iter().rposition(|step| step.kind == Kind::Edit && step.patches.len() > 1).unwrap();
+        let files = one.steps[i].files.clone();
+        s.show_activity(one);
+        s.show_changes(s.diff_key().unwrap(), model::load_turn_diff(&ep, &session, id, id).unwrap());
+        assert!(s.using_history());
+        s.pick_edit(Some(i));
+        assert_eq!(s.changes.iter().map(|c| &c.file).collect::<Vec<_>>(), files.iter().collect::<Vec<_>>());
+        assert!(s.diff.files().iter().all(|f| !f.hunks.is_empty()));
+        println!("Turn {}: {} files in the selected edit", index + 1, files.len());
+        let (_, history) = prepare_history(&session, a);
+        assert!(history.files.iter().all(|f| !f.hunks.is_empty()));
+        let git = working(&ep, &session, &old_dir, Some(first)).unwrap();
+        assert_eq!(git.repo.as_deref(), Some(root));
+        assert!(!git.files.is_empty());
+        println!("{} recorded patches, including {child} child patches; {} Git files", history.files.len(), git.files.len());
     }
 
     /// Talks to the OpenCode running on this machine: `cargo test -- --ignored live`.
@@ -746,7 +1105,9 @@ mod tests {
         let mut s = State::new(Viewed::in_memory());
         s.connect(std::sync::Arc::new(|| {}));
         let start = Instant::now();
-        while start.elapsed() < Duration::from_secs(15) && s.changes_for.is_none() && s.diff_error.is_none() {
+        while start.elapsed() < Duration::from_secs(30)
+            && (s.changes_for.is_none() && s.diff_error.is_none() || s.activity_for.is_none() && s.activity_error.is_none())
+        {
             s.drain_live();
             if let Some(a) = s.sessions_job.take() {
                 s.apply_sessions(a);
@@ -757,6 +1118,9 @@ mod tests {
             if let Some((key, a)) = s.diff_job.take() {
                 s.apply_diff(key, a, None);
             }
+            if let Some((key, a)) = s.activity_job.take() {
+                s.apply_activity(key, a, None);
+            }
             s.pump();
             std::thread::sleep(Duration::from_millis(50));
         }
@@ -764,6 +1128,12 @@ mod tests {
         assert!(!s.sessions.is_empty(), "sessions loaded");
         assert!(s.turns_ready(), "turns loaded");
         assert!(s.diff_error.is_none(), "diff loaded without error: {:?}", s.diff_error);
+        assert!(s.activity_error.is_none(), "activity loaded without error: {:?}", s.activity_error);
+        let a = s.current_activity().expect("activity for the selection");
         println!("sessions {}, turns {}, files {}, source {:?}", s.sessions.len(), s.turns.len(), s.changes.len(), s.source);
+        println!("activity: {} steps, agent {:?}, model {:?}, live {}", a.steps.len(), a.agent, a.model, s.live_now());
+        for step in a.steps.iter().rev().take(6) {
+            println!("  {:?} {:?} {:?} {:?}", step.kind, step.status, step.title, step.detail);
+        }
     }
 }

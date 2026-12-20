@@ -3,6 +3,7 @@
 //! It finds the local OpenCode server on its own, follows sessions live, and shows each turn's
 //! diff. Read-only: it never edits files and never calls a model.
 
+mod activity;
 mod client;
 mod fixture;
 mod model;
@@ -47,7 +48,13 @@ fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
 
 fn main() {
     let spec = AppSpec {
-        scenes: &[("demo", fixture::demo), ("range", fixture::demo_range), ("offline", fixture::offline)],
+        scenes: &[
+            ("demo", fixture::demo),
+            ("range", fixture::demo_range),
+            ("failed", fixture::failed),
+            ("done", fixture::done),
+            ("offline", fixture::offline),
+        ],
         setup: Some(setup),
         poll: Some(poll),
         on_key: Some(on_key),
@@ -57,5 +64,10 @@ fn main() {
         ..AppSpec::without_init("Open Review", (1360.0, 860.0), ui::view)
     };
     let viewed = if is_capture() { Viewed::in_memory() } else { Viewed::load() };
-    App::new(spec).modifier_keys().on_quit(on_quit).init(move || State::new(viewed)).run();
+    App::new(spec)
+        .chrome(rune::Chrome { drag_regions: true, ..rune::Chrome::DEFAULT })
+        .modifier_keys()
+        .on_quit(on_quit)
+        .init(move || State::new(viewed))
+        .run();
 }

@@ -110,26 +110,27 @@ Swaps green for blue and red for orange in §3.2 and §3.4. The glyphs stay. Dar
 
 | Use | Style | Color |
 | --- | --- | --- |
-| Pane title ("Sessions", "Changes") | `ty.small_medium` 11 / 530, sentence case | tertiary |
+| Pane title ("Activity", "Changes") | `ty.text_xsmall_medium` 12 / 500, sentence case | tertiary |
 | Row text (session, turn, file name) | `ty.ui` 13 / 440, lh 20 | primary. Selected → `ty.ui_medium` 530 |
 | Directory part of a path | `ty.ui` 13 / 440 | tertiary |
-| Metadata (time, turn #, project path) | `ty.small` 11 / 440 | tertiary |
-| Badges ("Binary", "Truncated") | 11 / 530, 1 px border, radius 4 | secondary |
-| Counts, line numbers, `N/M` | mono 11.5 / 400, `.features("'tnum' 1")` | status / faint |
+| Metadata (time, turn #, project path) | `ty.text_xsmall` 12 / 400 | tertiary |
+| Badges ("Binary", "Truncated") | 12 / 500, 1 px border, radius 4 | secondary |
+| Counts, line numbers, `N/M` | mono 12 / 400, `.features("'tnum' 1")` | status / faint |
 | Code | mono 13 / 440, lh 20 | syntax |
 | Hunk header | mono 12 / 400 | `@@ … @@` faint, function name muted |
 
-Use only two weights (440 and 530), no italics, and no sizes above 13 in panes.
+Use OpenCode's Inter and IBM Plex Mono. Reserve 15 / 600 for the current action or result.
 
 ## 5. Spacing and sizing (4 px grid, `tok::space` S1 = 4 … S6 = 24)
 
 | Item | Value |
 | --- | --- |
-| Sessions pane | default 240, min 200, max 360 |
-| Turns + files pane | default 300, min 240, max 440 |
-| Diff pane | flex, min 480. Below 1100 px window width, split mode falls back to unified |
+| Sessions pane | 240, or hidden |
+| Activity + Changes | 300 wide. Drag the 12 px divider; minimum heights 160 and 120. |
+| Diff pane | Takes the remaining width |
+| Review header | 72 high. Project, session and turn menus above status, time and phase totals. |
 | Titlebar / diff toolbar / hint bar | 28 / 36 / 24 |
-| Project header / session row / turn row / file row | 24 / 28 / 28 / 26 |
+| Project header / session row / turn row / file row | 28 / 30 / 28 / 26. Compact: project and session rows 24. |
 | Diff line / hunk header | 20 / 24 |
 | Row inset | 8 h-padding, 4 between glyph and text, 2 px selection bar at x = 0 |
 | Gutter | `DiffView` auto (min 3 digits + 2 ch), 3 pt change bar, 1 ch `+`/`−` column |
@@ -140,13 +141,14 @@ Use only two weights (440 and 530), no italics, and no sizes above 13 in panes.
 
 | Component | Spec |
 | --- | --- |
-| **Project group header** | Chevron 10 px + project folder name (secondary 11 / 530) + session count (tertiary, right). Collapsible. No background. |
+| **Project group header** | Chevron + folder name + session count. Click to fold; drag to reorder. A folded group retains the live indicator. |
 | **Session row** | [live dot 6 px or empty slot] title, 1 line, ellipsis · relative time on the right (tertiary, e.g. `4m`). Running: live dot pulses, title primary. Idle: title secondary. |
 | **Turn row** | `#3` (mono tertiary) + first line of the prompt + `+18 −4` at right. **Range:** a 2 px accent rail in the left gutter joins the start and end rows, with 6 px dots at each end. Every row in the range gets `row.selected`. Shift+click or Shift+↑/↓ extends the range. |
 | **Uncommitted changes source** | Pinned above the turns: glyph `⎇` + "Uncommitted" + counts. Same row style. |
-| **Files header** | "Changes" + `3/12` (mono) + 2 px meter, full width under it (accent fill on `#FFFFFF14` track; flair ③). |
+| **Files header** | "Changes" for a snapshot, "Saved edits" for recorded patches. Selecting an edit highlights it and shows "All changes" to return. Keep the line counts, viewed fraction (mono) and 2 px meter. |
 | **File row** | [status glyph] `name` primary + `dir/` tertiary (the directory truncates first, from the middle) · `+N −M` · [viewed box 14 px]. Viewed: box fills with accent and a white ✓, name drops to secondary. Renamed: `old → new`, old part tertiary. |
-| **Diff toolbar** | Path (dir tertiary / name primary) · `+N −M` · ‹ › file arrows · `SegmentedControl` [Unified \| Split] · button "Mark viewed" (it becomes "Viewed ✓" with an accent outline). Height 36, `pane.diff` bg, 1 px bottom border. |
+| **Diff toolbar** | ‹ File 1 of 5 › · `SegmentedControl` [Inline \| Side by side]. Height 36. Viewed boxes have a 14 px mark within a 24 px target. |
+| **Output** | 28 px command bar. Selecting a command updates the bar without expanding it. Toggle the 220 px output area with the bar or `o`. |
 | **Hunk header** | `gap` bg, full width, 24 tall: `@@ −12,7 +12,9 @@` faint + function context muted. Clicking expands the hidden lines (`FoldRow::Summary`). |
 | **Diff line (unified)** | old # · new # · `+`/`−`/space · code. 3 pt bar at the left edge on changed lines. |
 | **Diff line (split)** | old # · code ‖ new # · code. 1 px center `border`. The side with no line shows `empty`. |
@@ -193,7 +195,7 @@ Never animate list reordering, pane resizing, or arriving diff content.
 | `Tab` / `Shift+Tab`, `1` `2` `3` | cycle / jump pane focus |
 | `u` | select "Uncommitted" |
 | `/` | filter files by path |
-| `Esc` | clear filter → collapse the range to one turn |
+| `Esc` | close the open menu or key list, then return from an edit to all changes |
 | `r` | retry (when not connected or on error) |
 | `?` | show / hide the key hints |
 
