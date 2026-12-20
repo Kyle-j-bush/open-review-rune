@@ -1,0 +1,34 @@
+name: Set up Rust
+description: Installs the toolchain from app/rust-toolchain.toml and restores the Cargo cache.
+
+inputs:
+  workspace:
+    description: Folder with Cargo.toml and rust-toolchain.toml.
+    default: app
+  targets:
+    description: Extra targets to install, separated by spaces.
+    default: ""
+  key:
+    description: Extra cache key, for jobs that share a job ID (matrix builds).
+    default: ""
+
+runs:
+  using: composite
+  steps:
+    # Minimal profile: no rust-docs, which is thousands of small files (slow on Windows).
+    - name: Toolchain
+      shell: bash
+      working-directory: ${{ inputs.workspace }}
+      env:
+        TARGETS: ${{ inputs.targets }}
+      run: |
+        rustup toolchain install --profile minimal --no-self-update
+        if [ -n "$TARGETS" ]; then rustup target add $TARGETS; fi
+
+    # Only main saves caches. Pull requests and tags restore main's, so they don't evict it
+    # from the 10 GB Actions cache with copies nobody else can read.
+    - uses: Swatinem/rust-cache@v2
+      with:
+        workspaces: ${{ inputs.workspace }}
+        key: ${{ inputs.key }}
+        save-if: ${{ github.ref == 'refs/heads/main' }}

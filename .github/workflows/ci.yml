@@ -1,7 +1,7 @@
 name: CI
 
-# Quick checks for every pull request and push to main. Full builds for macOS, Linux and
-# Windows run only on `v*` tags or by hand (release.yml).
+# Quick checks for every pull request and push to main, on free GitHub-hosted runners. Full
+# macOS, Linux and Windows builds run only on `v*` tags or by hand (release.yml).
 on:
   push:
     branches: [main]
@@ -11,45 +11,89 @@ on:
 permissions:
   contents: read
 
+# A new push to a pull request cancels its older run. Runs on main finish, so they save the cache.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   CARGO_INCREMENTAL: "0"
   CARGO_TERM_COLOR: always
+  CARGO_PROFILE_DEV_DEBUG: "0"
 
 jobs:
+  # Pull requests that don't touch the app or CI skip the Rust jobs. Skipped jobs count as
+  # passed for required checks, so docs-only changes merge in seconds.
+  changes:
+    name: Changes
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      pull-requests: read
+    outputs:
+      rust: ${{ steps.filter.outputs.rust }}
+    steps:
+      - id: filter
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
+        run: |
+          if [ -z "$PR" ]; then echo "rust=true" >> "$GITHUB_OUTPUT"; exit 0; fi
+          files=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR/files" --paginate --jq '.[].filename')
+          if printf '%s\n' "$files" | grep -Eq '^(app/|\.github/(actions/|workflows/ci\.yml))'; then
+            echo "rust=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "rust=false" >> "$GITHUB_OUTPUT"
+          fi
+
   public:
     name: Public repo rules
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - run: sh check-public.sh
 
-  check:
-    name: Lint and test
+  # One cargo call checks Linux, Windows and macOS in parallel. Checking doesn't link, so
+  # no Windows or Mac runner is needed. Rune loads its Linux libraries at runtime (dlopen),
+  # so no apt packages either.
+  clippy:
+    name: Clippy
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 60
-    defaults:
-      run:
-        working-directory: app
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7
-      - name: Linux libraries
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libxkbcommon-dev libwayland-dev
-      - name: Rust (from app/rust-toolchain.toml)
-        run: |
-          rustup toolchain install
-          rustup target add x86_64-pc-windows-msvc
-      - uses: Swatinem/rust-cache@v2
         with:
-          workspaces: app
-      - name: Clippy (Linux)
-        run: cargo clippy --locked --all-targets -- -D warnings
-      - name: Clippy (Windows, compile only)
-        run: cargo clippy --locked --all-targets --target x86_64-pc-windows-msvc -- -D warnings
+          persist-credentials: false
+      - uses: ./.github/actions/rust
+        with:
+          targets: x86_64-pc-windows-msvc aarch64-apple-darwin
+      - name: Clippy (Linux, Windows, macOS)
+        working-directory: app
+        run: >-
+          cargo clippy --locked --all-targets
+          --target x86_64-unknown-linux-gnu
+          --target x86_64-pc-windows-msvc
+          --target aarch64-apple-darwin
+          -- -D warnings
+
+  # Runs beside Clippy. Dependencies build at -O0 here: Cargo.toml asks for -O2 to keep the
+  # dev UI smooth, which CI doesn't need and which roughly doubles a cold build.
+  test:
+    name: Test
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/rust
       - name: Test
-        run: cargo test --locked
+        working-directory: app
+        run: cargo test --locked --config 'profile.dev.package."*".opt-level=0'

@@ -1,6 +1,7 @@
 name: CodeQL
 
-# Security scanning for the Rust app and the workflow files. Results show under Security → Code scanning.
+# Security scanning for the Rust app and the workflow files. Results show under Security → Code
+# scanning. Free for public repositories.
 on:
   push:
     branches: [main]
@@ -13,27 +14,77 @@ permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  analyze:
-    name: Analyze (${{ matrix.language }})
+  # Pull requests scan only what they touch. Main, the weekly run and manual runs scan
+  # everything. Skipped jobs count as passed for required checks.
+  changes:
+    name: Changes (CodeQL)
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 5
+    permissions:
+      pull-requests: read
+    outputs:
+      rust: ${{ steps.filter.outputs.rust }}
+      actions: ${{ steps.filter.outputs.actions }}
+    steps:
+      - id: filter
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
+        run: |
+          if [ -z "$PR" ]; then printf 'rust=true\nactions=true\n' >> "$GITHUB_OUTPUT"; exit 0; fi
+          files=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR/files" --paginate --jq '.[].filename')
+          has() { printf '%s\n' "$files" | grep -Eq "$1" && echo true || echo false; }
+          echo "rust=$(has '^(app/|\.github/workflows/codeql\.yml)')" >> "$GITHUB_OUTPUT"
+          echo "actions=$(has '^\.github/')" >> "$GITHUB_OUTPUT"
+
+  # Two named jobs instead of a matrix, so a skipped job still reports under its real name.
+  rust:
+    name: Analyze (rust)
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
     permissions:
       contents: read
       security-events: write
-    strategy:
-      fail-fast: false
-      matrix:
-        language: [rust, actions]
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      # Scan the app only. The Rune guide examples are a second Cargo project that would
+      # roughly double extraction and query time.
       - uses: github/codeql-action/init@v4
         with:
-          languages: ${{ matrix.language }}
+          languages: rust
+          build-mode: none
+          config: |
+            paths-ignore:
+              - docs
+      - uses: github/codeql-action/analyze@v4
+        with:
+          category: /language:rust
+
+  actions:
+    name: Analyze (actions)
+    needs: changes
+    if: needs.changes.outputs.actions == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      security-events: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: github/codeql-action/init@v4
+        with:
+          languages: actions
           build-mode: none
       - uses: github/codeql-action/analyze@v4
         with:
-          category: /language:${{ matrix.language }}
+          category: /language:actions
