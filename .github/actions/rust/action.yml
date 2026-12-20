@@ -24,6 +24,10 @@ runs:
       run: |
         rustup toolchain install --profile minimal --no-self-update
         if [ -n "$TARGETS" ]; then rustup target add $TARGETS; fi
+        # Cache inspection and package.sh run outside this folder. A fresh RUSTUP_HOME
+        # (Windows Dev Drive) has no default, so carry the pinned toolchain to those steps.
+        toolchain=$(rustup show active-toolchain | cut -d ' ' -f 1)
+        echo "RUSTUP_TOOLCHAIN=$toolchain" >> "$GITHUB_ENV"
 
     # Only main saves caches. Pull requests and tags restore main's, so they don't evict it
     # from the 10 GB Actions cache with copies nobody else can read.
