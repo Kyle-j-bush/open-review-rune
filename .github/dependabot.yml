@@ -1,0 +1,22 @@
+version: 2
+updates:
+  # Rust crates for Open Review. Rune is pinned to a git rev; bump it on purpose, together.
+  - package-ecosystem: cargo
+    directory: /app
+    schedule:
+      interval: weekly
+    groups:
+      rune:
+        patterns: ["rune*"]
+      crates:
+        patterns: ["*"]
+    open-pull-requests-limit: 5
+
+  # Action versions in .github/workflows.
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      actions:
+        patterns: ["*"]
