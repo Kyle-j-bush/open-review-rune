@@ -103,7 +103,10 @@ fn store_path() -> Option<PathBuf> {
     if let Some(dir) = std::env::var_os("OPEN_REVIEW_DATA").filter(|d| !d.is_empty()) {
         return Some(PathBuf::from(dir).join("viewed.txt"));
     }
-    let home = PathBuf::from(std::env::var_os("HOME")?);
+    if cfg!(windows) {
+        return Some(PathBuf::from(std::env::var_os("APPDATA")?).join("Open Review").join("viewed.txt"));
+    }
+    let home = std::env::home_dir()?;
     let dir = if cfg!(target_os = "macos") {
         home.join("Library/Application Support/Open Review")
     } else {

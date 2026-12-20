@@ -157,14 +157,14 @@ pub fn ago(then_ms: f64, now: f64) -> String {
 
 /// `("src/net/", "retry.rs")`.
 fn split_path(path: &str) -> (&str, &str) {
-    match path.rfind('/') {
+    match path.rfind(['/', '\\']) {
         Some(i) => (&path[..=i], &path[i + 1..]),
         None => ("", path),
     }
 }
 
 fn folder_name(dir: &str) -> &str {
-    dir.trim_end_matches('/').rsplit('/').next().filter(|n| !n.is_empty()).unwrap_or(dir)
+    dir.trim_end_matches(['/', '\\']).rsplit(['/', '\\']).next().filter(|n| !n.is_empty()).unwrap_or(dir)
 }
 
 /// File name first, folder after it, dimmed: `retry.rs  src/net/`.

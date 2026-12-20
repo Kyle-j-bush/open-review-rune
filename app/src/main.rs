@@ -3,6 +3,9 @@
 //! It finds the local OpenCode server on its own, follows sessions live, and shows each turn's
 //! diff. Read-only: it never edits files and never calls a model.
 
+// Release builds on Windows open without a console window.
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
 mod activity;
 mod client;
 mod fixture;
