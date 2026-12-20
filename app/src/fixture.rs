@@ -1,5 +1,6 @@
 //! Made-up sessions for snapshots and tests, so captures never show real work.
 
+use crate::activity::{Activity, Kind, Status as Step, made_up};
 use crate::model::{Change, Session, Status, Turn};
 use crate::state::{Conn, DiffKey, Source, State};
 
@@ -68,6 +69,79 @@ pub fn demo(s: &mut State) {
     ];
     let key = DiffKey::Turns { session: "ses_demo1".into(), from: "msg_t3".into(), to: "msg_t3".into() };
     s.show_changes(key, changes);
+    s.show_activity(turn_three(Ending::Running));
+}
+
+enum Ending {
+    Running,
+    Failed,
+    Fixed,
+}
+
+const TEST_RUN: &str = "running 8 tests\ntest retry::starts_at_base ... ok\ntest retry::doubles_delay ... ok\ntest retry::applies_positive_jitter ... ok\ntest retry::applies_negative_jitter ... ok\ntest retry::resets_attempts ... ok\ntest retry::clamps_roll ... ok\ntest retry::stops_at_limit ... ok\n";
+
+/// Turn 3's timeline: read, edit three files, test; then (maybe) a failed test and a fix.
+fn turn_three(ending: Ending) -> Activity {
+    let start = now() - 51_000.0;
+    let at = |secs: f64| start + secs * 1000.0;
+    let mut steps = vec![
+        made_up(Kind::Prompt, "Use it in fetchWithRetry and document it", "", Step::Done, at(0.0), &[]),
+        made_up(Kind::Read, "Read 4 files", "src/net/  ·  web/  ·  config/", Step::Done, at(3.0), &["src/net/backoff.rs", "web/fetch.ts", "config/retry.toml", "config/legacy.toml"]),
+        made_up(Kind::Edit, "Edited 3 files", "config/  ·  docs/", Step::Done, at(12.0), &["config/legacy.toml", "config/retry.toml", "docs/retry.md"]),
+        made_up(Kind::Edit, "Edited backoff.rs", "src/net/", Step::Done, at(18.0), &["src/net/backoff.rs"]),
+        made_up(Kind::Edit, "Edited fetch.ts", "web/", Step::Done, at(31.0), &["web/fetch.ts"]),
+        made_up(Kind::Run, "cargo test retry", "", Step::Running, at(39.0), &[]),
+    ];
+    steps[2].patches = vec![
+        change("config/legacy.toml", Status::Deleted, legacy_patch()),
+        change("config/retry.toml", Status::Modified, config_patch()),
+        change("docs/retry.md", Status::Added, doc_patch()),
+    ];
+    let mut a = Activity {
+        agent: "build".into(),
+        model: "opus".into(),
+        start,
+        said: "I’ll stagger retries so clients don’t all reconnect at once.".into(),
+        ..Activity::default()
+    };
+    let run = steps.len() - 1;
+    steps[run].output = "   Compiling acme-api v0.4.0\n    Finished test target in 6.1s\n".to_owned() + &TEST_RUN[..TEST_RUN.len() / 2];
+    if matches!(ending, Ending::Failed | Ending::Fixed) {
+        steps[run].status = Step::Failed;
+        steps[run].end = Some(at(55.0));
+        steps[run].exit = Some(101);
+        steps[run].detail = "exit 101".into();
+        steps[run].output = format!("{TEST_RUN}test retry::respects_max_delay ... FAILED\n\nfailures:\n\n---- retry::respects_max_delay stdout ----\nthread 'retry::respects_max_delay' panicked at tests/retry.rs:42:5:\nassertion failed: delay <= Duration::from_secs(5)\n  left: 6000ms\n right: 5000ms\n\ntest result: FAILED. 7 passed; 1 failed; 0 ignored\n");
+        a.end = Some(at(56.0));
+        a.said = "One test fails: jitter can push the delay past the 5 s cap.".into();
+    }
+    if matches!(ending, Ending::Fixed) {
+        steps.push(made_up(Kind::Edit, "Edited backoff.rs", "src/net/", Step::Done, at(58.0), &["src/net/backoff.rs"]));
+        let mut rerun = made_up(Kind::Run, "cargo test retry", "", Step::Done, at(66.0), &[]);
+        rerun.end = Some(at(73.0));
+        rerun.exit = Some(0);
+        rerun.output = format!("{TEST_RUN}test retry::respects_max_delay ... ok\n\ntest result: ok. 8 passed; 0 failed; 0 ignored\n");
+        steps.push(rerun);
+        a.end = Some(at(74.0));
+        a.said = "I capped the delay after adding jitter. All 8 retry tests pass.".into();
+    }
+    a.steps = steps;
+    a
+}
+
+/// The demo after its test run failed, with the output open.
+pub fn failed(s: &mut State) {
+    demo(s);
+    s.sessions[0].busy = false;
+    s.show_activity(turn_three(Ending::Failed));
+    s.output_open = true;
+}
+
+/// The demo after the agent fixed the failure and the tests passed.
+pub fn done(s: &mut State) {
+    demo(s);
+    s.sessions[0].busy = false;
+    s.show_activity(turn_three(Ending::Fixed));
 }
 
 /// The demo with two turns selected as a range and one file viewed.
@@ -79,6 +153,11 @@ pub fn demo_range(s: &mut State) {
     let changes = s.changes.clone();
     s.show_changes(key, changes);
     s.mark_viewed_quietly(0);
+    let mut both = turn_three(Ending::Running);
+    both.steps.insert(0, made_up(Kind::Edit, "Edited backoff.rs", "src/net/", Step::Done, both.start - 14.0 * 60_000.0, &["src/net/backoff.rs"]));
+    both.steps.insert(0, made_up(Kind::Prompt, "Add exponential backoff with jitter", "", Step::Done, both.start - 15.0 * 60_000.0, &[]));
+    both.start -= 15.0 * 60_000.0;
+    s.show_activity(both);
 }
 
 /// No OpenCode running.

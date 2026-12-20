@@ -33,6 +33,9 @@ pub struct Tokens {
     pub modified: Color,
     pub deleted: Color,
     pub danger: Color,
+    /// Row tints for a passing and a failing check in the timeline.
+    pub added_bg: Color,
+    pub deleted_bg: Color,
 }
 
 pub fn tokens(dark: bool) -> Tokens {
@@ -47,7 +50,7 @@ pub fn tokens(dark: bool) -> Tokens {
             border: rgba(0xFFFFFF14),
             text: rgb(0xFAFAFA),
             text2: rgb(0xAEAEAE),
-            text3: rgb(0x8A8A8A),
+            text3: rgb(0x999999),
             accent: rgb(0x7698FD),
             accent_fill: rgb(0x3B5CF6),
             on_accent: rgb(0xFFFFFF),
@@ -56,6 +59,8 @@ pub fn tokens(dark: bool) -> Tokens {
             modified: rgb(0xF2CF76),
             deleted: rgb(0xF17471),
             danger: rgb(0xF17471),
+            added_bg: rgb(0x16261C),
+            deleted_bg: rgb(0x2F1C1C),
         }
     } else {
         Tokens {
@@ -68,7 +73,7 @@ pub fn tokens(dark: bool) -> Tokens {
             border: rgba(0x00000014),
             text: rgb(0x161616),
             text2: rgb(0x5C5C5C),
-            text3: rgb(0x6B6B6B),
+            text3: rgb(0x5C5C5C),
             accent: rgb(0x3B5CF6),
             accent_fill: rgb(0x3B5CF6),
             on_accent: rgb(0xFFFFFF),
@@ -77,14 +82,18 @@ pub fn tokens(dark: bool) -> Tokens {
             modified: rgb(0x8A6508),
             deleted: rgb(0xB82D35),
             danger: rgb(0xB82D35),
+            added_bg: rgb(0xEAF7EE),
+            deleted_bg: rgb(0xFEF2F3),
         }
     }
 }
 
-/// OpenCode Desktop's kit with the one contrast fix the design calls for.
+/// Keep OpenCode's typefaces, with a 12 pt minimum for metadata.
 pub fn kit(dark: bool) -> Kit {
     let mut k = rune_theme_opencode::kit(dark).clone();
-    k.c.text_faint = if dark { rgb(0x8A8A8A) } else { rgb(0x6B6B6B) };
+    k.c.text_faint = tokens(dark).text3;
+    k.ty.small = k.ty.text_xsmall;
+    k.ty.small_medium = k.ty.text_xsmall_medium;
     k
 }
 
@@ -142,6 +151,9 @@ pub fn diff_look(k: &Kit) -> DiffLook {
 pub mod size {
     pub const NAV_W: f32 = 240.0;
     pub const LIST_W: f32 = 300.0;
+    pub const TITLEBAR_H: f32 = 28.0;
+    pub const HEADER_H: f32 = 72.0;
+    pub const HANDLE_H: f32 = 12.0;
     pub const TOOLBAR_H: f32 = 36.0;
     pub const HINTS_H: f32 = 24.0;
     pub const ROW_H: f32 = 28.0;
