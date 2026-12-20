@@ -1,0 +1,36 @@
+[package]
+name = "rune-docs-examples"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+
+[dependencies]
+rune = { git = "https://github.com/anomalyco/rune", rev = "0762f0724dee1661040455f44d7d7178e71410d8", default-features = false, features = ["accessibility", "animated", "cpu-boot", "desktop-shell", "devtools", "json", "macos-standard-menus", "metal-backend", "metal-wgsl-compiler", "tooling", "layer-effects", "partial-damage", "retained-paint", "text-edit", "text-full", "text-selection", "uber-shaders", "virtual-list"] }
+rune-http = { git = "https://github.com/anomalyco/rune", rev = "0762f0724dee1661040455f44d7d7178e71410d8" }
+rune-json = { git = "https://github.com/anomalyco/rune", rev = "0762f0724dee1661040455f44d7d7178e71410d8" }
+rune-kit = { package = "rune-kit-core", git = "https://github.com/anomalyco/rune", rev = "0762f0724dee1661040455f44d7d7178e71410d8" }
+rune-theme-opencode = { git = "https://github.com/anomalyco/rune", rev = "0762f0724dee1661040455f44d7d7178e71410d8" }
+
+# Compile-checked examples for docs/rune. Not part of any parent workspace.
+[workspace]
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+unwrap_used = "warn"
+expect_used = "warn"
+dbg_macro = "deny"
+
+# Dependencies at -O2 keep the UI smooth in dev builds (rustc 1.99.1 miscompiles some code at -O1).
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+opt-level = 2
+debug = false
+
+[profile.dev.build-override]
+opt-level = 0
+debug = false
