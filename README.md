@@ -1,4 +1,4 @@
-# Open Review Rune
+# <img src="app/assets/icon.png" width="40" align="top" alt=""> Open Review Rune
 
 See what OpenCode's agents changed, turn by turn. Open Review is a standalone native app (Rust and [Rune](https://github.com/anomalyco/rune)) that sits next to OpenCode. It's read-only and never calls a model.
 
@@ -52,6 +52,7 @@ Pick a turn, Shift-click for a range, or choose **All turns** or **Uncommitted**
 | Test | `cd app && cargo test` |
 | Test against your running OpenCode | `cd app && cargo test -- --ignored live` |
 | Package for this OS | `sh package.sh` → `dist/` |
+| Rebuild the app icon | edit `app/assets/icon.svg`, then `sh app/assets/make-icons.sh` (macOS) |
 | Check before pushing | `sh check-public.sh` |
 | Release a version | `sh release.sh 0.2.0` (opens the bump PR, then tags once it's merged) |
 

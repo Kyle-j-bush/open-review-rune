@@ -19,6 +19,10 @@ Docs: `docs/rune/` (start at `docs/rune/README.md`). Checked examples: `docs/run
    - State logic tested without a window. Live tests `#[ignore]`d.
    - Capture each scene: `cargo run -- --scene <name> --snap out.png --size WxH --theme dark --at 1.2 --settle`, then look at the image.
    - Check one empty, one loading or error, and one populated state (06).
+7. **Package and icon.** `sh package.sh` builds and packs this OS into `dist/` (macOS `.app` zip, Linux `.tar.gz`, Windows `.zip`). The icon lives in `app/assets/`:
+   - Edit `icon.svg` only: 1024 px canvas, Apple's 824 px tile with `rx="185"` and a 100 px transparent margin, Kit colors (`docs/design-system.md`), no gradients, text or glow. Check it at 32 and 16 px.
+   - Run `sh app/assets/make-icons.sh` on macOS. It rebuilds `icon.icns` (macOS bundle), `icon.res` (Windows) and `icon.png` (512 px, Linux and README) with built-in tools only. Commit all four.
+   - `package.sh` copies `icon.icns` into the bundle and sets `CFBundleIconFile`. `app/build.rs` links `icon.res` into the `.exe` (MSVC takes a `.res` as a linker input, so no resource compiler or crate). Linux ships `icon.png` in the tarball.
 
 ## Rules that bite
 
@@ -34,3 +38,5 @@ Docs: `docs/rune/` (start at `docs/rune/README.md`). Checked examples: `docs/run
 | `DiffState::set_files` resets per-file state (05) | Skip identical reloads; restore the current file by path |
 | Flush writers in `App::on_quit` (01, 04) | Detached threads die with the process |
 | Use one accent (05) | Reserve semantic colors for status |
+| Run Cargo from `app/`, not `--manifest-path` from the root | rustup only reads `app/rust-toolchain.toml` from the current folder; elsewhere it silently uses the default toolchain |
+| App icons come from the bundle and the `.exe` resource | This Rune rev has no public window-icon API; the Dock, Finder, Explorer and taskbar read the packaged icon |
