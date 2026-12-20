@@ -53,7 +53,8 @@ Pick a turn, Shift-click for a range, or choose **All turns** or **Uncommitted**
 | Test against your running OpenCode | `cd app && cargo test -- --ignored live` |
 | Package for this OS | `sh package.sh` → `dist/` |
 | Check before pushing | `sh check-public.sh` |
+| Release a version | `sh release.sh 0.2.0` (opens the bump PR, then tags once it's merged) |
 
-CI lints and tests every pull request. Full macOS, Linux and Windows builds run on a `v*` tag, which publishes a release, or by hand under **Actions → Release → Run workflow**. Repo rules: [AGENTS.md](AGENTS.md). Design rules: [docs/design-system.md](docs/design-system.md). Rune guides: [docs/rune/](docs/rune/README.md).
+CI lints and tests every pull request. Full macOS, Linux and Windows builds run only for a version tag (`sh release.sh`), which publishes a versioned release, or by hand under **Actions → Release → Run workflow**. Repo rules: [AGENTS.md](AGENTS.md). Design rules: [docs/design-system.md](docs/design-system.md). Rune guides: [docs/rune/](docs/rune/README.md).
 
 Apache-2.0. Rune keeps its own license.
