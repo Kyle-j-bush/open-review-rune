@@ -16,7 +16,7 @@ fn session(id: &str, title: &str, dir: &str, mins_ago: f64, busy: bool) -> Sessi
 fn change(file: &str, status: Status, patch: String) -> Change {
     let additions = patch.lines().filter(|l| l.starts_with('+') && !l.starts_with("+++")).count() as u32;
     let deletions = patch.lines().filter(|l| l.starts_with('-') && !l.starts_with("---")).count() as u32;
-    Change { file: file.into(), patch, additions, deletions, status, truncated: false }
+    Change { file: file.into(), patch: patch.into(), additions, deletions, status, truncated: false }
 }
 
 fn backoff_patch() -> String {

@@ -39,7 +39,7 @@ pub enum Status {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Change {
     pub file: String,
-    pub patch: String,
+    pub patch: std::sync::Arc<str>,
     pub additions: u32,
     pub deletions: u32,
     pub status: Status,
@@ -74,7 +74,8 @@ pub fn parse_sessions(body: &str) -> Result<Vec<Session>, String> {
             directory: directory.to_owned(),
             workspace: str_at(s, "/location/workspaceID").map(str::to_owned),
             updated: num_at(s, "/time/updated").or_else(|| num_at(s, "/time/created")).unwrap_or(0.0),
-            busy: s.pointer("/time/busy").is_some_and(|b| !b.is_null()),
+            // Both stamps stay set; the session is busy when it went busy after it last went idle.
+            busy: num_at(s, "/time/busy").is_some_and(|busy| num_at(s, "/time/idle").is_none_or(|idle| busy > idle)),
         });
     }
     Ok(out)
@@ -102,15 +103,13 @@ pub fn parse_turns(body: &str) -> Result<(Vec<Turn>, Option<String>), String> {
     Ok((out, next))
 }
 
-pub fn parse_changes(body: &str) -> Result<Vec<Change>, String> {
-    let doc = rune_json::parse(body).map_err(|e| format!("Bad diff: {e}"))?;
-    let mut out = Vec::new();
-    for c in data_array(doc.root())? {
-        let Some(file) = str_at(c, "/file") else { continue };
+impl Change {
+    pub fn parse(c: Node<'_>) -> Option<Self> {
+        let file = str_at(c, "/file").filter(|f| !f.is_empty())?;
         let count = |key: &str| c.get(key).and_then(|n| n.as_u64()).unwrap_or(0).min(u64::from(u32::MAX)) as u32;
-        out.push(Change {
+        Some(Self {
             file: file.to_owned(),
-            patch: str_at(c, "/patch").unwrap_or_default().to_owned(),
+            patch: str_at(c, "/patch").unwrap_or_default().into(),
             additions: count("additions"),
             deletions: count("deletions"),
             status: match str_at(c, "/status") {
@@ -119,8 +118,13 @@ pub fn parse_changes(body: &str) -> Result<Vec<Change>, String> {
                 _ => Status::Modified,
             },
             truncated: c.get("more").and_then(|m| m.as_bool()).unwrap_or(false),
-        });
+        })
     }
+}
+
+pub fn parse_changes(body: &str) -> Result<Vec<Change>, String> {
+    let doc = rune_json::parse(body).map_err(|e| format!("Bad diff: {e}"))?;
+    let mut out: Vec<_> = data_array(doc.root())?.filter_map(Change::parse).collect();
     out.sort_by(|a, b| a.file.cmp(&b.file));
     Ok(out)
 }
@@ -156,7 +160,10 @@ pub fn load_turn_diff(ep: &Endpoint, session: &str, from: &str, to: &str) -> Res
     if to != from {
         path.push_str(&format!("&to={}", encode(to)));
     }
-    parse_changes(&ep.get(&path)?)
+    match ep.get(&path) {
+        Err(e) if e == crate::client::LOCATION_CHANGE => Ok(Vec::new()),
+        result => parse_changes(&result?),
+    }
 }
 
 /// The folder's uncommitted Git changes, including new files.
@@ -174,10 +181,12 @@ mod tests {
         let body = r#"{"data":[
             {"id":"ses_a","title":"Fix login","location":{"directory":"/r"},"time":{"created":1,"updated":5,"busy":4}},
             {"id":"ses_b","parentID":"ses_a","title":"child","location":{"directory":"/r"},"time":{"created":2}},
-            {"id":"ses_c","title":"  ","location":{"directory":"/s"},"time":{"created":3}}
+            {"id":"ses_c","title":"  ","location":{"directory":"/s"},"time":{"created":3}},
+            {"id":"ses_d","title":"Done","location":{"directory":"/s"},"time":{"created":3,"busy":6,"idle":9}}
         ]}"#;
         let s = parse_sessions(body).unwrap();
-        assert_eq!(s.len(), 2);
+        assert_eq!(s.len(), 3);
+        assert!(!s[2].busy, "went idle after it went busy");
         assert!(s[0].busy && s[0].updated == 5.0);
         assert!(!s[1].busy && s[1].title == "Untitled" && s[1].updated == 3.0);
     }

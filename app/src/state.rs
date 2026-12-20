@@ -627,7 +627,7 @@ mod tests {
     fn change(file: &str) -> Change {
         Change {
             file: file.into(),
-            patch: format!("--- a/{file}\n+++ b/{file}\n@@ -1 +1 @@\n-a\n+b\n"),
+            patch: format!("--- a/{file}\n+++ b/{file}\n@@ -1 +1 @@\n-a\n+b\n").into(),
             additions: 1,
             deletions: 1,
             status: model::Status::Modified,
