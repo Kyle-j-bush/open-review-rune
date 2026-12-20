@@ -1,12 +1,11 @@
-name: Build
+name: Release
 
-# Lints, tests and packages Open Review (app/) on macOS, Linux and Windows.
-# Every run uploads the packages as artifacts; a `v*` tag also publishes them as a GitHub release.
+# Builds, tests and packages Open Review (app/) on macOS, Linux and Windows. Runs on `v*` tags,
+# which also publish a GitHub release, or by hand (Actions → Release → Run workflow), which only
+# uploads the packages as artifacts. Pull requests get the quicker checks in ci.yml.
 on:
   push:
-    branches: [main]
     tags: ["v*"]
-  pull_request:
   workflow_dispatch:
 
 permissions:
@@ -21,13 +20,6 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  public:
-    name: Public repo rules
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-      - run: sh check-public.sh
-
   build:
     name: ${{ matrix.name }}
     strategy:
