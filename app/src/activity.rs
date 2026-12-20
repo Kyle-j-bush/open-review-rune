@@ -242,15 +242,15 @@ fn parse_page(body: &str) -> Result<(Vec<Msg>, Option<String>), String> {
 
 /// `("src/net/", "retry.rs")`.
 fn split(path: &str) -> (&str, &str) {
-    match path.rfind('/') {
+    match path.rfind(['/', '\\']) {
         Some(i) => (&path[..=i], &path[i + 1..]),
         None => ("", path),
     }
 }
 
 fn relative(path: &str, root: &str) -> String {
-    let root = root.trim_end_matches('/');
-    match path.strip_prefix(root).and_then(|p| p.strip_prefix('/')) {
+    let root = root.trim_end_matches(['/', '\\']);
+    match path.strip_prefix(root).and_then(|p| p.strip_prefix(['/', '\\'])) {
         Some(rest) if !root.is_empty() => rest.to_owned(),
         _ => path.to_owned(),
     }
@@ -469,7 +469,7 @@ fn child_edits(ep: &Endpoint, parent: &str, child: &str, root: &str) -> Result<V
     steps.retain(|step| step.kind == Kind::Edit && step.status == Status::Done);
     for step in &mut steps {
         for file in step.files.iter_mut().chain(step.patches.iter_mut().map(|c| &mut c.file)) {
-            if !file.starts_with('/') && !dir.is_empty() {
+            if !file.starts_with('/') && !std::path::Path::new(file).is_absolute() && !dir.is_empty() {
                 *file = relative(&format!("{dir}/{file}"), root);
             }
         }
@@ -637,5 +637,9 @@ mod tests {
         assert_eq!(clock(51_000.0), "0:51");
         assert_eq!(clock(3_723_000.0), "1:02:03");
         assert_eq!(tail("héllo", 3), "llo");
+        // Windows paths split and shorten like Unix ones.
+        assert_eq!(split(r"C:\repo\src\a.rs"), (r"C:\repo\src\", "a.rs"));
+        assert_eq!(relative(r"C:\repo\src\a.rs", r"C:\repo\"), r"src\a.rs");
+        assert_eq!(relative("/repo/src/a.rs", "/repo"), "src/a.rs");
     }
 }

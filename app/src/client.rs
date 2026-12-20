@@ -40,7 +40,8 @@ fn registration_file() -> Option<PathBuf> {
     if let Some(dir) = std::env::var_os("XDG_STATE_HOME").filter(|d| !d.is_empty()) {
         return Some(PathBuf::from(dir).join("opencode").join("service.json"));
     }
-    std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/state/opencode/service.json"))
+    // OpenCode uses Node's homedir(): HOME on Unix, USERPROFILE on Windows.
+    std::env::home_dir().map(|home| home.join(".local").join("state").join("opencode").join("service.json"))
 }
 
 /// Reads the registration file. Fails when OpenCode isn't running.
