@@ -1,0 +1,219 @@
+# Open Review: design system
+
+Dark first. Light is a fallback. The app is built on Rune and `rune-kit`, and it reuses OpenCode Desktop's tokens so it feels like the same family.
+
+## 0. Taste rules (read first)
+
+| Rule | In practice |
+| --- | --- |
+| Minimal, but not bare | Every feature stays in. Each one shows as a glyph, a number or a position, not a sentence. |
+| One focus point per pane | Each pane has one strong selected row. Everything else stays quiet. |
+| Words only when needed | 1–2 words that say exactly what happens (see §10). No taglines, helper paragraphs or emoji. |
+| Motion only as feedback | The running dot is the only thing that loops. Nothing blinks. |
+| Flair budget: 3 places, max | ① live pulse on a running session ② a "pop" when a file is marked viewed ③ a 2 px "files viewed" meter. Nothing else gets flair. |
+
+**Banned ("vibe coded" tells):** purple-blue gradients · glassmorphism or blur panels · cards with radius > 8 px · drop shadows on anything that isn't floating · sparkle/AI icons · emoji · centered hero empty states with paragraphs · colored icon tiles · ALL-CAPS labels with wide tracking · more than one accent hue · spinners that last longer than 300 ms (show skeleton rows instead).
+
+## 1. Principles
+
+1. **Track progress, not just content.** Viewed checks and an "N/M viewed" count make a large review finishable. A viewed file is reset when its content changes ([GitHub: Mark files as viewed](https://github.blog/news-insights/product-news/mark-files-as-viewed/)).
+2. **Navigation recedes, content leads.** The sidebar sits a few steps darker than the diff. Use fewer separators, softer borders and fewer icons ([Linear: A calmer interface](https://linear.app/now/behind-the-latest-design-refresh)).
+3. **Never rely on color alone.** Every add/delete/status carries a shape too: a `+`/`−` gutter glyph, a 3 pt bar, a status glyph ([WCAG 1.4.1 Use of Color](https://www.w3.org/WAI/WCAG22/Understanding/use-of-color.html)). Offer a blue/orange palette as GitHub does ([GitHub colorblind themes](https://github.blog/changelog/2022-04-19-protanopia-deuteranopia-colorblind-themes-beta/)).
+4. **Two tint levels, dark and calm.** Use a faint line wash plus a stronger word-level highlight, so the eye lands on what changed inside the line. delta's dark defaults (`#002800`/`#006000`, `#3f0001`/`#901011`) set the pattern ([delta color.rs](https://github.com/dandavison/delta/blob/main/src/color.rs)). Highlight changed words, not just changed lines ([difftastic](https://difftastic.wilfred.me.uk/introduction.html)).
+5. **Keyboard first: file → hunk → viewed.** Next/prev difference, next/prev file, and a unified ↔ split toggle are the core loop ([JetBrains Diff Viewer](https://www.jetbrains.com/help/idea/differences-viewer.html), [Zed Git](https://zed.dev/docs/git)).
+
+## 2. Rune base
+
+| Piece | Use |
+| --- | --- |
+| Kit | `rune_theme_opencode::kit(dark).clone()` (Rune `themes/opencode`). This is OpenCode Desktop's v2 palette, type, radii and motion. |
+| Fonts | `rune_theme_opencode::FONTS` + `FAMILIES` = Inter, IBM Plex Mono |
+| App-only tokens | `struct ReviewTokens` implementing `KitExt` (`rune-kit-core/src/tokens/ext.rs`), attached with `kit.with_ext(..)`. Holds pane fills, row selection, status and live colors. |
+| Diff pane | `rune_kit::DiffView` + `DiffLook::from_kit(&kit)` with the setters in §3.4 |
+| Components | `SplitPane` (3 panes), `ListRow`, `SegmentedControl`, `Badge`, `Keybind`, `Skeleton`, `Progress`, `IconButton`, `virtual_rows` for every list |
+| Motion | `tok::motion` presets (`INSTANT`, `SNAP`, `SETTLE`, `POP`, `REDUCED_FADE`) |
+
+**Kit fields: keep vs override**
+
+| Keep as-is | Override |
+| --- | --- |
+| `c.bg_base` `#161616`, `layer_01..04`, `text_base` `#FAFAFA`, `text_muted` `#AEAEAE`, `border_*`, `border_focus` `#A2BCFF`, `bg_accent` `#3B5CF6`, `hover` `#FFFFFF0F`, `ty`, `radius` (2/4/6/8/10), `motion`, `glyph` | `c.text_faint` → dark `#8A8A8A`, light `#6B6B6B` (meets 4.5:1 on hunk rows) · `roles.added` / `roles.removed` → status green/red (§3.2), which feed `DiffLook` counts · `elevation`: only popovers and menus use `floating`; panes and rows get no shadows |
+
+## 3. Color
+
+### 3.1 Surfaces, text, accent (`ReviewTokens` + Kit)
+
+| Token | Dark | Light | Notes |
+| --- | --- | --- | --- |
+| `pane.nav` (sessions) | `#111111` | `#F7F7F7` | darkest = recedes |
+| `pane.list` (turns + files) | `#141414` | `#FAFAFA` | |
+| `pane.diff` = `c.bg_base` | `#161616` | `#FFFFFF` | the work area |
+| `raised` (toolbar control, popover) = `layer_01` | `#242424` | `#FAFAFA` | |
+| `hover` = `c.hover` | `#FFFFFF0F` | `#0000000A` | |
+| `row.selected` (pane has focus) | `#1B213D` + 2 px bar `#7698FD` | `#E7EBFE` + bar `#3B5CF6` | `#3B5CF6` at 18% over the pane |
+| `row.selected.idle` (pane unfocused) | `#FFFFFF0F`, bar `#5C5C5C` | `#0000000A`, bar `#AEAEAE` | shows which pane has the keys |
+| `border` = `border_muted` | `#FFFFFF14` | `#00000014` | 1 px pane dividers only |
+| `text.primary` / `secondary` / `tertiary` | `#FAFAFA` / `#AEAEAE` / `#8A8A8A` | `#161616` / `#5C5C5C` / `#6B6B6B` | |
+| `accent` (glyphs, bars, meter) | `#7698FD` | `#3B5CF6` | the only accent hue |
+| `accent.fill` (+ white text, 5.2:1) | `#3B5CF6` | `#3B5CF6` | primary button |
+| `focus.ring` = `border_focus` | `#A2BCFF`, 2 px, offset 1 | `#7698FD` | keyboard focus only |
+| `live` (running dot) | `#7698FD` | `#3B5CF6` | §8 pulse |
+
+### 3.2 Status (file rows, counts)
+
+| Status | Glyph (shape carries meaning) | Dark | Light |
+| --- | --- | --- | --- |
+| Added | `+` in 12 px square outline | `#6BD586` | `#167A3A` |
+| Modified | `●` 6 px dot | `#F2CF76` | `#8A6508` |
+| Deleted | `−` in 12 px square outline | `#F17471` | `#B82D35` |
+| Renamed | `→` | `#9E99F7` | `#623BE2` |
+| Binary | `◆` + "Binary" badge | `#AEAEAE` | `#5C5C5C` |
+| Changed after viewed | 5 px accent dot before the name | accent | accent |
+
+Counts are `+12` and `−3`, mono with tabular figures, in add/del colors. A zero count is hidden, not shown as `+0`.
+
+### 3.3 Color-blind mode (setting: "Blue/orange diff")
+
+Swaps green for blue and red for orange in §3.2 and §3.4. The glyphs stay. Dark: add line `#1C213A`, gutter `#202850`, word `#3E4E84`, bar `#7698FD` · del line `#34231A`, gutter `#462A1C`, word `#79452A`, bar `#FF8648`. Light: add `#EFF2FE` / `#E4E8FE` / `#C8D1FC`, bar `#2C47C8` · del `#FEF4EE` / `#FDEBE2` / `#FAD5C1`, bar `#B35624`.
+
+### 3.4 Diff → `DiffLook` setters
+
+| `DiffLook` field (setter) | Dark | Light |
+| --- | --- | --- |
+| `bg` | `#161616` | `#FFFFFF` |
+| `text` | `#FAFAFA` | `#161616` |
+| `muted` | `#AEAEAE` | `#5C5C5C` |
+| `faint` (context line numbers, `@@`) | `#8A8A8A` | `#6B6B6B` |
+| `border` | `#FFFFFF14` | `#00000014` |
+| `header(bg)` | `#1D1D1D` | `#FAFAFA` |
+| `hover` | `#FFFFFF0A` | `#00000008` |
+| `added(line, gutter, word)` | `#16261C`, `#173221`, `#29643C` | `#EAF7EE`, `#D9F1E1`, `#B5E3C5` |
+| `added_bar` / `added_number` / `added_count` | `#6BD586` / `#8CCB9C` / `#6BD586` | `#198B43` / `#167A3A` / `#167A3A` |
+| `removed(line, gutter, word)` | `#2F1C1C`, `#402021`, `#6A292C` | `#FEF2F3`, `#FDE5E6`, `#FBCED1` |
+| `removed_bar` / `removed_number` / `removed_count` | `#F17471` / `#E39A98` / `#F17471` | `#B82D35` / `#B82D35` / `#B82D35` |
+| `gap(bg)` (hunk header, folded rows) | `#181D2A` | `#F3F5FA` |
+| `separator(bg)` | `#222222` | `#F5F5F5` |
+| `empty(bg)` (split placeholder) | `#1C1C1C` | `#FAFAFA` |
+| `selected(line, gutter)` | `#1D233E`, `#212B59` | `#E7EBFE`, `#D8DEFD` |
+| `selection` | `#3B5CF659` | `#3B5CF63D` |
+| `accent(bg, icon)` | `#3B5CF6`, `#FFFFFF` | `#3B5CF6`, `#FFFFFF` |
+| `code_font` | IBM Plex Mono 13 / 440, lh 20 | same |
+
+**Contrast (WCAG ratios, computed):**
+- Primary text: dark 15.2:1 on add line, 15.4:1 on del line, 6.8:1 on add word, 10.2:1 on del word. Light: 12.7:1 or more on all four.
+- Line numbers on tinted gutters: dark 7.4:1 (add) and 6.5:1 (del); light 4.5:1 (add) and 5.1:1 (del).
+- `faint`: 4.9:1 on the dark hunk row, 4.9:1 on the light one.
+- Some syntax colors drop below 4.5:1 on word fills (for example, OpenCode's `#707070` operator scores 1.4:1). `DiffView` already runs every span through `legible(.., floor = 4.5)`, so keep word fills dark enough that the fix-up stays small.
+- Add vs delete differ only slightly in brightness, so color alone fails 1.4.1. The `+`/`−` gutter glyph and the 3 pt bar are what make them distinguishable.
+
+## 4. Typography (Inter via Kit, IBM Plex Mono for code)
+
+| Use | Style | Color |
+| --- | --- | --- |
+| Pane title ("Sessions", "Changes") | `ty.small_medium` 11 / 530, sentence case | tertiary |
+| Row text (session, turn, file name) | `ty.ui` 13 / 440, lh 20 | primary. Selected → `ty.ui_medium` 530 |
+| Directory part of a path | `ty.ui` 13 / 440 | tertiary |
+| Metadata (time, turn #, project path) | `ty.small` 11 / 440 | tertiary |
+| Badges ("Binary", "Truncated") | 11 / 530, 1 px border, radius 4 | secondary |
+| Counts, line numbers, `N/M` | mono 11.5 / 400, `.features("'tnum' 1")` | status / faint |
+| Code | mono 13 / 440, lh 20 | syntax |
+| Hunk header | mono 12 / 400 | `@@ … @@` faint, function name muted |
+
+Use only two weights (440 and 530), no italics, and no sizes above 13 in panes.
+
+## 5. Spacing and sizing (4 px grid, `tok::space` S1 = 4 … S6 = 24)
+
+| Item | Value |
+| --- | --- |
+| Sessions pane | default 240, min 200, max 360 |
+| Turns + files pane | default 300, min 240, max 440 |
+| Diff pane | flex, min 480. Below 1100 px window width, split mode falls back to unified |
+| Titlebar / diff toolbar / hint bar | 28 / 36 / 24 |
+| Project header / session row / turn row / file row | 24 / 28 / 28 / 26 |
+| Diff line / hunk header | 20 / 24 |
+| Row inset | 8 h-padding, 4 between glyph and text, 2 px selection bar at x = 0 |
+| Gutter | `DiffView` auto (min 3 digits + 2 ch), 3 pt change bar, 1 ch `+`/`−` column |
+| Radii | rows 4, segmented 6, popovers 8 (nothing larger) |
+| Borders | 1 px. Focus ring 2 px |
+
+## 6. Components
+
+| Component | Spec |
+| --- | --- |
+| **Project group header** | Chevron 10 px + project folder name (secondary 11 / 530) + session count (tertiary, right). Collapsible. No background. |
+| **Session row** | [live dot 6 px or empty slot] title, 1 line, ellipsis · relative time on the right (tertiary, e.g. `4m`). Running: live dot pulses, title primary. Idle: title secondary. |
+| **Turn row** | `#3` (mono tertiary) + first line of the prompt + `+18 −4` at right. **Range:** a 2 px accent rail in the left gutter joins the start and end rows, with 6 px dots at each end. Every row in the range gets `row.selected`. Shift+click or Shift+↑/↓ extends the range. |
+| **Uncommitted changes source** | Pinned above the turns: glyph `⎇` + "Uncommitted" + counts. Same row style. |
+| **Files header** | "Changes" + `3/12` (mono) + 2 px meter, full width under it (accent fill on `#FFFFFF14` track; flair ③). |
+| **File row** | [status glyph] `name` primary + `dir/` tertiary (the directory truncates first, from the middle) · `+N −M` · [viewed box 14 px]. Viewed: box fills with accent and a white ✓, name drops to secondary. Renamed: `old → new`, old part tertiary. |
+| **Diff toolbar** | Path (dir tertiary / name primary) · `+N −M` · ‹ › file arrows · `SegmentedControl` [Unified \| Split] · button "Mark viewed" (it becomes "Viewed ✓" with an accent outline). Height 36, `pane.diff` bg, 1 px bottom border. |
+| **Hunk header** | `gap` bg, full width, 24 tall: `@@ −12,7 +12,9 @@` faint + function context muted. Clicking expands the hidden lines (`FoldRow::Summary`). |
+| **Diff line (unified)** | old # · new # · `+`/`−`/space · code. 3 pt bar at the left edge on changed lines. |
+| **Diff line (split)** | old # · code ‖ new # · code. 1 px center `border`. The side with no line shows `empty`. |
+| **Keyboard hint bar** | 24 px, `pane.nav` bg, bottom of window. 4–5 `Keybind` chips + 1 word each: `j k` File · `n p` Hunk · `v` Viewed · `s` Split · `?` Keys. Hide with `?` → "Hide hints". |
+
+## 7. States (copy ≤ 8 words; glyph 20 px tertiary, at 1/3 of the pane height, one line, at most one button)
+
+| State | Where | Shows |
+| --- | --- | --- |
+| Not connected | whole window | plug glyph · "OpenCode not running" · button "Retry" · tertiary countdown `Retrying in 5s` |
+| Loading | the affected pane | `Skeleton` rows at real row heights after 300 ms. Nothing before that |
+| No sessions | sessions pane | "No sessions yet" |
+| Empty session | turns pane | "No turns yet" |
+| No changes in turn | files pane | "No file changes in this turn" |
+| Nothing selected | diff pane | "Select a file" + `j` keybind chip |
+| Error | the affected pane | "Couldn't load diff" · button "Retry" · error text 1 line, mono tertiary, selectable |
+| Large diff (truncated) | inside the diff | "Truncated" badge in the toolbar. Row at the cut: `Showing 2,000 of 18,450 lines` + button "Show all" |
+| Binary | diff pane | `◆ Binary file · 24 KB → 31 KB` |
+| Renamed, no content change | diff pane | `old/path → new/path · 100% similar` |
+
+## 8. Motion (Rune `tok::motion`)
+
+| What | Preset | Reduced motion |
+| --- | --- | --- |
+| Row selection / hover tint | `INSTANT` 0.1 s | instant |
+| Pane focus change (bar color) | `SNAP` 0.25 s | instant |
+| Viewed check (flair ②) | `POP` 0.25 s, bounce 0.15: box scales 0.85 → 1 while it fills | `REDUCED_FADE` |
+| Viewed meter width (flair ③) | `SETTLE` 0.3 s | instant |
+| Jump to hunk / file scroll | `SNAP` 0.25 s | instant jump |
+| Live dot (flair ①) | opacity 1 → 0.35 → 1, 1.6 s ease-in-out, loops only while running | static dot with a 1 px ring |
+| Skeleton → content | `CSS_ENTER` 150 ms fade | instant |
+
+Never animate list reordering, pane resizing, or arriving diff content.
+
+## 9. Keyboard
+
+| Key | Action |
+| --- | --- |
+| `j` / `k` | next / prev file |
+| `n` / `p` (also `]` / `[`) | next / prev hunk (moves on to the next file at the end) |
+| `v` | toggle viewed; jumps to the next unviewed file |
+| `s` | toggle unified / split |
+| `↑` `↓` | move in the focused pane · `Shift+↑↓` extends the turn range |
+| `Tab` / `Shift+Tab`, `1` `2` `3` | cycle / jump pane focus |
+| `u` | select "Uncommitted" |
+| `/` | filter files by path |
+| `Esc` | clear filter → collapse the range to one turn |
+| `r` | retry (when not connected or on error) |
+| `?` | show / hide the key hints |
+
+## 10. Copy rules
+
+- Buttons: verb first, ≤ 4 words, say what happens: "Mark viewed", "Show all", "Retry". Never "OK", "Done" or "Continue".
+- States: ≤ 8 words, plain fact, no period: "No file changes in this turn".
+- Tooltips: the action + its key, e.g. `Next hunk  n`. No sentences.
+- Errors: what failed + one action: "Couldn't load diff" + "Retry". Raw detail goes in one mono line, never a paragraph.
+- Prefer numbers over words: `3/12`, `+18 −4`, `4m`, `#3`.
+- Never use: emoji, exclamation marks, "Oops", "AI", "magic", or "simply".
+
+## 11. Sources
+
+1. GitHub, Mark files as viewed: https://github.blog/news-insights/product-news/mark-files-as-viewed/
+2. GitHub, Protanopia & deuteranopia themes: https://github.blog/changelog/2022-04-19-protanopia-deuteranopia-colorblind-themes-beta/
+3. Linear, A calmer interface: https://linear.app/now/behind-the-latest-design-refresh
+4. W3C, WCAG 2.2 SC 1.4.1 Use of Color: https://www.w3.org/WAI/WCAG22/Understanding/use-of-color.html
+5. delta, default diff colors: https://github.com/dandavison/delta/blob/main/src/color.rs
+6. difftastic manual: https://difftastic.wilfred.me.uk/introduction.html
+7. JetBrains, Diff Viewer: https://www.jetbrains.com/help/idea/differences-viewer.html
+8. Zed, Git: https://zed.dev/docs/git
+9. In-repo: Rune `themes/opencode` (theme.json v2 tokens), `rune-kit-core/src/diff/view/look.rs` (`DiffLook`), OpenCode Desktop `opencode-ui/src/palette.rs` (`diff_ink`)
