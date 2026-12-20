@@ -17,4 +17,6 @@ if [ "${1:-}" = --release ]; then
   profile=release
   shift
 fi
-exec cargo run --locked --manifest-path "$root/app/Cargo.toml" --profile "$profile" -- "$@"
+# Run from app/ so rustup uses the toolchain pinned in app/rust-toolchain.toml.
+cd "$root/app"
+exec cargo run --locked --profile "$profile" -- "$@"

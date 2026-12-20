@@ -12,7 +12,8 @@ if [ -x "$root/.build/cargo/bin/cargo" ]; then
 fi
 command -v cargo >/dev/null || { echo "Install Rust using https://rustup.rs and try again." >&2; exit 1; }
 
-cargo build --locked --release --manifest-path "$root/app/Cargo.toml"
+# Build from app/ so rustup uses the toolchain pinned in app/rust-toolchain.toml.
+(cd "$root/app" && cargo build --locked --release)
 
 version=$(sed -n 's/^version = "\(.*\)"$/\1/p' "$root/app/Cargo.toml" | head -n 1)
 arch=$(uname -m)
