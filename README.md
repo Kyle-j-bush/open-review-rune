@@ -29,6 +29,8 @@ It reads OpenCode's local service file (`~/.local/state/opencode/service.json`),
 | `↑` `↓` | Newer / older turn (`⇧` extends the range) |
 | `u` · `a` · `r` · `?` | Uncommitted · all turns · reload · hide keys |
 
+**Packages:** `sh package.sh` builds an optimized app into `dist/` (`Open Review.app` on macOS, `.tar.gz` on Linux, `.zip` on Windows via Git Bash). CI (`.github/workflows/build.yml`) lints, tests and packages all three on every push and pull request. Pushing a `v*` tag publishes a GitHub release. Builds are unsigned: on macOS, right-click → **Open** the first time; on Windows, SmartScreen asks once. Linux needs Wayland.
+
 Made-up data for screenshots: `sh review.sh --scene demo` (also `range`, `offline`). Live check against your running OpenCode: `cd app && cargo test -- --ignored live`. Design rules: [docs/design-system.md](docs/design-system.md).
 
 ## Review panel inside OpenCode Desktop
