@@ -12,6 +12,7 @@ use rune_http::{Client, ClientConfig, Request};
 
 /// Largest response body accepted, so one huge diff can't exhaust memory.
 const MAX_BODY: usize = 64 << 20;
+pub const LOCATION_CHANGE: &str = "Turn range spans a location change";
 
 /// Where and how to reach a running OpenCode server.
 #[derive(Clone, PartialEq, Eq)]
@@ -84,6 +85,16 @@ impl Endpoint {
         let response = Client::new().send(&request).map_err(|e| format!("Can't reach OpenCode: {e}"))?;
         match response.status() {
             200 => {}
+            400 => {
+                if let Ok(body) = response.read_to_end_limited(4096)
+                    && let Ok(text) = std::str::from_utf8(&body)
+                    && let Ok(doc) = rune_json::parse(text)
+                    && doc.root().get("message").and_then(|n| n.as_str()) == Some(LOCATION_CHANGE)
+                {
+                    return Err(LOCATION_CHANGE.into());
+                }
+                return Err("OpenCode answered 400".into());
+            }
             401 => return Err("OpenCode refused the password".to_owned()),
             status => return Err(format!("OpenCode answered {status}")),
         }
