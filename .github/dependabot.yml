@@ -12,9 +12,9 @@ updates:
         patterns: ["*"]
     open-pull-requests-limit: 5
 
-  # Action versions in .github/workflows.
+  # Action versions in .github/workflows and the shared setup action.
   - package-ecosystem: github-actions
-    directory: /
+    directories: ["/", "/.github/actions/rust"]
     schedule:
       interval: weekly
     groups:
