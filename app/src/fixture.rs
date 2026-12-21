@@ -1,6 +1,6 @@
 //! Made-up sessions for snapshots and tests, so captures never show real work.
 
-use crate::activity::{Activity, Kind, Status as Step, made_up};
+use crate::activity::{Activity, Kind, ResultPreview, Status as Step, made_up};
 use crate::model::{Change, Session, Status, Turn};
 use crate::state::{Conn, DiffKey, Source, State};
 
@@ -92,6 +92,12 @@ fn turn_three(ending: Ending) -> Activity {
         made_up(Kind::Edit, "Edited fetch.ts", "web/", Step::Done, at(31.0), &["web/fetch.ts"]),
         made_up(Kind::Run, "cargo test retry", "", Step::Running, at(39.0), &[]),
     ];
+    steps[1].previews = steps[1].files.iter().zip([
+        "pub fn delay(attempt: u32, base_ms: u64, max_ms: u64) -> u64 {\n    let factor = 1 << attempt.min(16);\n    (base_ms * factor).min(max_ms)\n}",
+        "export async function fetchWithRetry(url: string) {\n  return fetch(url);\n}",
+        "[retry]\nattempts = 3\nbase_ms = 100",
+        "[retry]\nenabled = true\nmax_ms = 250",
+    ]).map(|(path, text)| ResultPreview { input: path.clone(), range: "From line 12".into(), text: text.into() }).collect();
     steps[2].patches = vec![
         change("config/legacy.toml", Status::Deleted, legacy_patch()),
         change("config/retry.toml", Status::Modified, config_patch()),

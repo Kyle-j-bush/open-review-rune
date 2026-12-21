@@ -193,6 +193,8 @@ pub struct State {
     pub output_open: bool,
     /// The step whose output shows; `None` follows the latest command.
     pub run_pick: Option<usize>,
+    /// Timeline row and result within a group of reads or searches.
+    pub preview: Option<(usize, usize)>,
     /// The selected turns' timeline, once it has loaded for `activity_for`.
     pub activity: Option<Activity>,
     pub activity_for: Option<ActKey>,
@@ -247,6 +249,7 @@ impl State {
             list_width_saver: None,
             output_open: false,
             run_pick: None,
+            preview: None,
             activity: None,
             activity_for: None,
             activity_error: None,
@@ -452,6 +455,7 @@ impl State {
         self.dirty.activity = false;
         if key != self.activity_asked {
             self.run_pick = None;
+            self.preview = None;
             self.edit_pick = None;
             // The same session keeps its last timeline on screen until the next one arrives.
             let same_session = key.as_ref().zip(self.activity_for.as_ref()).is_some_and(|(a, b)| a.session == b.session);
@@ -493,12 +497,18 @@ impl State {
         on_latest && self.selected().is_some_and(|s| s.busy)
     }
 
-    /// Selecting a command must respect the user's last choice of panel size.
     pub fn pick_run(&mut self, step: usize) {
+        self.preview = None;
+        self.output_open = self.run_pick != Some(step) || !self.output_open;
         self.run_pick = Some(step);
     }
 
+    pub fn inspect(&mut self, step: usize) {
+        self.preview = (!matches!(self.preview, Some((i, _)) if i == step)).then_some((step, 0));
+    }
+
     pub fn pick_edit(&mut self, step: Option<usize>) {
+        self.preview = None;
         self.edit_pick = step.filter(|i| self.edit_pick != Some(*i)
             && self.current_activity().is_some_and(|a| a.steps.get(*i).is_some()));
         self.display_changes(None);
@@ -620,6 +630,7 @@ impl State {
     }
 
     fn clear_changes(&mut self) {
+        self.preview = None;
         self.edit_pick = None;
         self.snapshot = Loaded::default();
         self.changes.clear();
@@ -958,6 +969,13 @@ impl State {
                 {
                     self.edit_pick = None;
                 }
+                if let Some((i, _)) = self.preview {
+                    let old = self.activity.as_ref().and_then(|a| a.steps.get(i));
+                    let new = activity.steps.get(i);
+                    if old.map(|s| (s.start, s.kind)) != new.map(|s| (s.start, s.kind)) {
+                        self.preview = None;
+                    }
+                }
                 self.history = history.shared();
                 self.activity = Some(activity);
                 self.activity_for = Some(key);
@@ -1118,7 +1136,9 @@ impl State {
                 self.keys_open = false;
                 self.picker = None;
             }
+            Key::Escape if self.preview.is_some() => self.preview = None,
             Key::Escape if self.edit_pick.is_some() => self.pick_edit(None),
+            Key::Escape if self.output_open => self.output_open = false,
             Key::Text(t) => match t.as_str() {
                 "j" => self.step_file(true, tx),
                 "k" => self.step_file(false, tx),
@@ -1134,7 +1154,7 @@ impl State {
                 "u" if self.working_available() => self.select_source(Source::Working),
                 "a" => self.select_all_turns(),
                 "r" => self.reload(),
-                "o" => self.output_open = !self.output_open,
+                "o" => self.output_open = self.preview.take().is_some() || !self.output_open,
                 "t" if self.session.is_some() => self.picker = (self.picker != Some(Picker::Turn)).then_some(Picker::Turn),
                 "b" => self.sidebar.hidden = !self.sidebar.hidden,
                 "d" => self.sidebar.compact = !self.sidebar.compact,
@@ -1385,15 +1405,18 @@ mod tests {
     }
 
     #[test]
-    fn picking_another_command_preserves_output_visibility() {
+    fn selecting_activity_opens_and_toggles_the_matching_panel() {
         let mut s = with_session();
-        s.output_open = true;
+        s.inspect(1);
+        assert_eq!(s.preview, Some((1, 0)));
         s.pick_run(2);
+        assert_eq!(s.preview, None);
         assert!(s.output_open);
-        s.output_open = false;
+        s.pick_run(2);
+        assert!(!s.output_open);
         s.pick_run(5);
         assert_eq!(s.run_pick, Some(5));
-        assert!(!s.output_open);
+        assert!(s.output_open);
     }
 
     #[test]

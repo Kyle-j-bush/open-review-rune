@@ -32,7 +32,9 @@ Pick a turn, Shift-click for a range, or choose **All turns** or **Uncommitted**
 
 **Pin turn** keeps the newest turn in view as it updates and stays there when another turn starts. **Follow latest** jumps back to the newest turn. Choosing another turn or session clears the pin.
 
-Click a command in **Activity** to see the full, selectable shell input and recent output. Press `o` to toggle the panel. Git patches use syntax highlighting.
+Click any step in **Activity** to inspect it. For grouped reads and searches, use the arrows to move between recorded results. **Show diff** jumps to a changed file. Press `Esc` to close details. The preview uses the recorded text, so an old read can differ from the file on disk.
+
+Click a command to see its full, selectable shell input and recent output. Press `o` to toggle the panel. Git patches use syntax highlighting.
 
 Drag the divider between Activity and Changes to resize them vertically, or the divider beside the diff to resize the whole left column. Open Review remembers the column width between launches.
 

@@ -773,14 +773,14 @@ fn step_height(step: &Step) -> f32 {
 
 #[allow(clippy::too_many_arguments)]
 fn step_row(s: &State, k: &Kit, t: &Tokens, a: &Activity, i: usize, step: &Step, focus: bool, phase: Phase, last: bool) -> El {
-    let picked = s.run_pick == Some(i) || (s.output_open && s.run_pick.is_none() && a.last_run() == Some(i));
+    let picked = s.preview.is_some_and(|(row, _)| row == i)
+        || (s.preview.is_none() && s.output_open && s.run_pick.or_else(|| a.last_run()) == Some(i));
     let failed = step.status == activity::Status::Failed;
     let (fill, ink) = match (focus, step.status) {
-        _ if s.edit_pick == Some(i) => (Some(t.selected), t.accent),
+        _ if picked || s.edit_pick == Some(i) => (Some(t.selected), t.accent),
         (true, activity::Status::Running) => (Some(t.selected), t.accent),
         (true, activity::Status::Failed) => (Some(t.deleted_bg), t.deleted),
         (true, _) if phase == Phase::Done => (Some(t.added_bg), t.added),
-        _ if picked => (Some(t.hover), t.text),
         _ if failed => (None, t.deleted),
         _ => (None, t.text),
     };
@@ -823,7 +823,7 @@ fn step_row(s: &State, k: &Kit, t: &Tokens, a: &Activity, i: usize, step: &Step,
         .items_start()
         .radius(6.0)
         .fill(fill.unwrap_or(Color::TRANSPARENT))
-        .hover_fill(fill.unwrap_or(t.hover))
+        .hover_fill(t.hover)
         .help(help)
         .child(rail)
         .child(words)
@@ -831,19 +831,19 @@ fn step_row(s: &State, k: &Kit, t: &Tokens, a: &Activity, i: usize, step: &Step,
     if s.activity_is_stale() {
         return row_el; // A held timeline, about to be replaced: nothing to pick.
     }
+    let row_el = row_el.role("button").focusable(true).cursor(Cursor::Pointer);
     match step.kind {
-        Kind::Run => row_el.role("button").focusable(true).label(format!("Select command: {}", step.title)).on_press(move |s: &mut State| s.pick_run(i)),
-        _ if !step.patches.is_empty() => row_el.role("button").focusable(true)
+        Kind::Run => row_el.label(format!("Select command: {}", step.title)).on_press(move |s: &mut State| s.pick_run(i)),
+        _ if !step.patches.is_empty() => row_el
             .label(format!("Show saved edits: {}", step.title))
             .on_press(move |s: &mut State| s.pick_edit(Some(i))),
-        Kind::Edit | Kind::Agent if !step.files.is_empty() && (s.using_history() || step.files.len() > 1 || change_for(&s.changes, step).is_none()) =>
-            row_el.role("button").focusable(true).label(format!("Show files: {}", step.title))
-                .on_press(move |s: &mut State| s.pick_edit(Some(i))),
-        Kind::Edit | Kind::Read | Kind::Agent => match change_for(&s.changes, step) {
-            Some(file) => row_el.role("button").label(format!("Show {} in the diff", step.title)).on_press(move |s: &mut State, tx: &mut Tx| s.go_to_file(file, tx)),
-            None => row_el,
-        },
-        _ => row_el,
+        Kind::Edit if step.files.len() == 1 && step.status == activity::Status::Done
+            && let Some(file) = change_for(&s.changes, step) =>
+            row_el.label(format!("Show {} in the diff", step.title)).on_press(move |s: &mut State, tx: &mut Tx| {
+                s.preview = None;
+                s.go_to_file(file, tx);
+            }),
+        _ => row_el.label(format!("Inspect {}", step.title)).on_press(move |s: &mut State| s.inspect(i)),
     }
 }
 
@@ -1119,7 +1119,7 @@ fn diff_pane(s: &State, k: &Kit, t: &Tokens) -> El {
     if let Some(said) = s.shown_activity().map(|a| a.said.as_str()).filter(|w| !w.is_empty()) {
         pane = pane.child(said_row(k, t, said));
     }
-    let output = output_strip(s, k, t);
+    let output = activity_preview(s, k, t).or_else(|| output_strip(s, k, t));
     if s.changes.is_empty() {
         // The files list already says why it's empty.
         return pane.child(col().grow(1.0)).child(output.unwrap_or_else(el));
@@ -1179,6 +1179,68 @@ fn last_lines(text: &str, max: usize) -> &str {
         }
     }
     text
+}
+
+fn activity_preview(s: &State, k: &Kit, t: &Tokens) -> Option<El> {
+    let (i, index) = s.preview?;
+    let step = s.current_activity()?.steps.get(i)?;
+    let count = step.previews.len().max(1);
+    let index = index.min(count - 1);
+    let result = step.previews.get(index);
+    let input = result.map_or("", |r| r.input.as_str());
+    let output = result.map_or("", |r| r.text.as_str());
+    let (status, color) = match step.status {
+        activity::Status::Running => ("Running", t.accent),
+        activity::Status::Failed => ("Failed", t.deleted),
+        activity::Status::Done => ("Done", t.added),
+    };
+    let title = if step.kind == Kind::Prompt { "Prompt" } else { &step.title };
+    let mut bar = row().w_full().h(36.0).px(10.0).gap(8.0).items_center()
+        .child(icon(step_icon(step), 14.0).color(color))
+        .child(text(title.to_owned()).font(k.ty.ui_medium).color(t.text).max_lines(1).grow(1.0).shrink())
+        .child(text(status).font(k.ty.small_medium).color(color));
+    if step.kind != Kind::Prompt {
+        bar = bar.child(text(span(step.end.unwrap_or(s.now_ms) - step.start)).font(k.ty.mono).color(t.text3));
+    }
+    if count > 1 {
+        bar = bar.child(button(k, t, "prev-result", "‹").label("Previous result").disabled(index == 0)
+                .on_press(move |s: &mut State| s.preview = Some((i, index.saturating_sub(1)))))
+            .child(text(format!("{} / {count}", index + 1)).font(k.ty.mono).color(t.text2))
+            .child(button(k, t, "next-result", "›").label("Next result").disabled(index + 1 == count)
+                .on_press(move |s: &mut State| s.preview = Some((i, index + 1))));
+    }
+    bar = bar.child(button(k, t, "close-preview", "Close").help("Close details  Esc")
+        .on_press(|s: &mut State| s.preview = None));
+    let mut panel = col().key("activity-preview").w_full().fill(t.nav)
+        .border_sides([1.0, 0.0, 0.0, 0.0], t.border).child(bar);
+    if !input.is_empty() {
+        let mut context = row().w_full().fill(t.raised).px(10.0).py(6.0).gap(8.0).items_center()
+            .child(text(input.to_owned()).font(k.ty.mono).color(t.text).grow(1.0).shrink()
+                .selectable(true).max_lines(2).help(input.to_owned()));
+        if let Some(r) = result.filter(|r| !r.range.is_empty()) {
+            context = context.child(text(r.range.clone()).font(k.ty.small).color(t.text2));
+        }
+        if let Some(file) = s.changes.iter().position(|c| c.file == input) {
+            context = context.child(button(k, t, "preview-diff", "Show diff")
+                .on_press(move |s: &mut State, tx: &mut Tx| s.go_to_file(file, tx)));
+        }
+        panel = panel.child(context);
+    }
+    let body = if output.trim().is_empty() {
+        let reason = match step.status {
+            activity::Status::Running => "Waiting for the tool to return…",
+            _ if step.kind == Kind::Read => "File contents weren’t recorded for this read.",
+            _ if !step.detail.is_empty() => &step.detail,
+            _ => "No result was recorded for this step.",
+        };
+        text(reason.to_owned()).font(k.ty.ui).color(t.text2)
+    } else if step.kind == Kind::Read {
+        code(k, output, rune_kit::syntax::lang_for_path(input).unwrap_or("text"), t.text)
+    } else {
+        text(output.to_owned()).font(if step.kind == Kind::Search { k.ty.mono } else { k.ty.ui }).color(t.text)
+    };
+    Some(panel.child(col().key(format!("result-{i}-{index}")).w_full().max_h(240.0).px(12.0).py(10.0)
+        .scroll(ScrollSpec { stick_bottom: false }).child(body.wrap().selectable(true))))
 }
 
 fn code(k: &Kit, source: &str, lang: &str, ink: Color) -> El {

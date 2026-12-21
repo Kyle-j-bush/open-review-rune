@@ -64,6 +64,10 @@ fn main() {
             ("failed", fixture::failed),
             ("done", fixture::done),
             ("git", fixture::git),
+            ("read", |s| {
+                fixture::demo(s);
+                s.inspect(1);
+            }),
             ("offline", fixture::offline),
             ("update", |s| {
                 fixture::offline(s);

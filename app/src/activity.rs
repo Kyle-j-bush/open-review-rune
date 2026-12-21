@@ -8,8 +8,8 @@ use rune_json::Node;
 use crate::client::{Endpoint, encode};
 use crate::model::Change;
 
-/// Output kept per command, from its end.
-const OUTPUT_TAIL: usize = 16 * 1024;
+/// Keep the end of command logs and the beginning of other tool results.
+const PREVIEW_BYTES: usize = 16 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
@@ -30,6 +30,14 @@ pub enum Status {
     Failed,
 }
 
+/// One recorded result. Consecutive reads and searches share a timeline row.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ResultPreview {
+    pub input: String,
+    pub range: String,
+    pub text: String,
+}
+
 /// One row of the timeline: a prompt, a tool call, or a run of reads merged into one.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Step {
@@ -48,6 +56,7 @@ pub struct Step {
     pub child: Option<String>,
     /// Original shell input, including directory changes and multi-line scripts.
     pub command: String,
+    pub previews: Vec<ResultPreview>,
     /// A command's output (its end, when long).
     pub output: String,
     pub exit: Option<i64>,
@@ -184,18 +193,42 @@ fn parse_tool(p: Node<'_>) -> Tool {
             output.push_str(s(c, "/text"));
         }
     }
+    if output.is_empty() {
+        output.push_str(s(p, "/state/output"));
+    }
+    if output.is_empty() {
+        output.push_str(s(p, "/state/error"));
+    }
+    let name = s(p, "/name");
+    if matches!(name, "shell" | "bash") {
+        output = tail(&output, PREVIEW_BYTES);
+    } else if output.len() > PREVIEW_BYTES {
+        output.truncate(output.floor_char_boundary(PREVIEW_BYTES));
+        output.push_str("\n… Preview truncated");
+    }
     Tool {
-        name: s(p, "/name").to_owned(),
+        name: name.to_owned(),
         status: state.map(|st| s(st, "/status")).unwrap_or_default().to_owned(),
         path: [input("path"), input("filePath")].into_iter().find(|v| !v.is_empty()).unwrap_or_default(),
         command: input("command"),
         pattern: [input("pattern"), input("query"), input("url")].into_iter().find(|v| !v.is_empty()).unwrap_or_default(),
-        description: input("description"),
+        description: match name {
+            "question" => s(p, "/state/input/questions/0/question").to_owned(),
+            "read" => {
+                let first = num(p, "/state/input/offset").unwrap_or(1.0).max(1.0) as u64;
+                match num(p, "/state/input/limit").map(|n| n as u64) {
+                    Some(n) if n > 0 => format!("Requested lines {first}–{}", first.saturating_add(n - 1)),
+                    _ if first > 1 => format!("From line {first}"),
+                    _ => String::new(),
+                }
+            }
+            _ => input("description"),
+        },
         files,
         patches,
         child: p.pointer("/state/metadata/sessionID").and_then(|v| v.as_str()).map(str::to_owned),
         exit: state.and_then(|st| st.pointer("/metadata/exit")).and_then(|n| n.as_i64()),
-        output: tail(&output, OUTPUT_TAIL),
+        output,
         start: num(p, "/time/created").unwrap_or(0.0),
         end: num(p, "/time/completed"),
     }
@@ -339,7 +372,18 @@ fn step_from(tool: &Tool, root: &str) -> Step {
         }
     }
     let child = if kind == Kind::Agent { tool.child.clone() } else { None };
-    Step { kind, title, detail, status, start: tool.start, end: tool.end, files, patches, child, command: tool.command.clone(), output, exit: tool.exit }
+    let mut previews = Vec::new();
+    if kind != Kind::Run && patches.is_empty() {
+        let input = match kind {
+            Kind::Search | Kind::Web => [tool.pattern.as_str(), path.as_str()].into_iter()
+                .filter(|s| !s.is_empty()).collect::<Vec<_>>().join("  ·  "),
+            _ if !files.is_empty() => files.join("\n"),
+            _ => tool.description.clone(),
+        };
+        let range = if kind == Kind::Read { tool.description.clone() } else { String::new() };
+        previews.push(ResultPreview { input, range, text: tool.output.clone() });
+    }
+    Step { kind, title, detail, status, start: tool.start, end: tool.end, files, patches, child, command: tool.command.clone(), previews, output, exit: tool.exit }
 }
 
 /// Folds a step into the one before when both are finished reads (or searches).
@@ -356,6 +400,7 @@ fn push(steps: &mut Vec<Step>, step: Step) {
             }
         }
         last.end = step.end.or(last.end);
+        last.previews.extend(step.previews);
         if last.kind == Kind::Read {
             last.title = if last.files.len() == 1 { format!("Read {}", split(&last.files[0]).1) } else { format!("Read {} files", last.files.len()) };
         } else {
@@ -392,6 +437,7 @@ fn build(msgs: &[Msg], from: &str, until: Option<&str>, root: &str) -> Activity 
                     patches: Vec::new(),
                     child: None,
                     command: String::new(),
+                    previews: vec![ResultPreview { input: String::new(), range: String::new(), text: text.clone() }],
                     output: String::new(),
                     exit: None,
                 });
@@ -585,6 +631,9 @@ pub fn made_up(kind: Kind, title: &str, detail: &str, status: Status, start: f64
         patches: Vec::new(),
         child: None,
         command: if kind == Kind::Run { title.to_owned() } else { String::new() },
+        previews: if kind == Kind::Prompt {
+            vec![ResultPreview { input: String::new(), range: String::new(), text: title.to_owned() }]
+        } else { Vec::new() },
         output: String::new(),
         exit: None,
     }
@@ -603,8 +652,8 @@ mod tests {
         ]},
         {"id":"msg_a1","type":"assistant","agent":"build","model":{"id":"opus"},"time":{"created":2000,"completed":4000},"content":[
             {"type":"reasoning","text":"hm"},
-            {"type":"tool","name":"read","state":{"status":"completed","input":{"path":"/r/src/net/a.rs"}},"time":{"created":2000,"completed":2100}},
-            {"type":"tool","name":"read","state":{"status":"completed","input":{"path":"/r/tests/b.rs"}},"time":{"created":2200,"completed":2300}},
+            {"type":"tool","name":"read","state":{"status":"completed","input":{"path":"/r/src/net/a.rs","offset":12,"limit":4},"content":[{"text":"fn retry() {}"}]},"time":{"created":2000,"completed":2100}},
+            {"type":"tool","name":"read","state":{"status":"completed","input":{"path":"/r/tests/b.rs"},"output":"test"},"time":{"created":2200,"completed":2300}},
             {"type":"tool","name":"edit","state":{"status":"completed","input":{"path":"src/net/a.rs"},"metadata":{"files":[{"file":"src/net/a.rs"}]}},"time":{"created":3000,"completed":3100}}
         ]},
         {"id":"msg_u1","type":"user","time":{"created":1000},"text":"\n Add jitter \nplease"}
@@ -623,6 +672,11 @@ mod tests {
         let titles: Vec<&str> = a.steps.iter().map(|s| s.title.as_str()).collect();
         assert_eq!(titles, ["Add jitter", "Read 2 files", "Edited a.rs", "cargo test retry"]);
         assert_eq!(a.steps[1].detail, "src/net/  ·  tests/");
+        assert_eq!(a.steps[0].previews[0].text, "\n Add jitter \nplease");
+        assert_eq!(a.steps[1].previews[0].text, "fn retry() {}");
+        assert_eq!(a.steps[1].previews[0].range, "Requested lines 12–15");
+        assert_eq!(a.steps[1].previews[1].input, "tests/b.rs");
+        assert_eq!(a.steps[1].previews[1].text, "test");
         assert_eq!(a.steps[3].status, Status::Failed);
         assert_eq!(a.steps[3].detail, "exit 101");
         assert_eq!(a.steps[3].command, "cd /r/app && cargo test retry\ngit status");
@@ -632,6 +686,19 @@ mod tests {
         assert_eq!((a.start, a.end), (1000.0, Some(8000.0)));
         assert_eq!(a.phase(false), Phase::Failed, "the last check failed");
         assert_eq!(a.last_run(), Some(3));
+    }
+
+    #[test]
+    fn merged_searches_keep_each_query_and_result() {
+        let mut steps = Vec::new();
+        for pattern in ["retry", "delay"] {
+            let tool = Tool { name: "grep".into(), path: "/r/src".into(), pattern: pattern.into(),
+                output: format!("found {pattern}"), ..Tool::default() };
+            push(&mut steps, step_from(&tool, "/r"));
+        }
+        assert_eq!(steps.len(), 1);
+        assert_eq!(steps[0].previews[0].input, "retry  ·  src");
+        assert_eq!(steps[0].previews[1].text, "found delay");
     }
 
     #[test]
