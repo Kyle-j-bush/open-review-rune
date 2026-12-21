@@ -752,7 +752,7 @@ fn step_row(s: &State, k: &Kit, t: &Tokens, a: &Activity, i: usize, step: &Step,
             row_el.role("button").focusable(true).label(format!("Show files: {}", step.title))
                 .on_press(move |s: &mut State| s.pick_edit(Some(i))),
         Kind::Edit | Kind::Read | Kind::Agent => match change_for(&s.changes, step) {
-            Some(file) => row_el.role("button").label(format!("Show {} in the diff", step.title)).on_press(move |s: &mut State, tx: &mut Tx| s.diff.scroll_to_file(file, tx)),
+            Some(file) => row_el.role("button").label(format!("Show {} in the diff", step.title)).on_press(move |s: &mut State, tx: &mut Tx| s.go_to_file(file, tx)),
             None => row_el,
         },
         _ => row_el,
@@ -871,7 +871,7 @@ fn files_section(s: &State, k: &Kit, t: &Tokens) -> El {
         };
         list = list.child(note(k, t, words));
     }
-    let current = s.diff.visible_file();
+    let current = s.current_file();
     for (i, change) in s.changes.iter().enumerate() {
         list = list.child(file_row(s, k, t, i, change, i == current));
     }
@@ -892,7 +892,7 @@ fn file_row(s: &State, k: &Kit, t: &Tokens, i: usize, change: &Change, current: 
         .child(path_label(k, t, &change.file, current, viewed, true))
         .child(api_mark(k, t, s.symbols.get(i).map_or(&[][..], Vec::as_slice)))
         .child(counts(k, t, change.additions, change.deletions))
-        .on_press(move |s: &mut State, tx: &mut Tx| s.diff.scroll_to_file(i, tx))
+        .on_press(move |s: &mut State, tx: &mut Tx| s.go_to_file(i, tx))
 }
 
 /// A small mark on files that change public API; red when it may break callers.
@@ -949,6 +949,7 @@ fn diff_pane(s: &State, k: &Kit, t: &Tokens) -> El {
         .fold_row(FoldRow::Summary)
         .header_height(28.0)
         .file_header(move |s: &State, file, collapsed| file_header(s, &header_k, &header_t, file, collapsed))
+        .on_visible_rows(|s: &mut State, _| s.on_visible_rows())
         .build(s, k);
     pane.child(diff).child(output.unwrap_or_else(el))
 }
@@ -1053,7 +1054,7 @@ fn toolbar(s: &State, k: &Kit, t: &Tokens) -> El {
     if s.changes.is_empty() {
         return el();
     }
-    let current = s.diff.visible_file() + 1;
+    let current = s.current_file() + 1;
     let unit = if s.using_history() { "Patch" } else { "File" };
     let position = format!("{unit} {current} of {}", s.changes.len());
     let split = s.diff.mode() == DiffMode::Split;
@@ -1065,10 +1066,10 @@ fn toolbar(s: &State, k: &Kit, t: &Tokens) -> El {
         });
     row().key("toolbar").w_full().h(size::TOOLBAR_H).px(8.0).gap(4.0).items_center().border_sides([0.0, 0.0, 1.0, 0.0], t.border)
         .child(crumb_button(t, "prev-file", &ic::CHEVRON_LEFT, "Previous file  k").disabled(current == 1)
-            .on_press(|s: &mut State, tx: &mut Tx| _ = s.diff.next_file(false, tx)))
+            .on_press(|s: &mut State, tx: &mut Tx| s.step_file(false, tx)))
         .child(tabular(text(position).font(k.ty.small_medium).color(t.text2)))
         .child(crumb_button(t, "next-file", &ic::CHEVRON_RIGHT, "Next file  j").disabled(current == s.changes.len())
-            .on_press(|s: &mut State, tx: &mut Tx| _ = s.diff.next_file(true, tx)))
+            .on_press(|s: &mut State, tx: &mut Tx| s.step_file(true, tx)))
         .child(spacer())
         .child(whole_all_button(s, k, t))
         .child(symbols_button(s, k, t))

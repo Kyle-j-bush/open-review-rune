@@ -6,7 +6,7 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
 
 use rune::{Key, KeyEvent, Latest, Tx, WakeKey, Waker};
-use rune_kit::diff::{DiffMode, DiffState, Expand, FileDiff, parse_folded};
+use rune_kit::diff::{DiffMode, DiffState, Expand, FileDiff, LineRef, Side, parse_folded};
 
 use crate::activity::{self, Activity, Kind};
 use crate::client::{self, Endpoint, Event};
@@ -70,6 +70,14 @@ impl Source {
 pub enum DiffKey {
     Working { session: String, directory: String },
     Turns { session: String, from: String, to: String },
+}
+
+/// Where navigation last put the reader. `seen` turns on once it has been on screen.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Target {
+    pub file: usize,
+    pub line: Option<LineRef>,
+    pub seen: bool,
 }
 
 /// Which timeline a request is for: user message `from` up to `until` (the next turn's prompt).
@@ -144,6 +152,8 @@ pub struct State {
     pub symbols: Vec<Vec<SymbolChange>>,
     /// The symbol map shows in place of the diff.
     pub symbol_map: bool,
+    /// Where navigation last put the reader; see [`State::current_file`].
+    pub target: Option<Target>,
     /// Every file shows whole, not just the lines around its changes (`f`).
     pub whole_all: bool,
     /// Paths shown whole one by one, from their file headers; kept across reloads.
@@ -196,6 +206,7 @@ impl State {
             marks: Vec::new(),
             symbols: Vec::new(),
             symbol_map: false,
+            target: None,
             whole_all: false,
             whole_files: HashSet::new(),
             changes_for: None,
@@ -540,15 +551,83 @@ impl State {
         if now {
             let count = self.changes.len();
             if let Some(next) = (1..count).map(|d| (file + d) % count).find(|&i| !self.is_viewed(i)) {
-                self.diff.scroll_to_file(next, tx);
+                self.go_to_file(next, tx);
             }
         }
     }
 
     /// Scrolls the diff to `file`'s line `line` (on the old side when `old_side`).
     pub fn jump_to_symbol(&mut self, file: usize, line: u32, old_side: bool, tx: &mut Tx) {
-        let side = if old_side { rune_kit::diff::Side::Old } else { rune_kit::diff::Side::New };
-        self.diff.scroll_to_line(file, rune_kit::diff::LineRef::new(side, line), tx);
+        let side = if old_side { Side::Old } else { Side::New };
+        self.go_to_line(file, LineRef::new(side, line), tx);
+    }
+
+    // ---- where the reader is ----
+
+    /// The file being read: the one navigation last put you in (a file row, `j`/`k`, a symbol)
+    /// while it's on screen, else the file at the top of the diff. Rune's own `visible_file`
+    /// follows the top row, so after a jump into the last file, which can't scroll to the top,
+    /// it names the file above. The toolbar, the Changes highlight, `v` and `f` all use this.
+    pub fn current_file(&self) -> usize {
+        match self.target {
+            Some(t) if t.file < self.changes.len() && (!t.seen || self.on_screen(t)) => t.file,
+            _ => self.diff.visible_file(),
+        }
+    }
+
+    /// Scrolls `file`'s header to the top and makes it the current file.
+    pub fn go_to_file(&mut self, file: usize, tx: &mut Tx) {
+        self.diff.scroll_to_file(file, tx);
+        self.target = Some(Target { file, line: None, seen: false });
+    }
+
+    /// Scrolls to `file`'s line `at` and makes it the current file and line.
+    pub fn go_to_line(&mut self, file: usize, at: LineRef, tx: &mut Tx) {
+        self.diff.scroll_to_line(file, at, tx);
+        self.target = Some(Target { file, line: Some(at), seen: false });
+    }
+
+    /// Next or previous file from the current one (`j`/`k`, the toolbar arrows).
+    pub fn step_file(&mut self, forward: bool, tx: &mut Tx) {
+        if self.diff.only().is_some() {
+            return;
+        }
+        let at = self.current_file();
+        let to = if forward { at + 1 } else { at.wrapping_sub(1) };
+        if to < self.changes.len() {
+            self.go_to_file(to, tx);
+        }
+    }
+
+    /// Next or previous change (`n`/`p`); the file it lands in becomes current.
+    fn step_hunk(&mut self, forward: bool, tx: &mut Tx) {
+        if self.diff.next_hunk(forward, tx) {
+            self.target = Some(Target { file: self.diff.visible_file(), line: None, seen: false });
+        }
+    }
+
+    /// The diff scrolled: once the target has been on screen, scrolling it away lets the top
+    /// of the diff decide again. The reveal animates, so a target counts only after it shows.
+    pub fn on_visible_rows(&mut self) -> bool {
+        let Some(t) = self.target else { return false };
+        let shown = self.on_screen(t);
+        match (t.seen, shown) {
+            (false, true) => self.target = Some(Target { seen: true, ..t }),
+            (true, false) => self.target = None,
+            _ => return false,
+        }
+        true
+    }
+
+    fn on_screen(&self, t: Target) -> bool {
+        let rows = self.diff.visible_rows();
+        if rows.is_empty() {
+            return false;
+        }
+        match t.line {
+            Some(at) => self.diff.row_of_line(t.file, at.side, at.line).is_some_and(|r| rows.contains(&r)),
+            None => rows.into_iter().any(|r| self.diff.row_meta(r).is_some_and(|m| m.file == t.file)),
+        }
     }
 
     pub fn set_split(&mut self, split: bool) {
@@ -569,9 +648,9 @@ impl State {
 
     /// Every file whole, or back to changes with context (`f`). Stays on the file you're reading.
     pub fn toggle_whole_all(&mut self, tx: &mut Tx) {
-        let file = self.diff.visible_file();
+        let file = self.current_file();
         self.flip_whole_all();
-        self.diff.scroll_to_file(file, tx);
+        self.go_to_file(file, tx);
     }
 
     fn flip_whole_all(&mut self) {
@@ -583,7 +662,7 @@ impl State {
     /// One file whole, or back to changes with context, from its header.
     pub fn toggle_whole_file(&mut self, file: usize, tx: &mut Tx) {
         self.flip_whole_file(file);
-        self.diff.scroll_to_file(file, tx);
+        self.go_to_file(file, tx);
     }
 
     fn flip_whole_file(&mut self, file: usize) {
@@ -829,7 +908,8 @@ impl State {
         if loaded.changes[range.clone()] == self.changes && loaded.marks[range.clone()] == self.marks {
             return; // Nothing new: keep scroll, folds and selection exactly as they are.
         }
-        let current = self.changes.get(self.diff.visible_file()).cloned();
+        let current = self.changes.get(self.current_file()).cloned();
+        self.target = None; // file indexes change with the new list
         if range.len() == loaded.files.len() {
             self.diff.set_shared_files(loaded.files.clone());
         } else {
@@ -848,7 +928,7 @@ impl State {
         if let (Some(file), Some(tx)) = (current, tx)
             && let Some(i) = self.changes.iter().position(|c| c == &file).or_else(|| self.changes.iter().position(|c| c.file == file.file))
         {
-            self.diff.scroll_to_file(i, tx);
+            self.go_to_file(i, tx);
         }
     }
 
@@ -867,12 +947,12 @@ impl State {
             }
             Key::Escape if self.edit_pick.is_some() => self.pick_edit(None),
             Key::Text(t) => match t.as_str() {
-                "j" => _ = self.diff.next_file(true, tx),
-                "k" => _ = self.diff.next_file(false, tx),
-                "n" | "]" => _ = self.diff.next_hunk(true, tx),
-                "p" | "[" => _ = self.diff.next_hunk(false, tx),
+                "j" => self.step_file(true, tx),
+                "k" => self.step_file(false, tx),
+                "n" | "]" => self.step_hunk(true, tx),
+                "p" | "[" => self.step_hunk(false, tx),
                 "v" => {
-                    let file = self.diff.visible_file();
+                    let file = self.current_file();
                     self.toggle_viewed(file, tx);
                 }
                 "s" => self.set_split(self.diff.mode() != DiffMode::Split),
@@ -1078,6 +1158,26 @@ mod tests {
         s.apply_turns("ses_2", Ok(turns(1)));
         s.pump();
         assert!(s.shown_activity().is_none());
+    }
+
+    #[test]
+    fn a_jump_target_is_the_current_file_until_it_scrolls_away() {
+        let mut s = with_session();
+        s.apply_turns("ses_1", Ok(turns(1)));
+        let key = s.diff_key().unwrap();
+        s.show_changes(key, vec![change("a.rs"), change("b.rs"), change("c.rs")]);
+        assert_eq!(s.current_file(), 0);
+        // Jumped to c.rs's line 1; the reveal hasn't drawn yet, so it's current regardless.
+        s.target = Some(Target { file: 2, line: Some(LineRef::new(Side::New, 1)), seen: false });
+        assert_eq!(s.current_file(), 2, "not the file at the top of the diff");
+        // Once seen, a target that's off screen hands back to the top of the diff.
+        s.target = Some(Target { file: 2, line: None, seen: true });
+        assert_eq!(s.current_file(), 0, "no rows laid out in a test, so it's off screen");
+        assert!(s.on_visible_rows(), "an off-screen seen target is dropped");
+        assert_eq!(s.target, None);
+        // A stale index after the list shrank is ignored.
+        s.target = Some(Target { file: 9, line: None, seen: false });
+        assert_eq!(s.current_file(), 0);
     }
 
     /// A patch the way OpenCode sends it: the whole 40-line file, one line changed in the middle.
