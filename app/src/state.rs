@@ -81,6 +81,15 @@ pub struct ActKey {
     pub root: String,
 }
 
+/// The Activity list's growth stack, named for `Tx::grow_visible_tail`.
+pub const ACTIVITY_ROWS: &str = "activity-rows";
+
+/// The timeline gained rows or changed its trailing row: a live arrival to animate.
+fn grew(old: &Activity, new: &Activity) -> bool {
+    new.steps.len() > old.steps.len() || new.between != old.between || new.error != old.error
+        || new.steps.iter().zip(&old.steps).any(|(a, b)| a.detail.is_empty() != b.detail.is_empty())
+}
+
 /// A diff ready to show: parsed and marked off the UI thread.
 #[derive(Default)]
 struct Loaded<F = Vec<FileDiff>> {
@@ -328,13 +337,33 @@ impl State {
         (self.activity_for.as_ref() == Some(&key)).then_some(self.activity.as_ref()).flatten()
     }
 
+    /// The timeline the panes show: the selection's, or while the next one loads for the same
+    /// session (a new turn, another pick), the one before it, so nothing flashes "Loading".
+    pub fn shown_activity(&self) -> Option<&Activity> {
+        if let Some(a) = self.current_activity() {
+            return Some(a);
+        }
+        let key = self.act_key()?;
+        let held = self.activity_for.as_ref()?;
+        (held.session == key.session && self.activity_error.is_none()).then_some(self.activity.as_ref()).flatten()
+    }
+
+    /// True while an older timeline stands in for the one loading.
+    pub fn activity_is_stale(&self) -> bool {
+        self.current_activity().is_none() && self.shown_activity().is_some()
+    }
+
     fn request_activity(&mut self, key: Option<ActKey>) {
         self.dirty.activity = false;
         if key != self.activity_asked {
             self.run_pick = None;
             self.edit_pick = None;
-            self.activity = None;
-            self.activity_for = None;
+            // The same session keeps its last timeline on screen until the next one arrives.
+            let same_session = key.as_ref().zip(self.activity_for.as_ref()).is_some_and(|(a, b)| a.session == b.session);
+            if !same_session {
+                self.activity = None;
+                self.activity_for = None;
+            }
             self.activity_error = None;
             self.history = Loaded::default();
             self.display_changes(None);
@@ -656,12 +685,20 @@ impl State {
         self.dirty.diff |= (touches_diff || child) && matches!(event.kind.as_str(), "session.step.ended" | "session.idle" | "session.moved");
     }
 
-    fn apply_activity(&mut self, key: ActKey, answer: Answer<(Activity, Loaded)>, tx: Option<&mut Tx>) {
+    fn apply_activity(&mut self, key: ActKey, answer: Answer<(Activity, Loaded)>, mut tx: Option<&mut Tx>) {
         if self.act_key().as_ref() != Some(&key) {
             return;
         }
         match answer {
             Ok((activity, history)) => {
+                // New steps on the timeline already showing grow in at the bottom; a different
+                // timeline (another turn) lands at once.
+                if let Some(tx) = tx.as_deref_mut()
+                    && self.activity_for.as_ref() == Some(&key)
+                    && self.activity.as_ref().is_some_and(|old| grew(old, &activity))
+                {
+                    tx.grow_visible_tail(ACTIVITY_ROWS);
+                }
                 if let Some(i) = self.edit_pick
                     && self.activity.as_ref().and_then(|a| a.steps.get(i)).map(|s| s.start) != activity.steps.get(i).map(|s| s.start)
                 {
@@ -1018,6 +1055,29 @@ mod tests {
         s.apply_turns("ses_1", Ok(turns(4)));
         assert_eq!(s.source, Source::Turns(3, 3), "was on the latest, so it follows");
         assert!(s.changes.is_empty() && s.changes_for.is_none(), "the old turn's files are gone");
+    }
+
+    #[test]
+    fn a_new_turn_keeps_the_old_timeline_until_its_own_loads() {
+        let mut s = with_session();
+        s.apply_turns("ses_1", Ok(turns(3)));
+        s.show_activity(Activity { said: "turn 2".into(), ..Activity::default() });
+        s.apply_turns("ses_1", Ok(turns(4)));
+        s.pump();
+        assert!(s.current_activity().is_none(), "turn 3's timeline hasn't loaded");
+        assert_eq!(s.shown_activity().map(|a| a.said.as_str()), Some("turn 2"), "turn 2's stays on screen");
+        assert!(s.activity_is_stale(), "its rows take no clicks");
+
+        s.show_activity(Activity { said: "turn 3".into(), ..Activity::default() });
+        assert_eq!(s.shown_activity().map(|a| a.said.as_str()), Some("turn 3"));
+        assert!(!s.activity_is_stale());
+
+        // Another session never shows this one's timeline.
+        s.sessions.push(Session { id: "ses_2".into(), ..session("ses_2") });
+        s.select_session("ses_2".into());
+        s.apply_turns("ses_2", Ok(turns(1)));
+        s.pump();
+        assert!(s.shown_activity().is_none());
     }
 
     /// A patch the way OpenCode sends it: the whole 40-line file, one line changed in the middle.

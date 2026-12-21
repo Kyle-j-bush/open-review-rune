@@ -40,5 +40,7 @@ Docs: `docs/rune/` (start at `docs/rune/README.md`). Checked examples: `docs/run
 | Views that stay on get a toggle button with `checked` (`docs/design-system.md` §6) | Accent border and words while on; a fill alone is too faint in dark mode |
 | Flush writers in `App::on_quit` (01, 04) | Detached threads die with the process |
 | Use one accent (05) | Reserve semantic colors for status |
+| Live lists: `col().key(K).growth(GrowthSpec::default()).virtualize(est)` inside a `stick_bottom` scroll, and `tx.grow_visible_tail(K)` only on a live arrival (02, 06) | Rows grow in and the pinned bottom glides; `virtualize` without `growth` (or outside a scroll) panics in layout |
+| Hold the last result while a sibling request loads (04) | Clearing to "Loading" on every key change flashes; drop the held result only when the scope (session) changes |
 | Run Cargo from `app/`, not `--manifest-path` from the root | rustup only reads `app/rust-toolchain.toml` from the current folder; elsewhere it silently uses the default toolchain |
 | App icons come from the bundle and the `.exe` resource | This Rune rev has no public window-icon API; the Dock, Finder, Explorer and taskbar read the packaged icon |

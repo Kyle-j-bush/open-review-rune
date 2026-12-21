@@ -1,14 +1,14 @@
 //! Sessions on the left; on the right, what the agent is doing now over its timeline, the changed
 //! files and the diff. Layout follows `docs/design-system.md`.
 
-use rune::{Align, Color, Cursor, Cx, Cycle, El, Icon, ScrollSpec, Side, Tx, col, el, icon, row, text};
+use rune::{Align, Color, Cursor, Cx, Cycle, El, GrowthSpec, Icon, ScrollSpec, Side, Tx, col, el, icon, row, text};
 use rune_kit::diff::{DiffMode, DiffView, FoldRow};
 use rune_kit::{Kit, SegmentedControl};
 use rune_theme_opencode::icons as ic;
 
 use crate::activity::{self, Activity, Kind, Phase, Step};
 use crate::model::{Change, Status};
-use crate::state::{Conn, Picker, Source, State};
+use crate::state::{ACTIVITY_ROWS, Conn, Picker, Source, State};
 use crate::theme::{self, Tokens, size};
 
 pub mod sidebar;
@@ -634,7 +634,7 @@ fn now_header(s: &State, k: &Kit, t: &Tokens, width: f32, inset: f32) -> El {
     let header = col().key("now").w_full().h(size::HEADER_H).px(12.0).fill(t.list)
         .border_sides([0.0, 0.0, 1.0, 0.0], t.border).child(breadcrumb(s, k, t, inset));
     if s.session.is_none() { return header; }
-    let Some(a) = s.current_activity() else {
+    let Some(a) = s.shown_activity() else {
         let words = if s.activity_error.is_some() { "Couldn't load activity" }
             else if s.turns_ready() && s.turns.is_empty() { "No turns yet" }
             else { "Loading activity" };
@@ -740,6 +740,9 @@ fn step_row(s: &State, k: &Kit, t: &Tokens, a: &Activity, i: usize, step: &Step,
         .child(rail)
         .child(words)
         .child(when);
+    if s.activity_is_stale() {
+        return row_el; // A held timeline, about to be replaced: nothing to pick.
+    }
     match step.kind {
         Kind::Run => row_el.role("button").label(format!("Select command: {}", step.title)).on_press(move |s: &mut State| s.pick_run(i)),
         _ if !step.patches.is_empty() => row_el.role("button").focusable(true)
@@ -778,7 +781,7 @@ fn trailing_row(k: &Kit, key: &str, glyph: &'static Icon, words: &str, color: Co
 }
 
 fn activity_section(s: &State, k: &Kit, t: &Tokens) -> El {
-    let a = s.current_activity();
+    let a = s.shown_activity();
     let mut header = pane_header(k, t, "Activity");
     if let Some(a) = a {
         let n = a.steps.iter().filter(|x| x.kind != Kind::Prompt).count();
@@ -798,16 +801,20 @@ fn activity_section(s: &State, k: &Kit, t: &Tokens) -> El {
             let between = a.between.filter(|_| live);
             let stopped = a.error.as_deref().filter(|_| !live);
             let n = a.steps.len();
+            let mut rows: Vec<El> = Vec::with_capacity(n + 1);
             for (i, step) in a.steps.iter().enumerate() {
                 let last = i + 1 == n && between.is_none() && stopped.is_none();
-                list = list.child(step_row(s, k, t, a, i, step, focus == Some(i), phase, last));
+                rows.push(step_row(s, k, t, a, i, step, focus == Some(i), phase, last));
             }
             if let Some(what) = between {
-                list = list.child(trailing_row(k, "between", &ic::BRAIN, what, t.accent, t.selected, true));
+                rows.push(trailing_row(k, "between", &ic::BRAIN, what, t.accent, t.selected, true));
             }
             if let Some(why) = stopped {
-                list = list.child(trailing_row(k, "stopped", &ic::WARNING, why, t.deleted, t.deleted_bg, false));
+                rows.push(trailing_row(k, "stopped", &ic::WARNING, why, t.deleted, t.deleted_bg, false));
             }
+            // A growth stack: steps that arrive live grow in at the bottom (`State::apply_activity`
+            // asks for it) and the pinned bottom glides with them instead of jumping.
+            list = list.child(col().key(ACTIVITY_ROWS).w_full().growth(GrowthSpec::default()).virtualize(40.0).children(rows));
         }
     }
     col().key("activity").w_full().child(header).child(list)
@@ -926,7 +933,7 @@ fn diff_pane(s: &State, k: &Kit, t: &Tokens) -> El {
     if s.symbol_map && !s.changes.is_empty() {
         pane = pane.child(symbols::symbol_map(s, k, t));
     }
-    if let Some(said) = s.current_activity().map(|a| a.said.as_str()).filter(|w| !w.is_empty()) {
+    if let Some(said) = s.shown_activity().map(|a| a.said.as_str()).filter(|w| !w.is_empty()) {
         pane = pane.child(said_row(k, t, said));
     }
     let output = output_strip(s, k, t);
@@ -978,7 +985,7 @@ fn last_lines(text: &str, max: usize) -> &str {
 
 /// The picked command (or the latest): status, command, exit and time; its output opens below (`o`).
 fn output_strip(s: &State, k: &Kit, t: &Tokens) -> Option<El> {
-    let a = s.current_activity()?;
+    let a = s.shown_activity()?;
     let i = s.run_pick.filter(|&i| a.steps.get(i).is_some_and(|x| x.kind == Kind::Run)).or(a.last_run())?;
     let step = &a.steps[i];
     let (glyph, color) = match step.status {
