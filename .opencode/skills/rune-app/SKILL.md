@@ -36,6 +36,7 @@ Docs: `docs/rune/` (start at `docs/rune/README.md`). Checked examples: `docs/run
 | Parse heavy data in the worker (04) | `poll` runs on the UI thread |
 | Prefer `.shrink()` under `max_h_frac` alone (02) | `.grow()` starts from zero basis |
 | `DiffState::set_files` resets per-file state (05) | Skip identical reloads; restore the current file by path |
+| Moving drag handles use `Drag::dx` / `dy` | Window-space travel stays stable as the handle moves; restore the saved value on cancelled `Phase::Up` |
 | Per-file full view: `expand(file, gap, Expand::All)` for gaps `0..=hunks.len()`; there's no per-file collapse, so fold one file with `set_gaps_expanded(false)` and re-expand the others' open gaps (`hidden == Some(0)`) (05) | A single-hunk patch from line 1 (OpenCode's default) is source-backed after `parse_folded`, so no extra fetch. Re-apply after `set_files`; check `can_expand` first |
 | Replace a diff row with `DiffView::decorate_row` (match `DiffRowKind::Gap(g)`) (05) | Virtual-row keys come from the list, so a new `El` is safe; keep the 32 pt gap height |
 | A focusable `role("button")` row that should act on Return needs `.press_on_return()` (03) | Space presses any focused control; Return presses only list/link rows unless opted in (`rune-runtime/.../focus/query.rs` `takes_return`) |

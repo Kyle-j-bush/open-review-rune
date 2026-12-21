@@ -1,6 +1,7 @@
 //! What the app knows and how it reacts: connection, loads, live updates, selection and keys.
 
 use std::collections::HashSet;
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
@@ -12,7 +13,8 @@ use crate::activity::{self, Activity, Kind};
 use crate::client::{self, Endpoint, Event};
 use crate::model::{self, Change, Session, Turn};
 use crate::symbols::{self, SymbolChange};
-use crate::viewed::{self, Viewed};
+use crate::theme::size;
+use crate::viewed::{self, Saver, Viewed};
 
 /// Live event kinds the app listens for.
 const EVENT_KINDS: &[&str] = &[
@@ -182,6 +184,9 @@ pub struct State {
     pub picker: Option<Picker>,
     pub sidebar: crate::ui::sidebar::Sidebar,
     pub activity_share: f32,
+    list_width: f32,
+    list_width_preview: Option<f32>,
+    list_width_saver: Option<Saver>,
     /// The command output panel is open.
     pub output_open: bool,
     /// The step whose output shows; `None` follows the latest command.
@@ -232,6 +237,9 @@ impl State {
             picker: None,
             sidebar: Default::default(),
             activity_share: 0.58,
+            list_width: size::LIST_W,
+            list_width_preview: None,
+            list_width_saver: None,
             output_open: false,
             run_pick: None,
             activity: None,
@@ -245,6 +253,59 @@ impl State {
             diff_job: Latest::default(),
             activity_job: Latest::default(),
             live: None,
+        }
+    }
+
+    pub fn load_list_width(&mut self, path: PathBuf) {
+        self.list_width = std::fs::read_to_string(&path).ok()
+            .and_then(|text| text.trim().parse::<f32>().ok())
+            .filter(|width| width.is_finite() && *width >= size::LIST_MIN_W)
+            .unwrap_or(size::LIST_W);
+        self.list_width_saver = Saver::start(path);
+    }
+
+    pub fn finish_saving(&mut self) {
+        self.viewed.finish();
+        if let Some(mut saver) = self.list_width_saver.take() {
+            saver.finish();
+        }
+    }
+
+    fn clamp_list_width(width: f32, main_width: f32) -> f32 {
+        let max = (main_width - size::HANDLE - size::DIFF_MIN_W).max(size::LIST_MIN_W);
+        width.round().clamp(size::LIST_MIN_W, max.floor())
+    }
+
+    pub fn list_width(&self, main_width: f32) -> f32 {
+        Self::clamp_list_width(self.list_width_preview.unwrap_or(self.list_width), main_width)
+    }
+
+    pub fn preview_list_width(&mut self, width: f32) {
+        self.list_width_preview = Some(width);
+    }
+
+    pub fn finish_list_drag(&mut self, width: Option<f32>, main_width: f32) {
+        self.list_width_preview = None;
+        if let Some(width) = width {
+            self.set_list_width(width, main_width);
+        }
+    }
+
+    fn set_list_width(&mut self, width: f32, main_width: f32) {
+        let width = Self::clamp_list_width(width, main_width);
+        if width != Self::clamp_list_width(self.list_width, main_width) {
+            self.list_width = width;
+            if let Some(saver) = &self.list_width_saver {
+                saver.save(format!("{width}\n"));
+            }
+        }
+    }
+
+    pub fn step_list_width(&mut self, wider: bool, main_width: f32, tx: &mut Tx) {
+        if self.list_width_preview.is_none() {
+            let step = if wider { 24.0 } else { -24.0 };
+            self.set_list_width(self.list_width(main_width) + step, main_width);
+            tx.instant();
         }
     }
 
@@ -1030,6 +1091,14 @@ impl State {
                 "d" => self.sidebar.compact = !self.sidebar.compact,
                 "-" => self.activity_share = (self.activity_share - 0.1).max(0.0),
                 "=" => self.activity_share = (self.activity_share + 0.1).min(1.0),
+                "," | "." => {
+                    let wider = t == ".";
+                    tx.read_layout("work", move |s: &mut State, rect, tx| {
+                        if let Some([_, _, width, _]) = rect {
+                            s.step_list_width(wider, width, tx);
+                        }
+                    });
+                }
                 "?" => self.keys_open = !self.keys_open,
                 _ => return self.diff.key(ev, tx),
             },
@@ -1151,6 +1220,51 @@ fn spawn_watcher(tx: Sender<Live>, wake: Waker) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn changes_width_clamps_to_available_space() {
+        let mut s = State::new(Viewed::in_memory());
+        assert_eq!(s.list_width(1360.0), 300.0);
+        s.set_list_width(10.0, 1360.0);
+        assert_eq!(s.list_width(1360.0), 240.0);
+        s.set_list_width(2000.0, 1360.0);
+        assert_eq!(s.list_width(1360.0), 868.0);
+        assert_eq!(s.list_width(960.0), 468.0);
+        assert_eq!(s.list_width(960.0 - size::NAV_W - 1.0), 240.0);
+        s.set_list_width(500.0, 960.0);
+        assert_eq!(s.list_width(1360.0), 868.0, "pushing against the limit preserves the preferred width");
+    }
+
+    #[test]
+    fn cancelling_a_width_drag_restores_the_preferred_width() {
+        let mut s = State::new(Viewed::in_memory());
+        s.set_list_width(520.0, 1360.0);
+        s.preview_list_width(350.0);
+        assert_eq!(s.list_width(960.0), 350.0);
+        s.finish_list_drag(None, 960.0);
+        assert_eq!(s.list_width(960.0), 468.0);
+        assert_eq!(s.list_width(1360.0), 520.0);
+    }
+
+    #[test]
+    fn changes_width_reloads_after_saving() -> std::io::Result<()> {
+        let path = std::env::temp_dir().join(format!("open-review-test-width-{}.txt", std::process::id()));
+        std::fs::write(&path, "NaN")?;
+        let mut s = State::new(Viewed::in_memory());
+        s.load_list_width(path.clone());
+        assert_eq!(s.list_width(1360.0), 300.0);
+        s.finish_list_drag(Some(512.0), 1360.0);
+        s.preview_list_width(400.0);
+        s.finish_list_drag(None, 1360.0);
+        s.finish_saving();
+
+        let mut reloaded = State::new(Viewed::in_memory());
+        reloaded.load_list_width(path.clone());
+        reloaded.finish_saving();
+        std::fs::remove_file(path)?;
+        assert_eq!(reloaded.list_width(1360.0), 512.0);
+        Ok(())
+    }
 
     fn turns(n: usize) -> Vec<Turn> {
         (0..n).map(|i| Turn { id: format!("msg_{i}"), created: i as f64, prompt: format!("turn {i}") }).collect()
