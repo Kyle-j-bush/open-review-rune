@@ -1244,7 +1244,7 @@ fn hint_bar(s: &State, k: &Kit, t: &Tokens) -> El {
 }
 
 fn keys_panel(k: &Kit, t: &Tokens) -> El {
-    let mut list = col().gap(8.0);
+    let mut list = col().gap(7.0);
     for (keys, words) in KEYS {
         list = list.child(row().gap(12.0).items_center().child(key_chip(k, t, keys).w(56.0)).child(text(*words).font(k.ty.small).color(t.text2)));
     }
