@@ -1,5 +1,8 @@
 //! What the agent did in a turn: its prompt and tool calls in order, for the activity timeline.
 
+use std::collections::HashMap;
+use std::sync::{LazyLock, Mutex};
+
 use rune_json::Node;
 
 use crate::client::{Endpoint, encode};
@@ -477,6 +480,39 @@ fn child_edits(ep: &Endpoint, parent: &str, child: &str, root: &str) -> Result<V
     Ok(steps)
 }
 
+/// A finished subagent's edits, as of the newest call to it that a timeline holds.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct ChildKey {
+    url: String,
+    parent: String,
+    child: String,
+    newest: u64,
+    root: String,
+}
+
+/// Finished subagents' edits. Without it, every event of a live turn would re-read each
+/// subagent's whole history. A child that runs again is called again, which changes its key.
+static CHILD_EDITS: LazyLock<Mutex<HashMap<ChildKey, Vec<Step>>>> = LazyLock::new(Mutex::default);
+const CHILD_EDITS_MAX: usize = 256;
+
+fn cached_child_edits(ep: &Endpoint, parent: &str, child: &str, root: &str, key: Option<&ChildKey>) -> Result<Vec<Step>, String> {
+    if let Some(key) = key
+        && let Some(edits) = CHILD_EDITS.lock().ok().and_then(|cache| cache.get(key).cloned())
+    {
+        return Ok(edits);
+    }
+    let edits = child_edits(ep, parent, child, root)?;
+    if let Some(key) = key
+        && let Ok(mut cache) = CHILD_EDITS.lock()
+    {
+        if cache.len() >= CHILD_EDITS_MAX {
+            cache.clear();
+        }
+        cache.insert(key.clone(), edits.clone());
+    }
+    Ok(edits)
+}
+
 pub fn load_activity(ep: &Endpoint, session: &str, from: &str, until: Option<&str>, root: &str) -> Result<Activity, String> {
     let msgs = messages(ep, session, Some(from))?;
     let end = until.and_then(|id| msgs.iter().find_map(|m| match m {
@@ -484,7 +520,20 @@ pub fn load_activity(ep: &Endpoint, session: &str, from: &str, until: Option<&st
         _ => None,
     })).unwrap_or(f64::INFINITY);
     let mut activity = build(&msgs, from, until, root);
-    let mut children = std::collections::HashMap::new();
+    // Per child: the newest call to it in this timeline, and whether any call still runs.
+    let mut calls: HashMap<&str, (f64, bool)> = HashMap::new();
+    for step in &activity.steps {
+        if let Some(id) = &step.child {
+            let call = calls.entry(id).or_insert((step.start, false));
+            call.0 = call.0.max(step.start);
+            call.1 |= step.status == Status::Running;
+        }
+    }
+    let finished: HashMap<String, ChildKey> = calls.into_iter()
+        .filter(|(_, (_, running))| !running)
+        .map(|(id, (newest, _))| (id.to_owned(), ChildKey { url: ep.url.clone(), parent: session.to_owned(), child: id.to_owned(), newest: newest.to_bits(), root: root.to_owned() }))
+        .collect();
+    let mut children = HashMap::new();
     // A resumed child can belong to several turns. Attribute each edit to just one call.
     for step in activity.steps.iter_mut().rev() {
         let Some(id) = &step.child else { continue };
@@ -492,7 +541,7 @@ pub fn load_activity(ep: &Endpoint, session: &str, from: &str, until: Option<&st
             step.detail = "Child history limit reached".into();
             continue;
         }
-        let (until, result) = children.entry(id.clone()).or_insert_with(|| (end, child_edits(ep, session, id, root)));
+        let (until, result) = children.entry(id.clone()).or_insert_with(|| (end, cached_child_edits(ep, session, id, root, finished.get(id))));
         let Ok(edits) = result else {
             step.detail = "Child history unavailable".into();
             continue;
@@ -627,6 +676,59 @@ mod tests {
         let step = step_from(&tool, "/r/");
         assert_eq!(step.title, "Edited 2 files");
         assert_eq!(step.files, ["a.rs", "b/c.rs"]);
+    }
+
+    /// Serves canned replies on loopback and records each path asked for.
+    fn serve(reply: fn(&str) -> String) -> (Endpoint, std::sync::Arc<Mutex<Vec<String>>>) {
+        use std::io::{BufRead, BufReader, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let asked = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let log = asked.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { return };
+                let mut first = String::new();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                reader.read_line(&mut first).unwrap();
+                let mut line = String::new();
+                while reader.read_line(&mut line).is_ok_and(|n| n > 2) {
+                    line.clear();
+                }
+                let path = first.split(' ').nth(1).unwrap_or_default().to_owned();
+                let body = reply(&path);
+                log.lock().unwrap().push(path);
+                let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+            }
+        });
+        (Endpoint::local(url), asked)
+    }
+
+    #[test]
+    fn a_finished_subagent_is_read_once() {
+        let (ep, asked) = serve(|path| match path {
+            p if p.starts_with("/api/session/ses_p/message") => r#"{"data":[
+                {"id":"msg_a","type":"assistant","time":{"created":20},"content":[
+                  {"type":"tool","name":"task","state":{"status":"completed","input":{"description":"Fix it"},"metadata":{"sessionID":"ses_c"}},"time":{"created":20}}
+                ]},
+                {"id":"msg_u","type":"user","time":{"created":10},"text":"go"}
+            ]}"#.to_owned(),
+            "/api/session/ses_c" => r#"{"data":{"parentID":"ses_p","location":{"directory":"/r"}}}"#.to_owned(),
+            p if p.starts_with("/api/session/ses_c/message") => r#"{"data":[
+                {"id":"msg_c","type":"assistant","time":{"created":30},"content":[
+                  {"type":"tool","name":"edit","state":{"status":"completed","metadata":{"files":[{"file":"/r/a.rs","patch":"+x","additions":1}]}},"time":{"created":30}}
+                ]}
+            ]}"#.to_owned(),
+            _ => r#"{"data":[]}"#.to_owned(),
+        });
+        for _ in 0..3 {
+            let a = load_activity(&ep, "ses_p", "msg_u", None, "/r").unwrap();
+            assert_eq!(a.steps[1].patches.len(), 1, "the child's edit is attributed to the call");
+            assert_eq!(a.steps[1].files, ["a.rs"]);
+        }
+        let asked = asked.lock().unwrap();
+        assert_eq!(asked.iter().filter(|p| p.as_str() == "/api/session/ses_c").count(), 1, "asked: {asked:?}");
+        assert_eq!(asked.iter().filter(|p| p.starts_with("/api/session/ses_p/")).count(), 3);
     }
 
     #[test]

@@ -96,7 +96,20 @@ fn fnv(text: &str) -> u64 {
 
 /// The mark for `file`'s `patch`, scoped to a session or folder.
 pub fn mark(scope: &str, file: &str, patch: &str) -> String {
-    format!("{scope}\t{file}\t{:016x}", fnv(patch))
+    format!("{}\t{}\t{:016x}", one_field(scope), one_field(file), fnv(patch))
+}
+
+/// Keeps a mark on one line with three fields: a name with a tab or line break in it is stored
+/// as its bytes in hex. Ordinary names (Windows backslashes included) are left exactly as they are.
+fn one_field(text: &str) -> std::borrow::Cow<'_, str> {
+    if !text.contains(['\t', '\n', '\r']) {
+        return text.into();
+    }
+    let mut out = String::from("hex:");
+    for b in text.bytes() {
+        out.push_str(&format!("{b:02x}"));
+    }
+    out.into()
 }
 
 fn store_path() -> Option<PathBuf> {
@@ -188,6 +201,15 @@ mod tests {
         assert!(!v.contains(&mark("ses_1", "a.rs", "+one\n+two")));
         assert!(!v.toggle(first.clone()));
         assert!(!v.contains(&first));
+    }
+
+    #[test]
+    fn odd_file_names_make_one_line() {
+        let m = mark("ses_1", "a\tb\nc.rs", "+x");
+        assert!(!m.contains('\n') && m.split('\t').count() == 3);
+        assert_ne!(m, mark("ses_1", "a\\tb\\nc.rs", "+x"), "doesn't collide with literal backslashes");
+        assert_eq!(mark("ses_1", r"src\a.rs", "+x"), format!("ses_1\tsrc\\a.rs\t{:016x}", fnv("+x")), "Windows paths are unchanged");
+        assert_eq!(mark("ses_1", "src/a.rs", "+x"), format!("ses_1\tsrc/a.rs\t{:016x}", fnv("+x")), "plain names are unchanged");
     }
 
     #[test]

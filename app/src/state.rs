@@ -118,6 +118,8 @@ impl Loaded {
 
 enum Live {
     Up(Endpoint),
+    /// The same server again, after a routine reconnect.
+    Resync,
     Down(String),
     Event(Event),
 }
@@ -736,6 +738,7 @@ impl State {
                     self.conn = Conn::Live(ep);
                     self.reload();
                 }
+                Live::Resync => self.resync(),
                 Live::Down(why) => self.conn = Conn::Down(why),
                 Live::Event(event) => self.on_event(&event),
             }
@@ -759,9 +762,35 @@ impl State {
             Source::Working => same_folder,
             Source::Turns(..) => same_session,
         };
+        // A finished turn's timeline and diff don't change, so events only refresh a selection
+        // that reaches the latest turn (or one of its subagents). This keeps a busy session from
+        // re-reading an older turn's whole history on every tool call.
+        let follows_latest = self.follows_latest();
+        let moved = event.kind == "session.moved";
         self.dirty.turns |= same_session && !tool_event;
-        self.dirty.activity |= same_session || child;
-        self.dirty.diff |= (touches_diff || child) && matches!(event.kind.as_str(), "session.step.ended" | "session.idle" | "session.moved");
+        self.dirty.activity |= (same_session && (follows_latest || moved)) || child;
+        let diff_event = matches!(event.kind.as_str(), "session.step.ended" | "session.idle" | "session.moved");
+        let touches_diff = touches_diff && (follows_latest || moved);
+        self.dirty.diff |= (touches_diff || child) && diff_event;
+    }
+
+    /// The selection includes the session's newest turn (uncommitted changes always do).
+    fn follows_latest(&self) -> bool {
+        match self.source {
+            Source::Turns(a, b) => self.turns_ready() && a.max(b) + 1 >= self.turns.len(),
+            Source::Working => true,
+        }
+    }
+
+    /// The live stream reconnected; events sent while it was away are lost. Refresh the session
+    /// list, and everything the selection shows when its session was working.
+    fn resync(&mut self) {
+        self.dirty.sessions = true;
+        if self.selected().is_some_and(|s| s.busy) {
+            self.dirty.turns = true;
+            self.dirty.activity = true;
+            self.dirty.diff = true;
+        }
     }
 
     fn apply_activity(&mut self, key: ActKey, answer: Answer<(Activity, Loaded)>, mut tx: Option<&mut Tx>) {
@@ -904,7 +933,7 @@ impl State {
             let len = steps.get(i)?.patches.len();
             let first: usize = steps[..i].iter().map(|s| s.patches.len()).sum();
             Some(first..first + len)
-        }).unwrap_or(0..loaded.changes.len());
+        }).filter(|r| r.end <= loaded.changes.len() && r.end <= loaded.files.len()).unwrap_or(0..loaded.changes.len());
         if loaded.changes[range.clone()] == self.changes && loaded.marks[range.clone()] == self.marks {
             return; // Nothing new: keep scroll, folds and selection exactly as they are.
         }
@@ -1045,6 +1074,8 @@ fn spawn_watcher(tx: Sender<Live>, wake: Waker) {
                             if announced.as_ref() != Some(&ep) {
                                 announced = Some(ep.clone());
                                 alive = send(Live::Up(ep.clone()));
+                            } else {
+                                alive = send(Live::Resync);
                             }
                         } else {
                             alive = send(Live::Event(event));
@@ -1104,6 +1135,49 @@ mod tests {
             status: model::Status::Modified,
             truncated: false,
         }
+    }
+
+    fn event(kind: &str, session: &str) -> Event {
+        Event { kind: kind.into(), session: Some(session.into()) }
+    }
+
+    #[test]
+    fn events_refresh_only_selections_that_reach_the_latest_turn() {
+        let mut s = with_session();
+        s.apply_turns("ses_1", Ok(turns(5)));
+        s.dirty = Dirty::default();
+        s.on_event(&event("session.step.ended", "ses_1"));
+        assert!(s.dirty.activity && s.dirty.diff, "the latest turn follows the agent");
+
+        s.click_turn(1, false);
+        s.dirty = Dirty::default();
+        s.on_event(&event("session.tool.success", "ses_1"));
+        s.on_event(&event("session.step.ended", "ses_1"));
+        assert!(!s.dirty.activity && !s.dirty.diff, "a finished turn doesn't change");
+        assert!(s.dirty.turns && s.dirty.sessions, "a new turn can still appear");
+
+        s.click_turn(4, true);
+        s.dirty = Dirty::default();
+        s.on_event(&event("session.step.ended", "ses_1"));
+        assert!(s.dirty.activity && s.dirty.diff, "a range up to the latest turn follows it");
+
+        s.click_turn(1, false);
+        s.dirty = Dirty::default();
+        s.on_event(&event("session.moved", "ses_1"));
+        assert!(s.dirty.activity && s.dirty.diff, "a move refreshes any selection");
+    }
+
+    #[test]
+    fn a_reconnect_refreshes_what_events_may_have_missed() {
+        let mut s = with_session();
+        s.apply_turns("ses_1", Ok(turns(2)));
+        s.dirty = Dirty::default();
+        s.resync();
+        assert!(s.dirty.sessions && !s.dirty.turns, "an idle session only needs the list");
+        s.sessions[0].busy = true;
+        s.dirty = Dirty::default();
+        s.resync();
+        assert!(s.dirty.sessions && s.dirty.turns && s.dirty.activity && s.dirty.diff, "a busy one may have finished meanwhile");
     }
 
     #[test]
