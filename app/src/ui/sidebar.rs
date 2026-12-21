@@ -10,14 +10,19 @@ use crate::model::Session;
 const ROOMY_ROW_H: f32 = 30.0;
 const COMPACT_ROW_H: f32 = 24.0;
 
-#[derive(Default)]
 pub struct Sidebar {
-    /// The pane is hidden (the app shows a restore button).
+    /// The pane is hidden (the app shows a restore button); hidden by default.
     pub hidden: bool,
     /// 24 pt rows instead of 30 pt.
     pub compact: bool,
     /// Folders whose sessions are folded away.
     collapsed: HashSet<String>,
+}
+
+impl Default for Sidebar {
+    fn default() -> Self {
+        Sidebar { hidden: true, compact: false, collapsed: HashSet::new() }
+    }
 }
 
 impl Sidebar {
@@ -218,6 +223,12 @@ mod tests {
         s = vec![session("c1", "/c"), session("a3", "/a"), session("b1", "/b"), session("a1", "/a")];
         assert_eq!(bar.folders(&s), vec!["/c", "/a", "/b"]);
         assert_eq!(ids(&bar.in_folder(&s, "/a")), ["a3", "a1"]);
+    }
+
+    #[test]
+    fn starts_hidden() {
+        let bar = Sidebar::default();
+        assert!(bar.hidden && !bar.compact);
     }
 
     #[test]
