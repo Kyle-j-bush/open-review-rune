@@ -8,10 +8,12 @@ use std::io::{BufRead, BufReader};
 use std::path::PathBuf;
 use std::time::Duration;
 
-use rune_http::{Client, ClientConfig, Request};
+use rune_http::{Client, ClientConfig, ProxyConfig, Request};
 
 /// Largest response body accepted, so one huge diff can't exhaust memory.
 const MAX_BODY: usize = 64 << 20;
+/// Largest live event accepted; bigger ones are skipped, not buffered.
+const MAX_EVENT: usize = 1 << 20;
 pub const LOCATION_CHANGE: &str = "Turn range spans a location change";
 
 /// Where and how to reach a running OpenCode server.
@@ -71,7 +73,20 @@ fn local_origin(url: &str) -> Option<String> {
     (loopback && !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit())).then(|| format!("http://{host}:{port}"))
 }
 
+/// A client that always connects straight to the loopback server. Proxy variables
+/// (`HTTP_PROXY`, `ALL_PROXY`) are ignored: a proxy would receive the OpenCode password and
+/// every diff, and most can't reach the user's loopback anyway.
+fn client(config: ClientConfig) -> Client {
+    Client::with_config(config.proxy(ProxyConfig::None))
+}
+
 impl Endpoint {
+    /// A server without a password at `url` (tests).
+    #[cfg(test)]
+    pub fn local(url: String) -> Endpoint {
+        Endpoint { url, auth: None }
+    }
+
     fn request(&self, path: &str) -> Request {
         let request = Request::get(format!("{}{path}", self.url));
         match &self.auth {
@@ -83,7 +98,7 @@ impl Endpoint {
     /// GETs `path` (starting with `/api/`) and returns the body.
     pub fn get(&self, path: &str) -> Result<String, String> {
         let request = self.request(path).timeout(Duration::from_secs(20));
-        let response = Client::new().send(&request).map_err(|e| format!("Can't reach OpenCode: {e}"))?;
+        let response = client(ClientConfig::new()).send(&request).map_err(|e| format!("Can't reach OpenCode: {e}"))?;
         match response.status() {
             200 => {}
             400 => {
@@ -108,21 +123,83 @@ impl Endpoint {
     pub fn stream_events(&self, kinds: &[&str], lifetime: Duration, mut on_event: impl FnMut(Event) -> bool) -> String {
         let query: Vec<String> = kinds.iter().map(|k| format!("types={k}")).collect();
         let request = self.request(&format!("/api/event?{}", query.join("&"))).header("Accept", "text/event-stream");
-        let client = Client::with_config(ClientConfig::new().timeout(Some(lifetime)));
-        let response = match client.send(&request) {
+        let response = match client(ClientConfig::new().timeout(Some(lifetime))).send(&request) {
             Ok(r) if r.status() == 200 => r,
             Ok(r) => return format!("OpenCode answered {}", r.status()),
             Err(e) => return format!("Can't reach OpenCode: {e}"),
         };
-        for line in BufReader::new(response.into_body()).lines() {
-            let Ok(line) = line else { break };
-            if let Some(event) = line.strip_prefix("data:").and_then(|data| parse_event(data.trim()))
+        let mut reader = BufReader::new(response.into_body());
+        let mut events = Events::default();
+        let mut line = Vec::new();
+        while let Ok(true) = read_line(&mut reader, &mut line, MAX_EVENT) {
+            if let Some(event) = events.feed(&line)
                 && !on_event(event)
             {
                 return "Stopped".to_owned();
             }
         }
         "OpenCode closed the connection".to_owned()
+    }
+}
+
+/// Reads one line (without its `\n` or `\r\n`) into `line`. A line longer than `max` is
+/// skipped to its end and comes back empty, so one oversized event can't exhaust memory.
+/// Returns false at the end of the stream.
+fn read_line(reader: &mut impl BufRead, line: &mut Vec<u8>, max: usize) -> std::io::Result<bool> {
+    line.clear();
+    let mut too_long = false;
+    loop {
+        let buf = reader.fill_buf()?;
+        if buf.is_empty() {
+            return Ok(!line.is_empty() || too_long);
+        }
+        let newline = buf.iter().position(|&b| b == b'\n');
+        let (chunk, done) = match newline {
+            Some(i) => (&buf[..i], i + 1),
+            None => (buf, buf.len()),
+        };
+        if !too_long && line.len() + chunk.len() <= max {
+            line.extend_from_slice(chunk);
+        } else {
+            too_long = true;
+            line.clear();
+        }
+        reader.consume(done);
+        if newline.is_some() {
+            if line.last() == Some(&b'\r') {
+                line.pop();
+            }
+            return Ok(true);
+        }
+    }
+}
+
+/// Collects an event's `data:` lines until the blank line that ends it, as the
+/// Server-Sent Events format allows one event to span several `data:` lines.
+#[derive(Default)]
+struct Events {
+    data: String,
+}
+
+impl Events {
+    fn feed(&mut self, line: &[u8]) -> Option<Event> {
+        if line.is_empty() {
+            let event = parse_event(self.data.trim());
+            self.data.clear();
+            return event;
+        }
+        let line = String::from_utf8_lossy(line);
+        if let Some(value) = line.strip_prefix("data:") {
+            if !self.data.is_empty() {
+                self.data.push('\n');
+            }
+            // One optional space follows the colon.
+            self.data.push_str(value.strip_prefix(' ').unwrap_or(value));
+            if self.data.len() > MAX_EVENT {
+                self.data.clear();
+            }
+        }
+        None
     }
 }
 
@@ -186,6 +263,31 @@ mod tests {
         let e = parse_event(r#"{"id":"evt_1","type":"session.idle","data":{"sessionID":"ses_1"}}"#).unwrap();
         assert_eq!(e, Event { kind: "session.idle".into(), session: Some("ses_1".into()) });
         assert_eq!(parse_event("not json"), None);
+    }
+
+    #[test]
+    fn stream_events_span_lines_and_end_at_a_blank_line() {
+        let raw = "event: x\r\ndata: {\"type\":\"session.idle\",\ndata: \"data\":{\"sessionID\":\"ses_1\"}}\r\n\r\n: ping\n\ndata: nope\n\ndata:{\"type\":\"session.created\"}\n\n";
+        let mut reader = std::io::BufReader::with_capacity(7, raw.as_bytes());
+        let (mut events, mut line, mut out) = (Events::default(), Vec::new(), Vec::new());
+        while read_line(&mut reader, &mut line, MAX_EVENT).unwrap() {
+            out.extend(events.feed(&line));
+        }
+        assert_eq!(out, vec![
+            Event { kind: "session.idle".into(), session: Some("ses_1".into()) },
+            Event { kind: "session.created".into(), session: None },
+        ]);
+    }
+
+    #[test]
+    fn oversized_lines_are_skipped_not_buffered() {
+        let mut reader = std::io::BufReader::with_capacity(4, "0123456789\nok\nlast".as_bytes());
+        let mut line = Vec::new();
+        let mut lines = Vec::new();
+        while read_line(&mut reader, &mut line, 5).unwrap() {
+            lines.push(String::from_utf8(line.clone()).unwrap());
+        }
+        assert_eq!(lines, ["", "ok", "last"]);
     }
 
     #[test]
