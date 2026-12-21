@@ -72,6 +72,15 @@ pub enum DiffKey {
     Turns { session: String, from: String, to: String },
 }
 
+/// What a file header's context button does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Context {
+    /// Show the unchanged lines folded away ("Show full file").
+    ShowAll,
+    /// Fold them back ("Changes only").
+    ChangesOnly,
+}
+
 /// Where navigation last put the reader. `seen` turns on once it has been on screen.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Target {
@@ -154,10 +163,10 @@ pub struct State {
     pub symbol_map: bool,
     /// Where navigation last put the reader; see [`State::current_file`].
     pub target: Option<Target>,
-    /// Every file shows whole, not just the lines around its changes (`f`).
-    pub whole_all: bool,
-    /// Paths shown whole one by one, from their file headers; kept across reloads.
-    whole_files: HashSet<String>,
+    /// Paths shown in full from their file headers (or `f`); kept across live refreshes.
+    full_files: HashSet<String>,
+    /// Unchanged lines each file folded away when it loaded; 0 means nothing to show or fold.
+    folded_at_load: Vec<u32>,
     pub changes_for: Option<DiffKey>,
     snapshot: Loaded<Rc<Vec<FileDiff>>>,
     history: Loaded<Rc<Vec<FileDiff>>>,
@@ -207,8 +216,8 @@ impl State {
             symbols: Vec::new(),
             symbol_map: false,
             target: None,
-            whole_all: false,
-            whole_files: HashSet::new(),
+            full_files: HashSet::new(),
+            folded_at_load: Vec::new(),
             changes_for: None,
             snapshot: Loaded::default(),
             history: Loaded::default(),
@@ -462,6 +471,7 @@ impl State {
             return;
         }
         self.session = Some(id);
+        self.full_files.clear();
         self.turns.clear();
         self.turns_for = None;
         self.turns_error = None;
@@ -634,62 +644,79 @@ impl State {
         self.diff.set_mode(if split { DiffMode::Split } else { DiffMode::Unified });
     }
 
-    // ---- whole file ----
+    // ---- unchanged lines ----
+    //
+    // A file shows its changes with 3 lines around them; the rest folds into "Show N unchanged
+    // lines" bars. The file header's button (or `f` on the current file) shows the full file,
+    // then folds it back ("Changes only"). Patches from OpenCode carry the whole file, so this
+    // needs no request; a truncated patch can't, and gets no button.
 
-    /// OpenCode sends each file whole; this shows all of it instead of the lines around changes.
-    pub fn is_whole(&self, file: usize) -> bool {
-        self.whole_all || self.changes.get(file).is_some_and(|c| self.whole_files.contains(&c.file))
+    /// Unchanged lines of `file` still folded away.
+    pub fn hidden_lines(&self, file: usize) -> u32 {
+        let gaps = self.diff.files().get(file).map_or(0, |f| f.hunks.len() + 1);
+        (0..gaps).filter_map(|gap| self.diff.hidden(file, gap)).sum()
     }
 
-    /// The file's full text arrived, so it can be shown whole (truncated patches can't).
-    pub fn can_show_whole(&self, file: usize) -> bool {
-        self.diff.can_expand(file)
-    }
-
-    /// Every file whole, or back to changes with context (`f`). Stays on the file you're reading.
-    pub fn toggle_whole_all(&mut self, tx: &mut Tx) {
-        let file = self.current_file();
-        self.flip_whole_all();
-        self.go_to_file(file, tx);
-    }
-
-    fn flip_whole_all(&mut self) {
-        self.whole_all = !self.whole_all;
-        self.whole_files.clear();
-        self.apply_whole();
-    }
-
-    /// One file whole, or back to changes with context, from its header.
-    pub fn toggle_whole_file(&mut self, file: usize, tx: &mut Tx) {
-        self.flip_whole_file(file);
-        self.go_to_file(file, tx);
-    }
-
-    fn flip_whole_file(&mut self, file: usize) {
-        let Some(path) = self.changes.get(file).map(|c| c.file.clone()) else { return };
-        if self.whole_all {
-            // Turning one file off while all are whole: keep the others whole.
-            self.whole_all = false;
-            self.whole_files = self.changes.iter().map(|c| c.file.clone()).filter(|p| p != &path).collect();
-        } else if !self.whole_files.remove(&path) {
-            self.whole_files.insert(path);
+    /// What `file`'s header offers: show its folded lines, fold them back, or nothing (no full
+    /// text, or no unchanged lines to fold: a small, new or deleted file shows whole already).
+    pub fn context_action(&self, file: usize) -> Option<Context> {
+        if !self.diff.can_expand(file) || self.folded_at_load.get(file).is_none_or(|&n| n == 0) {
+            return None;
         }
-        self.apply_whole();
+        Some(if self.hidden_lines(file) > 0 { Context::ShowAll } else { Context::ChangesOnly })
     }
 
-    /// Opens or closes the unchanged ranges so the diff matches `is_whole` for every file.
-    fn apply_whole(&mut self) {
-        self.diff.set_gaps_expanded(self.whole_all);
-        if self.whole_all {
-            return;
-        }
-        let whole: Vec<usize> = (0..self.changes.len()).filter(|&i| self.is_whole(i)).collect();
-        for file in whole {
-            // Gap `hunks.len()` is the range after the last hunk.
-            let gaps = self.diff.files().get(file).map_or(0, |f| f.hunks.len() + 1);
-            for gap in 0..gaps {
-                self.diff.expand(file, gap, Expand::All);
+    /// The header button or `f`: show all of `file`, or fold it back to its changes.
+    pub fn toggle_context(&mut self, file: usize, tx: &mut Tx) {
+        match self.context_action(file) {
+            // Rune keeps the row at the top of the view in place, so the reader stays put.
+            Some(Context::ShowAll) => self.show_all_context(file),
+            Some(Context::ChangesOnly) => {
+                self.changes_only(file);
+                self.go_to_file(file, tx);
             }
+            None => {}
+        }
+    }
+
+    fn show_all_context(&mut self, file: usize) {
+        let Some(path) = self.changes.get(file).map(|c| c.file.clone()) else { return };
+        self.full_files.insert(path);
+        self.open_gaps(file);
+    }
+
+    /// Folds `file` back to its changes. Rune folds every file at once, so the other files'
+    /// fully opened ranges are opened again (partly opened ones fold).
+    fn changes_only(&mut self, file: usize) {
+        if let Some(c) = self.changes.get(file) {
+            self.full_files.remove(&c.file);
+        }
+        let reopen: Vec<(usize, usize)> = (0..self.changes.len())
+            .filter(|&f| f != file)
+            .flat_map(|f| (0..self.diff.files()[f].hunks.len() + 1).map(move |gap| (f, gap)))
+            .filter(|&(f, gap)| self.diff.hidden(f, gap) == Some(0))
+            .collect();
+        self.diff.set_gaps_expanded(false);
+        for (f, gap) in reopen {
+            self.diff.expand(f, gap, Expand::All);
+        }
+    }
+
+    fn open_gaps(&mut self, file: usize) {
+        // Gap `hunks.len()` is the range after the last hunk.
+        let gaps = self.diff.files().get(file).map_or(0, |f| f.hunks.len() + 1);
+        for gap in 0..gaps {
+            self.diff.expand(file, gap, Expand::All);
+        }
+    }
+
+    /// After a load: remember what each file folds, and reopen the files shown in full (by path,
+    /// so a live refresh keeps them).
+    fn apply_context(&mut self) {
+        self.folded_at_load = (0..self.changes.len()).map(|f| self.hidden_lines(f)).collect();
+        let full: Vec<usize> = (0..self.changes.len()).filter(|&f| self.full_files.contains(&self.changes[f].file)).collect();
+        for f in full {
+            self.open_gaps(f);
         }
     }
 
@@ -923,7 +950,7 @@ impl State {
                 self.diff.set_collapsed(i, true);
             }
         }
-        self.apply_whole();
+        self.apply_context();
         // A live refresh keeps you on the file you were reading.
         if let (Some(file), Some(tx)) = (current, tx)
             && let Some(i) = self.changes.iter().position(|c| c == &file).or_else(|| self.changes.iter().position(|c| c.file == file.file))
@@ -957,7 +984,7 @@ impl State {
                 }
                 "s" => self.set_split(self.diff.mode() != DiffMode::Split),
                 "m" => self.symbol_map = !self.symbol_map,
-                "f" => self.toggle_whole_all(tx),
+                "f" => self.toggle_context(self.current_file(), tx),
                 "u" if self.working_available() => self.select_source(Source::Working),
                 "a" => self.select_all_turns(),
                 "r" => self.reload(),
@@ -1193,35 +1220,31 @@ mod tests {
         Change { file: file.into(), patch: patch.into(), additions: 1, deletions: 1, status: model::Status::Modified, truncated: false }
     }
 
-    fn hidden_lines(s: &State, file: usize) -> u32 {
-        (0..=s.diff.files()[file].hunks.len()).filter_map(|gap| s.diff.hidden(file, gap)).sum()
-    }
-
     #[test]
-    fn whole_file_shows_every_line_and_survives_reloads() {
+    fn full_file_opens_and_folds_one_file_and_survives_reloads() {
         let mut s = with_session();
         s.apply_turns("ses_1", Ok(turns(1)));
         let key = s.diff_key().unwrap();
-        s.show_changes(key.clone(), vec![whole_change("a.rs"), whole_change("b.rs")]);
-        assert!(s.can_show_whole(0));
-        assert!(hidden_lines(&s, 0) > 0 && hidden_lines(&s, 1) > 0, "folded to context by default");
+        s.show_changes(key.clone(), vec![whole_change("a.rs"), whole_change("b.rs"), change("c.rs")]);
+        assert!(s.hidden_lines(0) > 0 && s.hidden_lines(1) > 0, "folded to context by default");
+        assert_eq!(s.context_action(0), Some(Context::ShowAll));
+        assert_eq!(s.context_action(2), None, "a one-line file has nothing to fold");
 
-        s.flip_whole_file(1);
-        assert!(!s.is_whole(0) && s.is_whole(1));
-        assert!(hidden_lines(&s, 0) > 0 && hidden_lines(&s, 1) == 0);
+        s.show_all_context(1);
+        assert_eq!((s.hidden_lines(0) > 0, s.hidden_lines(1)), (true, 0));
+        assert_eq!(s.context_action(1), Some(Context::ChangesOnly));
+        s.show_all_context(0);
+        // Folding a.rs back leaves b.rs open.
+        s.changes_only(0);
+        assert_eq!((s.hidden_lines(0) > 0, s.hidden_lines(1)), (true, 0));
+        assert_eq!(s.context_action(0), Some(Context::ShowAll));
 
-        s.flip_whole_all();
-        assert!(s.is_whole(0) && s.is_whole(1));
-        assert_eq!(hidden_lines(&s, 0) + hidden_lines(&s, 1), 0);
-        // Turning one off while all are whole keeps the other whole.
-        s.flip_whole_file(0);
-        assert!(!s.is_whole(0) && s.is_whole(1));
-
-        // A live reload with new content keeps b.rs whole, by path.
+        // A live reload with new content keeps b.rs open, by path.
         let mut b = whole_change("b.rs");
         b.patch = b.patch.replace("line 3\n", "line three\n").into();
         s.show_changes(key, vec![whole_change("a.rs"), b]);
-        assert!(hidden_lines(&s, 0) > 0 && hidden_lines(&s, 1) == 0);
+        assert_eq!((s.hidden_lines(0) > 0, s.hidden_lines(1)), (true, 0));
+        assert_eq!(s.context_action(1), Some(Context::ChangesOnly), "still knows b.rs had folded lines");
     }
 
     #[test]
