@@ -10,6 +10,7 @@ use crate::activity::{self, Activity, Kind, Phase, Step};
 use crate::model::{Change, Status};
 use crate::state::{ACTIVITY_ROWS, Conn, Context, Picker, Source, State};
 use crate::theme::{self, Tokens, size};
+use crate::update::RELEASE_PAGE;
 
 pub mod sidebar;
 mod symbols;
@@ -44,8 +45,13 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     let dark = cx.system_dark();
     let k = theme::kit(dark);
     let t = theme::tokens(dark);
+    let mut root = col().w_full().h_full().fill(t.diff);
     if s.sessions.is_empty() && !matches!(s.conn, Conn::Live(_) | Conn::Demo) {
-        return not_connected(s, &k, &t);
+        root = root.child(not_connected(s, &k, &t));
+        if let Some(notice) = update_notice(s, &k, &t) {
+            root = root.child(notice);
+        }
+        return root;
     }
     let (width, height) = cx.window_size();
     let inset = cx.titlebar_inset();
@@ -62,7 +68,11 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         .child(changes_resize(&t, main_width)).child(diff_pane(s, &k, &t));
     let main = col().key("main").grow(1.0).shrink().h_full().fill(t.diff)
         .child(now_header(s, &k, &t, main_width, inset)).child(work);
-    let mut root = col().w_full().h_full().fill(t.diff).child(panes.child(main)).child(hint_bar(s, &k, &t));
+    root = root.child(panes.child(main));
+    if let Some(notice) = update_notice(s, &k, &t) {
+        root = root.child(notice);
+    }
+    root = root.child(hint_bar(s, &k, &t));
     if let Some(picker) = s.picker {
         root = root.child(picker_menu(s, &k, &t, picker));
     }
@@ -204,6 +214,27 @@ fn button(k: &Kit, t: &Tokens, key: &str, words: &str) -> El {
         .child(text(words.to_owned()).font(k.ty.small_medium).color(t.text))
 }
 
+fn update_notice(s: &State, k: &Kit, t: &Tokens) -> Option<El> {
+    let update = s.update.as_ref()?;
+    Some(row()
+        .key("update-notice")
+        .w_full()
+        .px(12.0)
+        .py(6.0)
+        .gap(8.0)
+        .items_center()
+        .fill(t.nav)
+        .border_sides([1.0, 0.0, 0.0, 0.0], t.border)
+        .child(text(format!("Open Review {} is available", update.version)).font(k.ty.ui_medium).color(t.text))
+        .child(spacer())
+        .child(button(k, t, "download-update", "View release").href(RELEASE_PAGE))
+        .child(button(k, t, "skip-update", "Skip this version").on_press(|s: &mut State| {
+            if let Some(update) = s.update.take() {
+                update.skip();
+            }
+        })))
+}
+
 /// A button that stays on (Symbols, Whole file): accent outline and words while on.
 fn toggle_button(k: &Kit, t: &Tokens, key: &str, words: &str, on: bool) -> El {
     if !on {
@@ -255,7 +286,8 @@ fn not_connected(s: &State, k: &Kit, t: &Tokens) -> El {
     col()
         .key("not-connected")
         .w_full()
-        .h_full()
+        .grow(1.0)
+        .shrink()
         .pt(260.0)
         .gap(8.0)
         .items_center()

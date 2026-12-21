@@ -56,30 +56,40 @@ jobs:
           persist-credentials: false
       - run: sh check-public.sh
 
-  # One cargo call checks Linux, Windows and macOS in parallel. Checking doesn't link, so
-  # no Windows or Mac runner is needed. Rune loads its Linux libraries at runtime (dlopen),
-  # so no apt packages either.
-  clippy:
-    name: Clippy
+  # The HTTPS client builds native TLS code, so check each target on its own OS.
+  clippy-native:
+    name: Clippy (${{ matrix.os }})
     needs: changes
     if: needs.changes.outputs.rust == 'true'
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
       - uses: ./.github/actions/rust
-        with:
-          targets: x86_64-pc-windows-msvc aarch64-apple-darwin
-      - name: Clippy (Linux, Windows, macOS)
+      - name: Clippy
         working-directory: app
-        run: >-
-          cargo clippy --locked --all-targets
-          --target x86_64-unknown-linux-gnu
-          --target x86_64-pc-windows-msvc
-          --target aarch64-apple-darwin
-          -- -D warnings
+        run: cargo clippy --locked --all-targets -- -D warnings
+
+  clippy:
+    name: Clippy
+    if: always()
+    needs: [changes, clippy-native]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - env:
+          CHANGES_RESULT: ${{ needs.changes.result }}
+          RUST_CHANGED: ${{ needs.changes.outputs.rust }}
+          CLIPPY_RESULT: ${{ needs.clippy-native.result }}
+        run: |
+          test "$CHANGES_RESULT" = success
+          if [ "$RUST_CHANGED" = true ]; then test "$CLIPPY_RESULT" = success; fi
 
   # Runs beside Clippy. Dependencies build at -O0 here: Cargo.toml asks for -O2 to keep the
   # dev UI smooth, which CI doesn't need and which roughly doubles a cold build.

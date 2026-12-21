@@ -14,6 +14,8 @@ sh review.sh
 
 Start OpenCode first. Open Review finds it on its own.
 
+Open Review checks GitHub at launch and links to the latest stable release when an update is available. **Skip this version** hides that release on future launches.
+
 The builds are unsigned. On macOS, right-click → **Open** the first time. On Windows, SmartScreen asks once. Linux needs Wayland.
 
 ## What you see

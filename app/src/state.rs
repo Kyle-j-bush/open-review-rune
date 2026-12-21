@@ -14,6 +14,7 @@ use crate::client::{self, Endpoint, Event};
 use crate::model::{self, Change, Session, Turn};
 use crate::symbols::{self, SymbolChange};
 use crate::theme::size;
+use crate::update::Update;
 use crate::viewed::{self, Saver, Viewed};
 
 /// Live event kinds the app listens for.
@@ -198,6 +199,8 @@ pub struct State {
     activity_asked: Option<ActKey>,
     /// Wall-clock time the view uses for "4m ago" and the elapsed clock, in ms; updated in `poll`.
     pub now_ms: f64,
+    pub(crate) update: Option<Update>,
+    update_job: Latest<Option<Update>>,
     dirty: Dirty,
     sessions_job: Latest<Answer<Vec<Session>>>,
     turns_job: Latest<(String, Answer<Vec<Turn>>)>,
@@ -247,6 +250,8 @@ impl State {
             activity_error: None,
             activity_asked: None,
             now_ms: wall_clock_ms(),
+            update: None,
+            update_job: Latest::default(),
             dirty: Dirty::default(),
             sessions_job: Latest::default(),
             turns_job: Latest::default(),
@@ -318,6 +323,11 @@ impl State {
         let (tx, rx) = channel();
         self.live = Some(rx);
         spawn_watcher(tx, waker);
+    }
+
+    pub fn check_for_update(&mut self, waker: Waker) {
+        self.update_job.set_waker(waker);
+        self.update_job.request((), |()| Update::check());
     }
 
     pub fn endpoint(&self) -> Option<&Endpoint> {
@@ -795,6 +805,10 @@ impl State {
     /// Applies whatever arrived since the last frame. Returns whether anything changed.
     pub fn poll(&mut self, tx: &mut Tx) -> bool {
         let mut changed = self.drain_live();
+        if let Some(Some(update)) = self.update_job.take() {
+            self.update = Some(update);
+            changed = true;
+        }
         // While the agent works the elapsed clock ticks each second; otherwise "4m" times tick each minute.
         let step = if self.live_now() { 1_000.0 } else { 60_000.0 };
         let now = wall_clock_ms();
