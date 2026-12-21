@@ -76,11 +76,6 @@ fn lang_of(file: &str) -> Option<Lang> {
     })
 }
 
-/// True when the symbols of `file` can be read.
-pub fn supported(file: &str) -> bool {
-    lang_of(file).is_some()
-}
-
 /// A declaration line, before its container is known.
 #[derive(Debug, PartialEq)]
 struct Decl<'a> {
@@ -563,11 +558,9 @@ pub fn changed_symbols(file: &str, patch: &str) -> Vec<SymbolChange> {
         if let Some(header) = raw.strip_prefix("@@") {
             flush(hunk.take(), &mut old, &mut new, &mut found);
             let (ranges, context) = header.split_once("@@").unwrap_or((header, ""));
-            let start = |sign: char| {
-                ranges.split_whitespace().find_map(|r| r.strip_prefix(sign)).and_then(|r| r.split(',').next()).and_then(|n| n.parse().ok()).unwrap_or(1u32)
-            };
+            let (old_start, new_start) = hunk_starts(ranges);
             let context = Some(context.trim()).filter(|c| !c.is_empty());
-            hunk = Some((context, start('-'), start('+')));
+            hunk = Some((context, old_start, new_start));
             continue;
         }
         let Some((_, old_at, new_at)) = hunk.as_mut() else { continue };
@@ -621,6 +614,50 @@ pub fn changed_symbols(file: &str, patch: &str) -> Vec<SymbolChange> {
     }
     out.sort_by_key(|c| (!c.breaking(), c.delta, !c.public));
     out
+}
+
+/// The first old and new line numbers of a hunk header's ` -12,7 +12,9 ` part.
+fn hunk_starts(ranges: &str) -> (u32, u32) {
+    let start = |sign: char| {
+        ranges.split_whitespace().find_map(|r| r.strip_prefix(sign)).and_then(|r| r.split(',').next()).and_then(|n| n.parse().ok()).unwrap_or(1u32)
+    };
+    (start('-'), start('+'))
+}
+
+/// Puts `changes` in reading order: where each one's line first shows in `patch`, top to
+/// bottom, so an old-side line and a new-side line compare the way the diff shows them.
+pub fn sort_by_line(patch: &str, changes: &mut [SymbolChange]) {
+    if changes.len() < 2 {
+        return;
+    }
+    let mut at: HashMap<(bool, u32), usize> = HashMap::new();
+    let (mut old, mut new) = (None::<u32>, 0u32);
+    for (i, raw) in patch.lines().enumerate() {
+        if let Some(header) = raw.strip_prefix("@@") {
+            let (o, n) = hunk_starts(header.split_once("@@").map_or(header, |(r, _)| r));
+            (old, new) = (Some(o), n);
+            continue;
+        }
+        let Some(o) = old.as_mut() else { continue }; // `---`/`+++` file headers
+        match raw.as_bytes().first() {
+            Some(b'-') => {
+                at.entry((true, *o)).or_insert(i);
+                *o += 1;
+            }
+            Some(b'+') => {
+                at.entry((false, new)).or_insert(i);
+                new += 1;
+            }
+            Some(b'\\') => {}
+            _ => {
+                at.entry((true, *o)).or_insert(i);
+                at.entry((false, new)).or_insert(i);
+                *o += 1;
+                new += 1;
+            }
+        }
+    }
+    changes.sort_by_key(|c| at.get(&(c.old_side, c.line)).copied().unwrap_or(usize::MAX));
 }
 
 /// Totals for a file or a whole diff.
@@ -747,7 +784,7 @@ mod tests {
     #[test]
     fn unsupported_files_and_hunk_context() {
         assert!(changed_symbols("config/retry.toml", "@@ -1 +1 @@\n-a = 1\n+a = 2\n").is_empty());
-        assert!(!supported("README.md") && supported("a/b.tsx"));
+        assert!(lang_of("README.md").is_none() && lang_of("a/b.tsx").is_some());
         // Git's function context names the enclosing function when its signature is out of view.
         let c = changed_symbols("a.rs", "@@ -40,3 +40,3 @@ pub fn run(cfg: &Config) {\n     let a = 1;\n-    go(a)\n+    go(a + 1)\n");
         assert_eq!(names(&c), vec![("run", Delta::Body, true)]);
@@ -760,6 +797,23 @@ mod tests {
         let t = Tally::of(&changed_symbols("x.rs", patch));
         assert_eq!(t, Tally { breaking: 1, added: 1, removed: 1, signature: 1, body: 0 });
         assert_eq!(t.total(), 3);
+    }
+
+    #[test]
+    fn reading_order_follows_the_diff_across_both_sides() {
+        let patch = "--- a/lib.rs\n+++ b/lib.rs\n@@ -1,6 +1,6 @@\n-pub fn old_api(x: u32) -> u32 {\n-    x\n-}\n+pub(crate) fn helper() {}\n+pub async fn fresh(y: &str) -> Result<(), Error> {\n+    todo!()\n+}\n";
+        let mut c = changed_symbols("lib.rs", patch);
+        sort_by_line(patch, &mut c);
+        assert_eq!(c.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), ["old_api", "helper", "fresh"]);
+        // A doc edit (old side), a body edit (old side) and a new signature (new side), top to bottom.
+        let patch = "@@ -1,22 +1,24 @@\n use std::time::Duration;\n \n-/// How long to wait before trying a request again.\n+/// How long to wait before trying again, with jitter so clients spread out.\n pub struct Backoff {\n     base: Duration,\n     max: Duration,\n     attempt: u32,\n+    jitter: f32,\n }\n \n impl Backoff {\n     pub fn new(base: Duration, max: Duration) -> Backoff {\n-        Backoff { base, max, attempt: 0 }\n+        Backoff { base, max, attempt: 0, jitter: 0.2 }\n     }\n \n-    /// The wait before the next attempt.\n-    pub fn next(&mut self) -> Duration {\n+    /// The wait before the next attempt, give or take `jitter` of it.\n+    pub fn next(&mut self, roll: f32) -> Duration {\n         self.attempt += 1;\n     }\n }\n";
+        let mut c = changed_symbols("backoff.rs", patch);
+        sort_by_line(patch, &mut c);
+        assert_eq!(c.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), ["Backoff", "Backoff::new", "Backoff::next"]);
+        // A line the patch doesn't show goes last instead of panicking.
+        let mut c = vec![SymbolChange { line: 999, ..c[0].clone() }, c[2].clone()];
+        sort_by_line(patch, &mut c);
+        assert_eq!(c[1].line, 999);
     }
 
     #[test]

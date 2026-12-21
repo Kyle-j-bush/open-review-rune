@@ -161,7 +161,7 @@ pub struct State {
     marks: Vec<String>,
     /// Each change's changed symbols, parallel to `changes`.
     pub symbols: Vec<Vec<SymbolChange>>,
-    /// The symbol map shows in place of the diff.
+    /// Changes lists each file's changed symbols under it, as an outline (`m`).
     pub symbol_map: bool,
     /// Where navigation last put the reader; see [`State::current_file`].
     pub target: Option<Target>,
@@ -585,6 +585,13 @@ impl State {
             Some(t) if t.file < self.changes.len() && (!t.seen || self.on_screen(t)) => t.file,
             _ => self.diff.visible_file(),
         }
+    }
+
+    /// The line navigation put you on (a symbol), while it's still the current place: the
+    /// outline keeps its row selected and the diff marks the line until you scroll away.
+    pub fn current_line(&self) -> Option<(usize, LineRef)> {
+        let t = self.target?;
+        (t.file == self.current_file()).then_some((t.file, t.line?))
     }
 
     /// Scrolls `file`'s header to the top and makes it the current file.
@@ -1046,7 +1053,14 @@ fn prepare(scope: &str, changes: Vec<Change>) -> Loaded {
         })
         .collect();
     let marks = changes.iter().map(|c| viewed::mark(scope, &c.file, &c.patch)).collect();
-    let symbols = changes.iter().map(|c| symbols::changed_symbols(&c.file, &c.patch)).collect();
+    let symbols = changes
+        .iter()
+        .map(|c| {
+            let mut found = symbols::changed_symbols(&c.file, &c.patch);
+            symbols::sort_by_line(&c.patch, &mut found);
+            found
+        })
+        .collect();
     Loaded { changes, files, marks, symbols, repo: None }
 }
 
@@ -1279,6 +1293,21 @@ mod tests {
         // A stale index after the list shrank is ignored.
         s.target = Some(Target { file: 9, line: None, seen: false });
         assert_eq!(s.current_file(), 0);
+    }
+
+    #[test]
+    fn the_current_line_is_a_line_target_in_the_current_file() {
+        let mut s = with_session();
+        s.apply_turns("ses_1", Ok(turns(1)));
+        let key = s.diff_key().unwrap();
+        s.show_changes(key, vec![change("a.rs"), change("b.rs")]);
+        let at = LineRef::new(Side::Old, 12);
+        s.target = Some(Target { file: 1, line: Some(at), seen: false });
+        assert_eq!(s.current_line(), Some((1, at)));
+        s.target = Some(Target { file: 1, line: None, seen: false });
+        assert_eq!(s.current_line(), None, "a file jump has no line");
+        s.target = Some(Target { file: 1, line: Some(at), seen: true });
+        assert_eq!(s.current_line(), None, "scrolled away: the top of the diff is current again");
     }
 
     /// A patch the way OpenCode sends it: the whole 40-line file, one line changed in the middle.

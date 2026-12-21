@@ -144,7 +144,7 @@ pub fn done(s: &mut State) {
     s.show_activity(turn_three(Ending::Fixed));
 }
 
-/// The demo with the symbol map open above the diff.
+/// The demo with Changes as an outline: each file's changed symbols under it.
 pub fn demo_symbols(s: &mut State) {
     demo(s);
     s.symbol_map = true;

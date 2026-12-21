@@ -22,9 +22,9 @@ The builds are unsigned. On macOS, right-click → **Open** the first time. On W
 - **Activity**: what the agent read, edited and ran, live.
 - **Changes**: every file with `+`/`−` counts. Press `v` to mark the file you're reading viewed; it folds away and the meter fills.
 - **Diff**: inline or side by side, with word-level highlights. Each change shows 3 lines around it; click a **Show N unchanged lines** bar to open that range, or **Show full file** in a file's header (`f` for the file you're on) to open them all. **Changes only** folds them again.
-- **Symbols** (`m`): the functions and types each file changed, added or removed. Changes to public API come first, and a removed or re-signed public symbol is marked **Breaking** with its old and new signature. Click one to jump to it in the diff. It reads Rust, TypeScript/JavaScript, Python, Go, Swift and Kotlin straight from the patch, in microseconds per file, with no model.
+- **Symbols** (`m`): Changes becomes an outline. Under each file are the functions and types it changed, in diff order, each with its line (`New 17`, or `Old 12` for removed code) and how it changed: Added, Removed, Signature changed or Body changed. A public symbol that was removed or re-signed gets an **API risk** tag; hover a changed signature to see before and after. Click a symbol (or Tab to it and press Return) to jump there: the line is marked in the diff and the file header says `:17 · Backoff::next`. It reads Rust, TypeScript/JavaScript, Python, Go, Swift and Kotlin straight from the patch, in microseconds per file, with no model.
 
-![The symbol map above the diff](docs/open-review-symbols.png)
+![Changes as a symbol outline, with the jumped-to line marked in the diff](docs/open-review-symbols.png)
 
 Pick a turn, Shift-click for a range, or choose **All turns** or **Uncommitted** (Git changes).
 
@@ -42,7 +42,7 @@ Pick a turn, Shift-click for a range, or choose **All turns** or **Uncommitted**
 | `v` | Mark viewed, jump to the next unviewed file |
 | `s` | Inline ↔ side by side |
 | `f` | Current file: full ↔ changes only |
-| `m` | Symbol map: changed functions, types and API |
+| `m` | Changed functions and types under each file in Changes |
 | `↑` `↓` | Newer / older turn (`⇧` extends the range) |
 | `t` · `o` | Turn picker · command output |
 | `u` · `a` · `r` | Uncommitted · all turns · reload |

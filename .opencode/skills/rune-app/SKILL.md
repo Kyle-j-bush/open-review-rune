@@ -38,6 +38,8 @@ Docs: `docs/rune/` (start at `docs/rune/README.md`). Checked examples: `docs/run
 | `DiffState::set_files` resets per-file state (05) | Skip identical reloads; restore the current file by path |
 | Per-file full view: `expand(file, gap, Expand::All)` for gaps `0..=hunks.len()`; there's no per-file collapse, so fold one file with `set_gaps_expanded(false)` and re-expand the others' open gaps (`hidden == Some(0)`) (05) | A single-hunk patch from line 1 (OpenCode's default) is source-backed after `parse_folded`, so no extra fetch. Re-apply after `set_files`; check `can_expand` first |
 | Replace a diff row with `DiffView::decorate_row` (match `DiffRowKind::Gap(g)`) (05) | Virtual-row keys come from the list, so a new `El` is safe; keep the 32 pt gap height |
+| A focusable `role("button")` row that should act on Return needs `.press_on_return()` (03) | Space presses any focused control; Return presses only list/link rows unless opted in (`rune-runtime/.../focus/query.rs` `takes_return`) |
+| Mark a target line in a `DiffView` with `.marked_line(|s, file, side, line| ..)` (05) | Paints `DiffLook::selected` on that side only and is part of the row memo key; compute the target once per view and move it into the closure |
 | Views that stay on get a toggle button with `checked` (`docs/design-system.md` §6) | Accent border and words while on; a fill alone is too faint in dark mode |
 | Flush writers in `App::on_quit` (01, 04) | Detached threads die with the process |
 | Use one accent (05) | Reserve semantic colors for status |
