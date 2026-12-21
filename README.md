@@ -18,7 +18,7 @@ The builds are unsigned. On macOS, right-click → **Open** the first time. On W
 
 ## What you see
 
-- **Sessions** grouped by project. Same order as OpenCode; click a project to fold it.
+- **Sessions** grouped by project, hidden at first (`b` or the sidebar button shows them). Same order as OpenCode; click a project to fold it. The newest session opens on its own.
 - **Activity**: what the agent read, edited and ran, live.
 - **Changes**: every file with `+`/`−` counts. Press `v` to mark the file you're reading viewed; it folds away and the meter fills.
 - **Diff**: inline or side by side, with word-level highlights. **Whole file** (`f`) shows every file in full, with the changes in place. The button on a file's header does it for just that file.
