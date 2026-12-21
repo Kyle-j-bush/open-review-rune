@@ -1,11 +1,12 @@
 //! What the app knows and how it reacts: connection, loads, live updates, selection and keys.
 
+use std::collections::HashSet;
 use std::rc::Rc;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
 
 use rune::{Key, KeyEvent, Latest, Tx, WakeKey, Waker};
-use rune_kit::diff::{DiffMode, DiffState, FileDiff, parse_folded};
+use rune_kit::diff::{DiffMode, DiffState, Expand, FileDiff, parse_folded};
 
 use crate::activity::{self, Activity, Kind};
 use crate::client::{self, Endpoint, Event};
@@ -134,6 +135,10 @@ pub struct State {
     pub symbols: Vec<Vec<SymbolChange>>,
     /// The symbol map shows in place of the diff.
     pub symbol_map: bool,
+    /// Every file shows whole, not just the lines around its changes (`f`).
+    pub whole_all: bool,
+    /// Paths shown whole one by one, from their file headers; kept across reloads.
+    whole_files: HashSet<String>,
     pub changes_for: Option<DiffKey>,
     snapshot: Loaded<Rc<Vec<FileDiff>>>,
     history: Loaded<Rc<Vec<FileDiff>>>,
@@ -182,6 +187,8 @@ impl State {
             marks: Vec::new(),
             symbols: Vec::new(),
             symbol_map: false,
+            whole_all: false,
+            whole_files: HashSet::new(),
             changes_for: None,
             snapshot: Loaded::default(),
             history: Loaded::default(),
@@ -519,6 +526,65 @@ impl State {
         self.diff.set_mode(if split { DiffMode::Split } else { DiffMode::Unified });
     }
 
+    // ---- whole file ----
+
+    /// OpenCode sends each file whole; this shows all of it instead of the lines around changes.
+    pub fn is_whole(&self, file: usize) -> bool {
+        self.whole_all || self.changes.get(file).is_some_and(|c| self.whole_files.contains(&c.file))
+    }
+
+    /// The file's full text arrived, so it can be shown whole (truncated patches can't).
+    pub fn can_show_whole(&self, file: usize) -> bool {
+        self.diff.can_expand(file)
+    }
+
+    /// Every file whole, or back to changes with context (`f`). Stays on the file you're reading.
+    pub fn toggle_whole_all(&mut self, tx: &mut Tx) {
+        let file = self.diff.visible_file();
+        self.flip_whole_all();
+        self.diff.scroll_to_file(file, tx);
+    }
+
+    fn flip_whole_all(&mut self) {
+        self.whole_all = !self.whole_all;
+        self.whole_files.clear();
+        self.apply_whole();
+    }
+
+    /// One file whole, or back to changes with context, from its header.
+    pub fn toggle_whole_file(&mut self, file: usize, tx: &mut Tx) {
+        self.flip_whole_file(file);
+        self.diff.scroll_to_file(file, tx);
+    }
+
+    fn flip_whole_file(&mut self, file: usize) {
+        let Some(path) = self.changes.get(file).map(|c| c.file.clone()) else { return };
+        if self.whole_all {
+            // Turning one file off while all are whole: keep the others whole.
+            self.whole_all = false;
+            self.whole_files = self.changes.iter().map(|c| c.file.clone()).filter(|p| p != &path).collect();
+        } else if !self.whole_files.remove(&path) {
+            self.whole_files.insert(path);
+        }
+        self.apply_whole();
+    }
+
+    /// Opens or closes the unchanged ranges so the diff matches `is_whole` for every file.
+    fn apply_whole(&mut self) {
+        self.diff.set_gaps_expanded(self.whole_all);
+        if self.whole_all {
+            return;
+        }
+        let whole: Vec<usize> = (0..self.changes.len()).filter(|&i| self.is_whole(i)).collect();
+        for file in whole {
+            // Gap `hunks.len()` is the range after the last hunk.
+            let gaps = self.diff.files().get(file).map_or(0, |f| f.hunks.len() + 1);
+            for gap in 0..gaps {
+                self.diff.expand(file, gap, Expand::All);
+            }
+        }
+    }
+
     // ---- per frame ----
 
     /// Applies whatever arrived since the last frame. Returns whether anything changed.
@@ -740,6 +806,7 @@ impl State {
                 self.diff.set_collapsed(i, true);
             }
         }
+        self.apply_whole();
         // A live refresh keeps you on the file you were reading.
         if let (Some(file), Some(tx)) = (current, tx)
             && let Some(i) = self.changes.iter().position(|c| c == &file).or_else(|| self.changes.iter().position(|c| c.file == file.file))
@@ -773,6 +840,7 @@ impl State {
                 }
                 "s" => self.set_split(self.diff.mode() != DiffMode::Split),
                 "m" => self.symbol_map = !self.symbol_map,
+                "f" => self.toggle_whole_all(tx),
                 "u" if self.working_available() => self.select_source(Source::Working),
                 "a" => self.select_all_turns(),
                 "r" => self.reload(),
@@ -950,6 +1018,50 @@ mod tests {
         s.apply_turns("ses_1", Ok(turns(4)));
         assert_eq!(s.source, Source::Turns(3, 3), "was on the latest, so it follows");
         assert!(s.changes.is_empty() && s.changes_for.is_none(), "the old turn's files are gone");
+    }
+
+    /// A patch the way OpenCode sends it: the whole 40-line file, one line changed in the middle.
+    fn whole_change(file: &str) -> Change {
+        let mut patch = format!("--- a/{file}\n+++ b/{file}\n@@ -1,40 +1,40 @@\n");
+        for i in 1..=40 {
+            if i == 20 {
+                patch.push_str("-old\n+new\n");
+            } else {
+                patch.push_str(&format!(" line {i}\n"));
+            }
+        }
+        Change { file: file.into(), patch: patch.into(), additions: 1, deletions: 1, status: model::Status::Modified, truncated: false }
+    }
+
+    fn hidden_lines(s: &State, file: usize) -> u32 {
+        (0..=s.diff.files()[file].hunks.len()).filter_map(|gap| s.diff.hidden(file, gap)).sum()
+    }
+
+    #[test]
+    fn whole_file_shows_every_line_and_survives_reloads() {
+        let mut s = with_session();
+        s.apply_turns("ses_1", Ok(turns(1)));
+        let key = s.diff_key().unwrap();
+        s.show_changes(key.clone(), vec![whole_change("a.rs"), whole_change("b.rs")]);
+        assert!(s.can_show_whole(0));
+        assert!(hidden_lines(&s, 0) > 0 && hidden_lines(&s, 1) > 0, "folded to context by default");
+
+        s.flip_whole_file(1);
+        assert!(!s.is_whole(0) && s.is_whole(1));
+        assert!(hidden_lines(&s, 0) > 0 && hidden_lines(&s, 1) == 0);
+
+        s.flip_whole_all();
+        assert!(s.is_whole(0) && s.is_whole(1));
+        assert_eq!(hidden_lines(&s, 0) + hidden_lines(&s, 1), 0);
+        // Turning one off while all are whole keeps the other whole.
+        s.flip_whole_file(0);
+        assert!(!s.is_whole(0) && s.is_whole(1));
+
+        // A live reload with new content keeps b.rs whole, by path.
+        let mut b = whole_change("b.rs");
+        b.patch = b.patch.replace("line 3\n", "line three\n").into();
+        s.show_changes(key, vec![whole_change("a.rs"), b]);
+        assert!(hidden_lines(&s, 0) > 0 && hidden_lines(&s, 1) == 0);
     }
 
     #[test]
