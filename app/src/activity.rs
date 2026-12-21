@@ -101,7 +101,7 @@ impl Activity {
         self.steps.iter().rev().find(|s| s.status == Status::Running).or_else(|| self.steps.iter().rev().find(|s| s.kind != Kind::Prompt))
     }
 
-    /// The latest command, for the output strip.
+    /// The latest command, for the output shortcut and turn status.
     pub fn last_run(&self) -> Option<usize> {
         self.steps.iter().rposition(|s| s.kind == Kind::Run)
     }

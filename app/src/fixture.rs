@@ -140,7 +140,7 @@ pub fn failed(s: &mut State) {
     demo(s);
     s.sessions[0].busy = false;
     s.show_activity(turn_three(Ending::Failed));
-    s.output_open = true;
+    s.toggle_output();
 }
 
 /// The demo after the agent fixed the failure and the tests passed.
@@ -163,7 +163,7 @@ pub fn git(s: &mut State) {
     a.steps.push(check);
     a.said = "I checked `config/retry.toml` with `git diff`.".into();
     s.show_activity(a);
-    s.output_open = true;
+    s.toggle_output();
 }
 
 /// The demo with Changes as an outline: each file's changed symbols under it. Here the agent

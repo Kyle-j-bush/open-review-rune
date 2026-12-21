@@ -159,7 +159,7 @@ Use OpenCode's Inter and IBM Plex Mono. Reserve 15 / 600 for the current action 
 | **File header** | 28 px `raised`: fold chevron · status glyph · path, then while a symbol jump's line is current in this file `:17 · Backoff::next` (`old :12 · name` for an old-side line; 12 / 400 tertiary, tabular line; the name elides first, the line stays) · counts · "Truncated" tag · at the right the context button. |
 | **Context button** | Ghost button in the file header: 24 px, radius 6, padding 8, expand glyph 14 px + `small_medium` words, both `text2`; `hover` fill. **Show full file** while any unchanged lines are folded (tooltip "Show N unchanged lines  f"); **Changes only** (collapse glyph) once they're all open. Absent when there's nothing to fold (small, new or deleted files), when OpenCode sent only part of the file, and while the file is folded. `f` does the same for the current file. |
 | **Gap bar** | A folded range of unchanged lines: 32 px, `gap` fill (`#181D2A` dark, `#F3F5FA` light), `hover` on hover, pointer cursor. The whole bar is one button: expand glyph 14 px `text2` · "Show N unchanged lines" `small_medium` `text2` · the next hunk's header `small` `text3`. Opens the whole range in place; the reader's row stays put. Ranges without the file's full text keep Rune's plain "N unchanged lines" count with no button. |
-| **Output** | 28 px command bar. Selecting a command updates the bar without expanding it. Toggle the 220 px output area with the bar or `o`. |
+| **Activity details** | A selected step uses the file view. Grouped reads and searches use the file toolbar’s arrow positions. Commands show the input above the output. Back to changes restores the diff. |
 | **Resize separator** | 12 px hit area, centered 1 px `border` rule and a 32 × 3 px `text3` grip (rotated for the vertical separator). `hover` fill and axis-matched resize cursor. Drag between Activity and Changes to resize heights; drag between Changes and diff to resize widths. `Esc` restores the size before the drag. The width separator has the label "Resize Changes and diff" and a 2 px keyboard focus ring. |
 | **Hunk header** | `gap` bg, full width, 24 tall: `@@ −12,7 +12,9 @@` faint + function context muted. Clicking expands the hidden lines (`FoldRow::Summary`). |
 | **Diff line (unified)** | old # · new # · `+`/`−`/space · code. 3 pt bar at the left edge on changed lines. |
@@ -204,7 +204,8 @@ Never flash a loading state over content that is about to be replaced: while the
 
 | Key | Action |
 | --- | --- |
-| `j` / `k` | next / prev file |
+| `j` / `k` | next / prev file or result in a grouped activity step |
+| `o` | open or close command output in the file view |
 | `n` / `p` (also `]` / `[`) | next / prev hunk (moves on to the next file at the end) |
 | `v` | toggle viewed; jumps to the next unviewed file |
 | `s` | toggle unified / split |
@@ -216,7 +217,7 @@ Never flash a loading state over content that is about to be replaced: while the
 | `,` / `.` or `←` / `→` on the width separator | narrower / wider Changes, in 24 px steps |
 | `u` | select "Uncommitted" |
 | `/` | filter files by path |
-| `Esc` | cancel an active resize, close the open menu or key list, or return from an edit to all changes |
+| `Esc` | cancel an active resize, close a menu, key list or activity step, or return from an edit to all changes |
 | `r` | retry (when not connected or on error) |
 | `?` | show / hide the key hints |
 
