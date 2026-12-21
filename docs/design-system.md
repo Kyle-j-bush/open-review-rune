@@ -95,7 +95,7 @@ Swaps green for blue and red for orange in §3.2 and §3.4. The glyphs stay. Dar
 | `gap(bg)` (hunk header, folded rows) | `#181D2A` | `#F3F5FA` |
 | `separator(bg)` | `#222222` | `#F5F5F5` |
 | `empty(bg)` (split placeholder) | `#1C1C1C` | `#FAFAFA` |
-| `selected(line, gutter)` | `#1D233E`, `#212B59` | `#E7EBFE`, `#D8DEFD` |
+| `selected(line, gutter)` (selected lines, and the line a symbol jump landed on) | `#1D233E`, `#212B59` | `#E7EBFE`, `#D8DEFD` |
 | `selection` | `#3B5CF659` | `#3B5CF63D` |
 | `accent(bg, icon)` | `#3B5CF6`, `#FFFFFF` | `#3B5CF6`, `#FFFFFF` |
 | `code_font` | IBM Plex Mono 13 / 440, lh 20 | same |
@@ -119,6 +119,9 @@ Swaps green for blue and red for orange in §3.2 and §3.4. The glyphs stay. Dar
 | Counts, line numbers, `N/M` | mono 12 / 400, `.features("'tnum' 1")` | status / faint |
 | Code | mono 13 / 440, lh 20 | syntax |
 | Hunk header | mono 12 / 400 | `@@ … @@` faint, function name muted |
+| Symbol row: side and line (`New 17`) | `ty.text_xsmall` 12 / 400, tabular figures | tertiary; accent while selected |
+| Symbol row: kind (`fn`, `type`, `const`, `mod`) · name | `ty.mono` 13 · `ty.mono` 13 | tertiary · primary |
+| Symbol row: change words · diff header symbol note | `ty.text_xsmall` 12 / 400 | secondary · tertiary |
 
 Use OpenCode's Inter and IBM Plex Mono. Reserve 15 / 600 for the current action or result.
 
@@ -132,6 +135,7 @@ Use OpenCode's Inter and IBM Plex Mono. Reserve 15 / 600 for the current action 
 | Review header | 72 high. Project, session and turn menus above status, time and phase totals. |
 | Titlebar / diff toolbar / hint bar | 28 / 36 / 24 |
 | Project header / session row / turn row / file row | 28 / 30 / 28 / 26. Compact: project and session rows 24. |
+| Symbol row (outline) | 40: a 20 px line over a 16 px line. Text starts at x = 30, under the file name (2 px bar · 8 gap · 12 indent · 8 gap). Side-and-line column 52, kind column 36, 8 between. The second line starts under the kind. |
 | Diff line / hunk header | 20 / 24 |
 | Row inset | 8 h-padding, 4 between glyph and text, 2 px selection bar at x = 0 |
 | Gutter | `DiffView` auto (min 3 digits + 2 ch), 3 pt change bar, 1 ch `+`/`−` column |
@@ -147,16 +151,20 @@ Use OpenCode's Inter and IBM Plex Mono. Reserve 15 / 600 for the current action 
 | **Turn row** | `#3` (mono tertiary) + first line of the prompt + `+18 −4` at right. **Range:** a 2 px accent rail in the left gutter joins the start and end rows, with 6 px dots at each end. Every row in the range gets `row.selected`. Shift+click or Shift+↑/↓ extends the range. |
 | **Uncommitted changes source** | Pinned above the turns: glyph `⎇` + "Uncommitted" + counts. Same row style. |
 | **Files header** | "Changes" for a snapshot, "Saved edits" for recorded patches. Selecting an edit highlights it and shows "All changes" to return. Keep the line counts, viewed fraction (mono) and 2 px meter. |
-| **File row** | [status glyph] `name` primary + `dir/` tertiary (the directory truncates first, from the middle) · `API` mark · `+N −M`. No checkbox: rows stay one tap target. Viewed (`v`): name drops to secondary and the file folds in the diff. Renamed: `old → new`, old part tertiary. |
-| **Diff toolbar** | ‹ File 1 of 5 › · spacer · toggle button [Symbols N] · `SegmentedControl` [Inline \| Side by side]. Height 36. "File N" is the current file: where navigation last put you while it's on screen, else the file at the top. No global whole-file switch: context is per file. |
+| **File row** | [status glyph] `name` primary + `dir/` tertiary (the directory truncates first, from the middle) · **API risk** tag when the file removes or re-signs public API (nothing for other public changes) · `+N −M`. No checkbox: rows stay one tap target. Viewed (`v`): name drops to secondary and the file folds in the diff. Renamed: `old → new`, old part tertiary. Current file: `row.selected` + accent bar; while one of its symbol rows is selected it drops to `row.selected.idle` (one strong row per pane). |
+| **Symbol outline** (`m`, or the toolbar's Symbols button) | Changes becomes an outline: every file row stays, in the same order with the same counts, and its changed symbols follow it, indented, in diff order (top to bottom as the diff shows them, old and new side together). Files with no symbols stay as plain rows, so the review order holds. No group headers, no tallies. Off: Changes looks exactly as without it. The toggle sits in the diff toolbar; the 300 px Changes header has no room for it. |
+| **Symbol row** | 40 px `list_row`, 2 px bar, radius 4. Line 1 (20 px): side and line `New 17` / `Old 12` (52 px column, 12 / 400 tabular, tertiary) · kind `fn` `type` `const` `mod` (36 px column, mono 13, tertiary) · name (mono 13, primary, one line, elides in the middle: `Backoff::…next`). Line 2 (16 px, starts under the kind): change words, secondary, 12 / 400: **Added**, **Removed**, **Signature changed**, **Body changed** · **API risk** tag when public API was removed or re-signed. Never "Breaking". `Old` is used when the line exists only in the old file (removed code). States: default transparent · hover `hover` · selected (it's the current place: `target` is this file and line and the reader hasn't scrolled away) `row.selected` + accent bar + accent line label · keyboard focus: 2 px focus ring. Focusable button: click, Space or Return jumps (unfolding a folded file). Hover help: `Before  …` / `After  …` signatures for Signature changed, else the declaration. Accessible label: `src/net/backoff.rs, new line 17, fn Backoff::next, Signature changed, API risk`. |
+| **API risk tag** | 16 px, `px 4`, gap 4, radius 4, 1 px `border`: ⚠ `WARNING` icon 12 + "API risk" 12 / 500, both `deleted` (`#F17471` / `#B82D35`). Shape and words carry it, not color alone. Help: "Callers of this public API may break" on symbols, "N changes may break callers" on files. |
+| **Diff toolbar** | ‹ File 1 of 5 › · spacer · toggle button [Symbols N] · `SegmentedControl` [Inline \| Side by side]. Height 36. "File N" is the current file: where navigation last put you while it's on screen, else the file at the top. No global whole-file switch: context is per file. `N` is the number of changed symbols (tabular, secondary; accent while on), hidden at 0. Help: "Show changed functions and types in Changes  m" / "Hide changed functions and types  m", plus "N API risks" when there are any. |
 | **Toggle button** | 24 px, radius 6, `small_medium` words. Off: `raised` fill, `border`, primary words. On: `row.selected` fill, 1 px accent border, accent words. Set `checked`. Use for views that stay on (Symbols); never for one-off actions. |
-| **File header** | 28 px `raised`: fold chevron · status glyph · path · counts · "Truncated" tag · at the right the context button. |
+| **File header** | 28 px `raised`: fold chevron · status glyph · path, then while a symbol jump's line is current in this file `:17 · Backoff::next` (`old :12 · name` for an old-side line; 12 / 400 tertiary, tabular line; the name elides first, the line stays) · counts · "Truncated" tag · at the right the context button. |
 | **Context button** | Ghost button in the file header: 24 px, radius 6, padding 8, expand glyph 14 px + `small_medium` words, both `text2`; `hover` fill. **Show full file** while any unchanged lines are folded (tooltip "Show N unchanged lines  f"); **Changes only** (collapse glyph) once they're all open. Absent when there's nothing to fold (small, new or deleted files), when OpenCode sent only part of the file, and while the file is folded. `f` does the same for the current file. |
 | **Gap bar** | A folded range of unchanged lines: 32 px, `gap` fill (`#181D2A` dark, `#F3F5FA` light), `hover` on hover, pointer cursor. The whole bar is one button: expand glyph 14 px `text2` · "Show N unchanged lines" `small_medium` `text2` · the next hunk's header `small` `text3`. Opens the whole range in place; the reader's row stays put. Ranges without the file's full text keep Rune's plain "N unchanged lines" count with no button. |
 | **Output** | 28 px command bar. Selecting a command updates the bar without expanding it. Toggle the 220 px output area with the bar or `o`. |
 | **Hunk header** | `gap` bg, full width, 24 tall: `@@ −12,7 +12,9 @@` faint + function context muted. Clicking expands the hidden lines (`FoldRow::Summary`). |
 | **Diff line (unified)** | old # · new # · `+`/`−`/space · code. 3 pt bar at the left edge on changed lines. |
 | **Diff line (split)** | old # · code ‖ new # · code. 1 px center `border`. The side with no line shows `empty`. |
+| **Marked line** (symbol jump) | `DiffView::marked_line` on the exact file, side and line a symbol row jumped to: `selected(line, gutter)` fill (dark `#1D233E` / `#212B59`, light `#E7EBFE` / `#D8DEFD`), and an accent bar on a context line (changed lines keep their `+`/`−` bar and glyph). Only one side is marked in split view. Clears with the selection when you scroll the line away or navigate elsewhere. |
 | **Keyboard hint bar** | 24 px, `pane.nav` bg, bottom of window. One `Keybind` chip + 1 word per key: `j k` File · `n p` Hunk · `v` Mark viewed · `s` Side by side · `m` Symbols · `f` Full file (Changes only when the current file is open) · `t` Turns · `o` Output, and `?` All keys at the right. Hide with `?` → "Hide hints". |
 
 ## 7. States (copy ≤ 8 words; glyph 20 px tertiary, at 1/3 of the pane height, one line, at most one button)
@@ -171,6 +179,8 @@ Use OpenCode's Inter and IBM Plex Mono. Reserve 15 / 600 for the current action 
 | Nothing selected | diff pane | "Select a file" + `j` keybind chip |
 | Error | the affected pane | "Couldn't load diff" · button "Retry" · error text 1 line, mono tertiary, selectable |
 | Large diff (truncated) | inside the diff | "Truncated" badge in the toolbar. Row at the cut: `Showing 2,000 of 18,450 lines` + button "Show all" |
+| No symbols (outline on) | top of the Changes list | "No changed functions or types found", 12 / 400 tertiary, one line. Only when no file has any; a file with none just has no rows under it, and files in languages it can't read need no note |
+| Partial patch (outline on) | first row under a truncated file's symbols | "From the part OpenCode sent", 12 / 400 tertiary, 20 px, at x = 30 |
 | Binary | diff pane | `◆ Binary file · 24 KB → 31 KB` |
 | Renamed, no content change | diff pane | `old/path → new/path · 100% similar` |
 
@@ -198,6 +208,8 @@ Never flash a loading state over content that is about to be replaced: while the
 | `n` / `p` (also `]` / `[`) | next / prev hunk (moves on to the next file at the end) |
 | `v` | toggle viewed; jumps to the next unviewed file |
 | `s` | toggle unified / split |
+| `m` | show / hide changed symbols under each file in Changes (key list: "Changed symbols under each file"; hint bar: `m` Symbols) |
+| `Return` / `Space` on a symbol row | jump to its line |
 | `↑` `↓` | move in the focused pane · `Shift+↑↓` extends the turn range |
 | `Tab` / `Shift+Tab`, `1` `2` `3` | cycle / jump pane focus |
 | `u` | select "Uncommitted" |

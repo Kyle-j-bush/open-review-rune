@@ -23,7 +23,7 @@ const KEYS: &[(&str, &str)] = &[
     ("n p", "Next / previous hunk"),
     ("v", "Mark viewed, go to next"),
     ("s", "Inline or side by side"),
-    ("m", "Show or hide changed symbols"),
+    ("m", "Changed symbols under each file"),
     ("f", "Show the current file in full, or fold it back"),
     ("b", "Show or hide sessions"),
     ("d", "Compact or roomy sessions"),
@@ -872,8 +872,25 @@ fn files_section(s: &State, k: &Kit, t: &Tokens) -> El {
         list = list.child(note(k, t, words));
     }
     let current = s.current_file();
+    let at = s.current_line();
+    let outline = s.symbol_map;
+    if outline && total > 0 && s.symbols.iter().all(Vec::is_empty) {
+        list = list.child(symbols::none_found(k, t));
+    }
     for (i, change) in s.changes.iter().enumerate() {
-        list = list.child(file_row(s, k, t, i, change, i == current));
+        // One strong row per pane: a selected symbol takes it, and its file row goes quiet.
+        let on_symbol = outline && symbols::selected(at, i, file_symbols(s, i)).is_some();
+        let sel = match (i == current, on_symbol) {
+            (false, _) => Sel::None,
+            (true, false) => Sel::Strong,
+            (true, true) => Sel::Quiet,
+        };
+        list = list.child(file_row(s, k, t, i, change, sel));
+        if outline {
+            for row in symbols::rows(k, t, i, change, file_symbols(s, i), at) {
+                list = list.child(row);
+            }
+        }
     }
     let mut pane = col().key("files").w_full().grow(1.0).shrink().min_h(120.0).child(header);
     if let Some(repo) = s.working_repo().filter(|_| s.edit_pick.is_none()) {
@@ -882,27 +899,42 @@ fn files_section(s: &State, k: &Kit, t: &Tokens) -> El {
     pane.child(list)
 }
 
-fn file_row(s: &State, k: &Kit, t: &Tokens, i: usize, change: &Change, current: bool) -> El {
+fn file_row(s: &State, k: &Kit, t: &Tokens, i: usize, change: &Change, sel: Sel) -> El {
     let viewed = s.is_viewed(i);
-    list_row(format!("file-{i}-{}", change.file), t, size::FILE_ROW_H, if current { Sel::Strong } else { Sel::None }, false)
+    let current = sel != Sel::None;
+    list_row(format!("file-{i}-{}", change.file), t, size::FILE_ROW_H, sel, false)
         .role("button")
         .label(change.file.clone())
         .help(change.file.clone())
         .child(status_glyph(k, t, change.status))
         .child(path_label(k, t, &change.file, current, viewed, true))
-        .child(api_mark(k, t, s.symbols.get(i).map_or(&[][..], Vec::as_slice)))
+        .child(api_risk(k, t, file_symbols(s, i)))
         .child(counts(k, t, change.additions, change.deletions))
         .on_press(move |s: &mut State, tx: &mut Tx| s.go_to_file(i, tx))
 }
 
-/// A small mark on files that change public API; red when it may break callers.
-fn api_mark(k: &Kit, t: &Tokens, symbols: &[crate::symbols::SymbolChange]) -> El {
-    let breaking = symbols.iter().filter(|c| c.breaking()).count();
-    let api = symbols.iter().filter(|c| c.public).count();
-    match (breaking, api) {
-        (0, 0) => el(),
-        (0, n) => text("API").font(k.ty.small_medium).color(t.text3).help(format!("{n} public API changes")),
-        (n, _) => text("API").font(k.ty.small_medium).color(t.deleted).help(format!("{n} may break callers")),
+/// After the path in the diff's file header while a symbol jump landed there: `:17 · Backoff::next`.
+fn symbol_note(s: &State, k: &Kit, t: &Tokens, file: usize) -> El {
+    let symbols = file_symbols(s, file);
+    let Some(c) = symbols::selected(s.current_line(), file, symbols).map(|i| &symbols[i]) else { return el() };
+    let path = s.changes.get(file).map_or("", |c| c.file.as_str());
+    // In a narrow pane the name elides; the line number stays.
+    let (at, name) = symbols::header_note(c);
+    row().gap(4.0).items_center().shrink().help(symbols::spoken(path, c))
+        .child(tabular(text(at).font(k.ty.small).color(t.text3)))
+        .child(text(format!("· {name}")).font(k.ty.small).color(t.text3).max_lines(1).shrink())
+}
+
+fn file_symbols(s: &State, file: usize) -> &[crate::symbols::SymbolChange] {
+    s.symbols.get(file).map_or(&[][..], Vec::as_slice)
+}
+
+/// The "API risk" tag on a file that removes or re-signs public API; nothing otherwise.
+fn api_risk(k: &Kit, t: &Tokens, symbols: &[crate::symbols::SymbolChange]) -> El {
+    match symbols.iter().filter(|c| c.breaking()).count() {
+        0 => el(),
+        1 => symbols::risk_tag(k, t, "1 change may break callers".to_owned()),
+        n => symbols::risk_tag(k, t, format!("{n} changes may break callers")),
     }
 }
 
@@ -961,9 +993,6 @@ fn gap_bar(s: &State, k: &Kit, t: &Tokens, meta: DiffRowMeta, plain: El) -> El {
 
 fn diff_pane(s: &State, k: &Kit, t: &Tokens) -> El {
     let mut pane = col().key("diff-pane").grow(1.0).shrink().h_full().fill(t.diff).child(toolbar(s, k, t));
-    if s.symbol_map && !s.changes.is_empty() {
-        pane = pane.child(symbols::symbol_map(s, k, t));
-    }
     if let Some(said) = s.shown_activity().map(|a| a.said.as_str()).filter(|w| !w.is_empty()) {
         pane = pane.child(said_row(k, t, said));
     }
@@ -975,7 +1004,10 @@ fn diff_pane(s: &State, k: &Kit, t: &Tokens) -> El {
     let header_k = k.clone();
     let header_t = *t;
     let (gap_k, gap_t) = (k.clone(), *t);
+    // The line a symbol jump landed on keeps a mark until you scroll away from it.
+    let at = s.current_line();
     let diff = DiffView::new(|s: &State| &s.diff, |s: &mut State| &mut s.diff)
+        .marked_line(move |_: &State, file, side, line| at.is_some_and(|(f, at)| f == file && at.side == side && at.line == line))
         .key(s.edit_pick.map_or_else(|| "diff".to_owned(), |i| format!("edit-diff-{i}")))
         .look(theme::diff_look(k))
         .fold_row(FoldRow::Summary)
@@ -1108,14 +1140,19 @@ fn toolbar(s: &State, k: &Kit, t: &Tokens) -> El {
         .child(modes.build(k))
 }
 
-/// Shows or hides the symbol map; says how many API breaks it holds.
+/// Lists each file's changed symbols under it in Changes, or hides them; says how many there are.
 fn symbols_button(s: &State, k: &Kit, t: &Tokens) -> El {
-    let breaking = s.symbols.iter().flatten().filter(|c| c.breaking()).count();
-    let mut b = toggle_button(k, t, "symbols", "Symbols", s.symbol_map)
-        .help(if s.symbol_map { "Hide changed functions and types  m" } else { "Show changed functions and types  m" })
-        .on_press(|s: &mut State| s.symbol_map = !s.symbol_map);
-    if breaking > 0 {
-        b = b.gap(6.0).child(tabular(text(breaking.to_string()).font(k.ty.small_medium).color(t.deleted)));
+    let tally = crate::symbols::Tally::of(s.symbols.iter().flatten());
+    let on = s.symbol_map;
+    let mut tip = String::from(if on { "Hide changed functions and types  m" } else { "Show changed functions and types in Changes  m" });
+    match tally.breaking {
+        0 => {}
+        1 => tip.push_str("\n1 API risk"),
+        n => tip.push_str(&format!("\n{n} API risks")),
+    }
+    let mut b = toggle_button(k, t, "symbols", "Symbols", on).help(tip).on_press(|s: &mut State| s.symbol_map = !s.symbol_map);
+    if tally.total() > 0 {
+        b = b.gap(6.0).child(tabular(text(tally.total().to_string()).font(k.ty.small_medium).color(if on { t.accent } else { t.text2 })));
     }
     b
 }
@@ -1132,7 +1169,7 @@ fn file_header(s: &State, k: &Kit, t: &Tokens, file: usize, collapsed: bool) -> 
         .fill(t.raised)
         .child(text(if collapsed { "▸" } else { "▾" }).font(k.ty.small).color(t.text3).w(8.0))
         .child(status_glyph(k, t, change.status))
-        .child(path_label(k, t, &change.file, true, viewed, false))
+        .child(path_label(k, t, &change.file, true, viewed, false).child(symbol_note(s, k, t, file)))
         .child(counts(k, t, change.additions, change.deletions));
     if change.truncated {
         header = header.child(text("Truncated").font(k.ty.small_medium).color(t.text2).px(4.0).radius(4.0).border(1.0, t.border).help("OpenCode sent part of this file"));

@@ -1,19 +1,25 @@
-//! The symbol map (`m`): which functions and types changed, with API breaks first. It sits above
-//! the diff, and a row jumps to its line there.
+//! The symbol outline (`m`): under each file in Changes, the functions and types it changed, in
+//! the order the diff shows them. Each row says which side and line it's on and jumps there.
 
-use rune::{El, ScrollSpec, Tx, col, el, row, text};
+use rune::{El, Tx, col, el, icon, row, text};
 use rune_kit::Kit;
+use rune_kit::diff::{LineRef, Side};
+use rune_theme_opencode::icons as ic;
 
-use super::{label, path_label, spacer, tabular};
+use super::{Sel, list_row, tabular};
+use crate::model::Change;
 use crate::state::State;
-use crate::symbols::{Delta, Kind, SymbolChange, Tally};
-use crate::theme::{Tokens, size};
+use crate::symbols::{Delta, Kind, SymbolChange};
+use crate::theme::Tokens;
 
-/// Height of the map; the diff keeps the rest of the pane.
-const MAP_H: f32 = 300.0;
-const ROW_H: f32 = 26.0;
+/// Two lines: where and what on top, how it changed below.
+const ROW_H: f32 = 40.0;
+/// Lines the side-and-line label up under the file name (bar 2 + gap 8 + indent 12 + gap 8).
+const INDENT: f32 = 12.0;
+const LINE_W: f32 = 52.0;
+const KIND_W: f32 = 36.0;
 
-fn kind_word(kind: Kind) -> &'static str {
+pub fn kind_word(kind: Kind) -> &'static str {
     match kind {
         Kind::Function => "fn",
         Kind::Type => "type",
@@ -22,110 +28,163 @@ fn kind_word(kind: Kind) -> &'static str {
     }
 }
 
-/// How it changed, as a shape plus a color (design-system §1.3).
-fn delta_glyph(k: &Kit, t: &Tokens, delta: Delta) -> El {
-    let (glyph, color, tip) = match delta {
-        Delta::Added => ("+", t.added, "Added"),
-        Delta::Removed => ("−", t.deleted, "Removed"),
-        Delta::Signature => ("~", t.modified, "Signature changed"),
-        Delta::Body => ("•", t.text3, "Body changed"),
-    };
-    el().size(12.0, 16.0).center().child(text(glyph).font(k.ty.ui_medium).color(color)).help(tip)
-}
-
-fn tag(k: &Kit, t: &Tokens, words: &str, color: rune::Color, tip: &str) -> El {
-    text(words.to_owned()).font(k.ty.small_medium).color(color).px(4.0).radius(4.0).border(1.0, t.border).help(tip.to_owned())
-}
-
-/// `2 breaking  +3 −1 ~2 •5`, leaving out zeros.
-pub fn tally_row(k: &Kit, t: &Tokens, tally: Tally) -> El {
-    let mut r = row().gap(8.0).items_center();
-    if tally.breaking > 0 {
-        r = r.child(tag(k, t, &format!("{} breaking", tally.breaking), t.deleted, "Public API removed or with a new signature"));
+pub fn change_words(delta: Delta) -> &'static str {
+    match delta {
+        Delta::Added => "Added",
+        Delta::Removed => "Removed",
+        Delta::Signature => "Signature changed",
+        Delta::Body => "Body changed",
     }
-    for (n, glyph, color, tip) in [
-        (tally.added, "+", t.added, "Added"),
-        (tally.removed, "−", t.deleted, "Removed"),
-        (tally.signature, "~", t.modified, "Signature changed"),
-        (tally.body, "•", t.text3, "Body changed"),
-    ] {
-        if n > 0 {
-            r = r.child(tabular(text(format!("{glyph}{n}")).font(k.ty.mono).color(color)).help(tip));
-        }
-    }
-    r
 }
 
-fn symbol_row(k: &Kit, t: &Tokens, file: usize, i: usize, c: &SymbolChange) -> El {
+/// `New 17`, or `Old 12` for a line only the old file has.
+pub fn line_label(c: &SymbolChange) -> String {
+    format!("{} {}", if c.old_side { "Old" } else { "New" }, c.line)
+}
+
+/// After the path in the diff's file header, `:17 · Backoff::next` or `old :12 · run`: the
+/// line, then the name.
+pub fn header_note(c: &SymbolChange) -> (String, &str) {
+    (format!("{}:{}", if c.old_side { "old " } else { "" }, c.line), &c.name)
+}
+
+/// What a screen reader says: the whole path, side, line, kind, name and change.
+pub fn spoken(path: &str, c: &SymbolChange) -> String {
+    let side = if c.old_side { "old" } else { "new" };
+    let risk = if c.breaking() { ", API risk" } else { "" };
+    format!("{path}, {side} line {}, {} {}, {}{risk}", c.line, kind_word(c.kind), c.name, change_words(c.delta))
+}
+
+/// Hover help: the old and new signature when it changed, else the declaration.
+pub fn tip(c: &SymbolChange) -> String {
+    match (c.delta, &c.old, &c.new) {
+        (Delta::Signature, Some(old), Some(new)) => format!("Before  {old}\nAfter  {new}"),
+        (Delta::Removed, Some(old), _) => old.clone(),
+        (_, _, Some(new)) => new.clone(),
+        _ => "Show in the diff".to_owned(),
+    }
+}
+
+/// The row of `file`'s `symbols` that navigation put you on, while it's still current.
+pub fn selected(current: Option<(usize, LineRef)>, file: usize, symbols: &[SymbolChange]) -> Option<usize> {
+    let (at_file, at) = current?;
+    if at_file != file {
+        return None;
+    }
+    symbols.iter().position(|c| c.line == at.line && c.old_side == (at.side == Side::Old))
+}
+
+/// Public API that callers may trip on: a warning glyph and words, never color alone.
+pub fn risk_tag(k: &Kit, t: &Tokens, tip: String) -> El {
+    row()
+        .h(16.0)
+        .px(4.0)
+        .gap(4.0)
+        .items_center()
+        .radius(4.0)
+        .border(1.0, t.border)
+        .help(tip)
+        .child(icon(&ic::WARNING, 12.0).color(t.deleted))
+        .child(text("API risk").font(k.ty.small_medium).color(t.deleted).max_lines(1))
+}
+
+fn symbol_row(k: &Kit, t: &Tokens, file: usize, i: usize, path: &str, c: &SymbolChange, on: bool) -> El {
     let (line, old_side) = (c.line, c.old_side);
-    let mut top = row()
+    let top = row()
         .w_full()
-        .h(ROW_H)
+        .h(20.0)
         .gap(8.0)
         .items_center()
-        .child(delta_glyph(k, t, c.delta))
-        .child(text(kind_word(c.kind)).font(k.ty.mono).color(t.text3).w(36.0))
-        .child(text(c.name.clone()).font(k.ty.mono).color(if c.public { t.text } else { t.text2 }).max_lines(1).shrink())
-        .child(spacer());
+        .child(tabular(text(line_label(c)).font(k.ty.small).color(if on { t.accent } else { t.text3 })).w(LINE_W))
+        .child(text(kind_word(c.kind)).font(k.ty.mono).color(t.text3).w(KIND_W))
+        .child(text(c.name.clone()).font(k.ty.mono).color(t.text).max_lines(1).shrink().elide_middle());
+    let mut how = row()
+        .w_full()
+        .h(16.0)
+        .pl(LINE_W + 8.0)
+        .gap(8.0)
+        .items_center()
+        .child(text(change_words(c.delta)).font(k.ty.small).color(t.text2).max_lines(1).shrink());
     if c.breaking() {
-        top = top.child(tag(k, t, "Breaking", t.deleted, "Callers of this public API may break"));
-    } else if c.public {
-        top = top.child(label(k, t, "API").help("Part of the public API"));
+        how = how.child(risk_tag(k, t, "Callers of this public API may break".to_owned()));
     }
-    let mut body = col().w_full().child(top);
-    if c.delta == Delta::Signature {
-        let sig = |words: &Option<String>, glyph: &str, color| {
-            let words = words.clone().unwrap_or_default();
-            row().w_full().h(20.0).pl(20.0).gap(8.0).items_center()
-                .child(text(glyph.to_owned()).font(k.ty.mono).color(color).w(12.0))
-                .child(text(words.clone()).font(k.ty.mono).color(t.text2).max_lines(1).shrink().help(words))
-        };
-        body = body.child(sig(&c.old, "−", t.deleted)).child(sig(&c.new, "+", t.added)).pb(4.0);
-    }
-    row()
-        .key(format!("symbol-{file}-{i}"))
+    list_row(format!("symbol-{file}-{i}"), t, ROW_H, if on { Sel::Strong } else { Sel::None }, false)
         .role("button")
         .focusable(true)
-        .label(format!("{} {}", kind_word(c.kind), c.name))
-        .help("Show in the diff")
-        .w_full()
-        .px(12.0)
-        .radius(4.0)
-        .hover_fill(t.hover)
-        .child(body)
+        // Rune presses a focused button on Space; Return needs opting in.
+        .press_on_return()
+        .label(spoken(path, c))
+        .help(tip(c))
+        .child(el().w(INDENT))
+        .child(col().grow(1.0).shrink().child(top).child(how))
         .on_press(move |s: &mut State, tx: &mut Tx| s.jump_to_symbol(file, line, old_side, tx))
 }
 
-pub fn symbol_map(s: &State, k: &Kit, t: &Tokens) -> El {
-    let tally = Tally::of(s.symbols.iter().flatten());
-    let header = row()
-        .w_full()
-        .h(size::ROW_H)
-        .px(12.0)
-        .gap(8.0)
-        .items_center()
-        .child(label(k, t, "Symbols"))
-        .child(tally_row(k, t, tally))
-        .child(spacer())
-        .child(label(k, t, "m to hide"));
-    let mut list = col().key("symbol-list").w_full().grow(1.0).shrink().px(4.0).pb(8.0).scroll(ScrollSpec { stick_bottom: false });
-    if tally.total() == 0 {
-        let read = s.changes.iter().any(|c| crate::symbols::supported(&c.file));
-        let words = if read { "No functions or types changed" } else { "No files in a language it reads" };
-        list = list.child(text(words).font(k.ty.ui).color(t.text3).px(12.0).py(8.0));
+/// The rows under `change`'s file row: a note for a partial patch, then each symbol.
+pub fn rows(k: &Kit, t: &Tokens, file: usize, change: &Change, symbols: &[SymbolChange], current: Option<(usize, LineRef)>) -> Vec<El> {
+    if symbols.is_empty() {
+        return Vec::new();
     }
-    for (file, (change, symbols)) in s.changes.iter().zip(&s.symbols).enumerate() {
-        if symbols.is_empty() {
-            continue;
-        }
-        list = list.child(
-            row().key(format!("symbol-file-{file}")).w_full().h(size::GROUP_H).px(12.0).gap(8.0).items_center().help(change.file.clone())
-                .child(path_label(k, t, &change.file, true, false, true))
-                .child(tally_row(k, t, Tally::of(symbols))),
+    let on = selected(current, file, symbols);
+    let mut out = Vec::with_capacity(symbols.len() + 1);
+    if change.truncated {
+        out.push(
+            text("From the part OpenCode sent")
+                .font(k.ty.small)
+                .color(t.text3)
+                .h(20.0)
+                .pl(2.0 + 8.0 + INDENT + 8.0)
+                .max_lines(1)
+                .help("OpenCode sent part of this file, so some symbols may be missing"),
         );
-        for (i, c) in symbols.iter().enumerate() {
-            list = list.child(symbol_row(k, t, file, i, c));
-        }
     }
-    col().key("symbol-map").w_full().h(MAP_H).border_sides([0.0, 0.0, 1.0, 0.0], t.border).child(header).child(list)
+    for (i, c) in symbols.iter().enumerate() {
+        out.push(symbol_row(k, t, file, i, &change.file, c, on == Some(i)));
+    }
+    out
+}
+
+/// The outline is on and no file has a symbol it could read.
+pub fn none_found(k: &Kit, t: &Tokens) -> El {
+    text("No changed functions or types found").font(k.ty.small).color(t.text3).px(12.0).py(4.0).max_lines(1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sym(name: &str, delta: Delta, public: bool, line: u32, old_side: bool) -> SymbolChange {
+        SymbolChange { name: name.into(), kind: Kind::Function, delta, public, old: None, new: None, line, old_side }
+    }
+
+    #[test]
+    fn labels_say_side_line_and_change_in_words() {
+        let next = SymbolChange {
+            old: Some("pub fn next(&mut self) -> Duration".into()),
+            new: Some("pub fn next(&mut self, roll: f32) -> Duration".into()),
+            ..sym("Backoff::next", Delta::Signature, true, 17, false)
+        };
+        assert_eq!(line_label(&next), "New 17");
+        assert_eq!(header_note(&next), (":17".to_owned(), "Backoff::next"));
+        assert_eq!(spoken("src/net/backoff.rs", &next), "src/net/backoff.rs, new line 17, fn Backoff::next, Signature changed, API risk");
+        assert_eq!(tip(&next), "Before  pub fn next(&mut self) -> Duration\nAfter  pub fn next(&mut self, roll: f32) -> Duration");
+        let gone = sym("old_api", Delta::Removed, false, 12, true);
+        assert_eq!(line_label(&gone), "Old 12");
+        assert_eq!(header_note(&gone), ("old :12".to_owned(), "old_api"));
+        assert_eq!(spoken("lib.rs", &gone), "lib.rs, old line 12, fn old_api, Removed");
+        assert_eq!(tip(&gone), "Show in the diff");
+        assert_eq!(change_words(Delta::Body), "Body changed");
+    }
+
+    #[test]
+    fn the_selected_row_matches_file_side_and_line() {
+        let syms = [sym("a", Delta::Body, false, 12, true), sym("b", Delta::Added, false, 12, false)];
+        let new12 = LineRef::new(Side::New, 12);
+        let old12 = LineRef::new(Side::Old, 12);
+        assert_eq!(selected(Some((3, new12)), 3, &syms), Some(1), "same number on the other side is a different line");
+        assert_eq!(selected(Some((3, old12)), 3, &syms), Some(0));
+        assert_eq!(selected(Some((2, new12)), 3, &syms), None, "another file");
+        assert_eq!(selected(Some((3, LineRef::new(Side::New, 40))), 3, &syms), None);
+        assert_eq!(selected(None, 3, &syms), None);
+    }
 }

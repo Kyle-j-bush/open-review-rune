@@ -123,6 +123,7 @@ fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
 
 - `on_key` on `AppSpec` is a plain `fn`. It cannot capture; put logic on `State` and call `State::on_key` (as `app/src/state.rs:509` does).
 - Return `false` for keys you do not use, or Tab, Space and Return stop working.
+- Space presses any focused control; Return presses only list and link rows. Add `.press_on_return()` to a focusable `role("button")` row that should act on Return (`El::press_on_return`, `rune-el/src/el/focus.rs`; checked in `rune-runtime/src/runtime/input/focus/query.rs` `takes_return`).
 - Bail out on `mods.cmd || mods.ctrl || mods.alt` for plain-letter shortcuts, so Cmd+C is never swallowed.
 - `Key::Text` with Cmd held is mostly `Key::Command`; match with `is_command`, not by comparing text.
 
