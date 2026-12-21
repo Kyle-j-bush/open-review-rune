@@ -22,6 +22,9 @@ The builds are unsigned. On macOS, right-click → **Open** the first time. On W
 - **Activity**: what the agent read, edited and ran, live.
 - **Changes**: every file with `+`/`−` counts. Tick **Viewed** to fold a file away.
 - **Diff**: inline or side by side, with word-level highlights.
+- **Symbols** (`m`): the functions and types each file changed, added or removed. Changes to public API come first, and a removed or re-signed public symbol is marked **Breaking** with its old and new signature. Click one to jump to it in the diff. It reads Rust, TypeScript/JavaScript, Python, Go, Swift and Kotlin straight from the patch, in microseconds per file, with no model.
+
+![The symbol map above the diff](docs/open-review-symbols.png)
 
 Pick a turn, Shift-click for a range, or choose **All turns** or **Uncommitted** (Git changes).
 
@@ -38,6 +41,7 @@ Pick a turn, Shift-click for a range, or choose **All turns** or **Uncommitted**
 | `j` `k` · `n` `p` | Next / previous file · hunk |
 | `v` | Mark viewed, jump to the next unviewed file |
 | `s` | Inline ↔ side by side |
+| `m` | Symbol map: changed functions, types and API |
 | `↑` `↓` | Newer / older turn (`⇧` extends the range) |
 | `t` · `o` | Turn picker · command output |
 | `u` · `a` · `r` | Uncommitted · all turns · reload |
@@ -48,7 +52,7 @@ Pick a turn, Shift-click for a range, or choose **All turns** or **Uncommitted**
 
 | Task | Command |
 | --- | --- |
-| Run with made-up data | `sh review.sh --scene demo` (also `range`, `failed`, `done`, `offline`) |
+| Run with made-up data | `sh review.sh --scene demo` (also `symbols`, `range`, `failed`, `done`, `offline`) |
 | Test | `cd app && cargo test` |
 | Test against your running OpenCode | `cd app && cargo test -- --ignored live` |
 | Package for this OS | `sh package.sh` → `dist/` |
