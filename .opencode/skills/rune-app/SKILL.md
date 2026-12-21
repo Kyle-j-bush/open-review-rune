@@ -32,5 +32,7 @@ Docs: `docs/rune/` (start at `docs/rune/README.md`). Checked examples: `docs/run
 | Parse heavy data in the worker (04) | `poll` runs on the UI thread |
 | Prefer `.shrink()` under `max_h_frac` alone (02) | `.grow()` starts from zero basis |
 | `DiffState::set_files` resets per-file state (05) | Skip identical reloads; restore the current file by path |
+| Whole-file view: `set_gaps_expanded(true)`, or `expand(file, gap, Expand::All)` for gaps `0..=hunks.len()` (05) | A single-hunk patch from line 1 (OpenCode's default) is source-backed after `parse_folded`, so no extra fetch. Re-apply after `set_files`; check `can_expand` first |
+| Views that stay on get a toggle button with `checked` (`docs/design-system.md` §6) | Accent border and words while on; a fill alone is too faint in dark mode |
 | Flush writers in `App::on_quit` (01, 04) | Detached threads die with the process |
 | Use one accent (05) | Reserve semantic colors for status |

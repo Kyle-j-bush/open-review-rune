@@ -24,6 +24,7 @@ const KEYS: &[(&str, &str)] = &[
     ("v", "Mark viewed, go to next"),
     ("s", "Inline or side by side"),
     ("m", "Show or hide changed symbols"),
+    ("f", "Whole files or just changes"),
     ("b", "Show or hide sessions"),
     ("d", "Compact or roomy sessions"),
     ("− =", "Less / more Activity space"),
@@ -198,6 +199,27 @@ fn button(k: &Kit, t: &Tokens, key: &str, words: &str) -> El {
         .hover_fill(t.hover)
         .border(1.0, t.border)
         .child(text(words.to_owned()).font(k.ty.small_medium).color(t.text))
+}
+
+/// A button that stays on (Symbols, Whole file): accent outline and words while on.
+fn toggle_button(k: &Kit, t: &Tokens, key: &str, words: &str, on: bool) -> El {
+    if !on {
+        return button(k, t, key, words).checked(false);
+    }
+    row()
+        .key(key.to_owned())
+        .role("button")
+        .label(words.to_owned())
+        .checked(true)
+        .focusable(true)
+        .h(24.0)
+        .px(8.0)
+        .items_center()
+        .radius(6.0)
+        .fill(t.selected)
+        .hover_fill(t.hover)
+        .border(1.0, t.accent)
+        .child(text(words.to_owned()).font(k.ty.small_medium).color(t.accent))
 }
 
 fn error_note(k: &Kit, t: &Tokens, words: &str, detail: &str) -> El {
@@ -863,7 +885,6 @@ fn file_row(s: &State, k: &Kit, t: &Tokens, i: usize, change: &Change, current: 
         .child(path_label(k, t, &change.file, current, viewed, true))
         .child(api_mark(k, t, s.symbols.get(i).map_or(&[][..], Vec::as_slice)))
         .child(counts(k, t, change.additions, change.deletions))
-        .child(viewed_box(k, t, &format!("viewed-{i}"), i, viewed))
         .on_press(move |s: &mut State, tx: &mut Tx| s.diff.scroll_to_file(i, tx))
 }
 
@@ -878,23 +899,24 @@ fn api_mark(k: &Kit, t: &Tokens, symbols: &[crate::symbols::SymbolChange]) -> El
     }
 }
 
-/// The viewed checkbox; it pops as it fills (flair ②).
-fn viewed_box(k: &Kit, t: &Tokens, key: &str, file: usize, viewed: bool) -> El {
-    el()
-        .key(key.to_owned())
-        .role("checkbox")
-        .label("Viewed")
-        .checked(viewed)
+/// Shows one file whole or back to its changes, from the file header.
+fn whole_file_button(s: &State, t: &Tokens, file: usize) -> El {
+    let whole = s.is_whole(file);
+    let tip = if whole { "Show only the changes" } else { "Show the whole file" };
+    let glyph = if whole { &ic::COLLAPSE } else { &ic::EXPAND };
+    el().key(format!("whole-{file}"))
+        .role("button")
         .focusable(true)
+        .label(tip)
+        .help(tip)
+        .checked(whole)
         .size(24.0, 24.0)
         .center()
-        .help(if viewed { "Mark not viewed  v" } else { "Mark viewed  v" })
-        .child(el().size(14.0, 14.0).center().radius(3.0)
-            .fill(if viewed { t.accent_fill } else { Color::TRANSPARENT })
-            .border(1.0, if viewed { t.accent_fill } else { t.text3 })
-            .motion(rune::tok::motion::POP)
-            .child(text(if viewed { "✓" } else { "" }).font(k.ty.small_medium).color(t.on_accent)))
-        .on_press(move |s: &mut State, tx: &mut Tx| s.toggle_viewed(file, tx))
+        .radius(4.0)
+        .fill(if whole { t.selected } else { Color::TRANSPARENT })
+        .hover_fill(t.hover)
+        .child(icon(glyph, 14.0).color(if whole { t.accent } else { t.text2 }))
+        .on_press(move |s: &mut State, tx: &mut Tx| s.toggle_whole_file(file, tx))
 }
 
 // ---------- diff ----------
@@ -1041,20 +1063,24 @@ fn toolbar(s: &State, k: &Kit, t: &Tokens) -> El {
         .child(crumb_button(t, "next-file", &ic::CHEVRON_RIGHT, "Next file  j").disabled(current == s.changes.len())
             .on_press(|s: &mut State, tx: &mut Tx| _ = s.diff.next_file(true, tx)))
         .child(spacer())
+        .child(whole_all_button(s, k, t))
         .child(symbols_button(s, k, t))
         .child(modes.build(k))
+}
+
+/// Shows every file whole, or just the lines around each change.
+fn whole_all_button(s: &State, k: &Kit, t: &Tokens) -> El {
+    toggle_button(k, t, "whole-all", "Whole file", s.whole_all)
+        .help(if s.whole_all { "Show only the changes  f" } else { "Show every file whole  f" })
+        .on_press(|s: &mut State, tx: &mut Tx| s.toggle_whole_all(tx))
 }
 
 /// Shows or hides the symbol map; says how many API breaks it holds.
 fn symbols_button(s: &State, k: &Kit, t: &Tokens) -> El {
     let breaking = s.symbols.iter().flatten().filter(|c| c.breaking()).count();
-    let mut b = button(k, t, "symbols", "Symbols")
-        .checked(s.symbol_map)
+    let mut b = toggle_button(k, t, "symbols", "Symbols", s.symbol_map)
         .help(if s.symbol_map { "Hide changed functions and types  m" } else { "Show changed functions and types  m" })
         .on_press(|s: &mut State| s.symbol_map = !s.symbol_map);
-    if s.symbol_map {
-        b = b.fill(t.selected);
-    }
     if breaking > 0 {
         b = b.gap(6.0).child(tabular(text(breaking.to_string()).font(k.ty.small_medium).color(t.deleted)));
     }
@@ -1078,7 +1104,10 @@ fn file_header(s: &State, k: &Kit, t: &Tokens, file: usize, collapsed: bool) -> 
     if change.truncated {
         header = header.child(text("Truncated").font(k.ty.small_medium).color(t.text2).px(4.0).radius(4.0).border(1.0, t.border).help("OpenCode sent part of this file"));
     }
-    header.child(viewed_box(k, t, &format!("header-viewed-{file}"), file, viewed))
+    if s.can_show_whole(file) && !collapsed {
+        header = header.child(spacer()).child(whole_file_button(s, t, file));
+    }
+    header
 }
 
 // ---------- keys ----------
@@ -1104,6 +1133,7 @@ fn hint_bar(s: &State, k: &Kit, t: &Tokens) -> El {
         .child(hint("v", "Mark viewed"))
         .child(hint("s", split_words))
         .child(hint("m", "Symbols"))
+        .child(hint("f", "Whole file"))
         .child(hint("t", "Turns"))
         .child(hint("o", "Output"))
         .child(spacer())
