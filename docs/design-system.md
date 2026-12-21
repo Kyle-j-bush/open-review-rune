@@ -16,7 +16,7 @@ Dark first. Light is a fallback. The app is built on Rune and `rune-kit`, and it
 
 ## 1. Principles
 
-1. **Track progress, not just content.** Viewed checks and an "N/M viewed" count make a large review finishable. A viewed file is reset when its content changes ([GitHub: Mark files as viewed](https://github.blog/news-insights/product-news/mark-files-as-viewed/)).
+1. **Track progress, not just content.** Marking files viewed (`v`) and an "N/M viewed" count make a large review finishable. A viewed file is reset when its content changes ([GitHub: Mark files as viewed](https://github.blog/news-insights/product-news/mark-files-as-viewed/)).
 2. **Navigation recedes, content leads.** The sidebar sits a few steps darker than the diff. Use fewer separators, softer borders and fewer icons ([Linear: A calmer interface](https://linear.app/now/behind-the-latest-design-refresh)).
 3. **Never rely on color alone.** Every add/delete/status carries a shape too: a `+`/`−` gutter glyph, a 3 pt bar, a status glyph ([WCAG 1.4.1 Use of Color](https://www.w3.org/WAI/WCAG22/Understanding/use-of-color.html)). Offer a blue/orange palette as GitHub does ([GitHub colorblind themes](https://github.blog/changelog/2022-04-19-protanopia-deuteranopia-colorblind-themes-beta/)).
 4. **Two tint levels, dark and calm.** Use a faint line wash plus a stronger word-level highlight, so the eye lands on what changed inside the line. delta's dark defaults (`#002800`/`#006000`, `#3f0001`/`#901011`) set the pattern ([delta color.rs](https://github.com/dandavison/delta/blob/main/src/color.rs)). Highlight changed words, not just changed lines ([difftastic](https://difftastic.wilfred.me.uk/introduction.html)).
@@ -146,13 +146,15 @@ Use OpenCode's Inter and IBM Plex Mono. Reserve 15 / 600 for the current action 
 | **Turn row** | `#3` (mono tertiary) + first line of the prompt + `+18 −4` at right. **Range:** a 2 px accent rail in the left gutter joins the start and end rows, with 6 px dots at each end. Every row in the range gets `row.selected`. Shift+click or Shift+↑/↓ extends the range. |
 | **Uncommitted changes source** | Pinned above the turns: glyph `⎇` + "Uncommitted" + counts. Same row style. |
 | **Files header** | "Changes" for a snapshot, "Saved edits" for recorded patches. Selecting an edit highlights it and shows "All changes" to return. Keep the line counts, viewed fraction (mono) and 2 px meter. |
-| **File row** | [status glyph] `name` primary + `dir/` tertiary (the directory truncates first, from the middle) · `+N −M` · [viewed box 14 px]. Viewed: box fills with accent and a white ✓, name drops to secondary. Renamed: `old → new`, old part tertiary. |
-| **Diff toolbar** | ‹ File 1 of 5 › · `SegmentedControl` [Inline \| Side by side]. Height 36. Viewed boxes have a 14 px mark within a 24 px target. |
+| **File row** | [status glyph] `name` primary + `dir/` tertiary (the directory truncates first, from the middle) · `API` mark · `+N −M`. No checkbox: rows stay one tap target. Viewed (`v`): name drops to secondary and the file folds in the diff. Renamed: `old → new`, old part tertiary. |
+| **Diff toolbar** | ‹ File 1 of 5 › · spacer · toggle buttons [Whole file] [Symbols N] · `SegmentedControl` [Inline \| Side by side]. Height 36. |
+| **Toggle button** | 24 px, radius 6, `small_medium` words. Off: `raised` fill, `border`, primary words. On: `row.selected` fill, 1 px accent border, accent words. Set `checked`. Use for views that stay on (Whole file, Symbols); never for one-off actions. |
+| **File header** | 28 px `raised`: fold chevron · status glyph · path · counts · "Truncated" tag · at the right a 24 px icon button, expand glyph, that shows this file whole (collapse glyph, accent on `row.selected`, while on). Hidden while the file is folded or when OpenCode sent only part of it. |
 | **Output** | 28 px command bar. Selecting a command updates the bar without expanding it. Toggle the 220 px output area with the bar or `o`. |
 | **Hunk header** | `gap` bg, full width, 24 tall: `@@ −12,7 +12,9 @@` faint + function context muted. Clicking expands the hidden lines (`FoldRow::Summary`). |
 | **Diff line (unified)** | old # · new # · `+`/`−`/space · code. 3 pt bar at the left edge on changed lines. |
 | **Diff line (split)** | old # · code ‖ new # · code. 1 px center `border`. The side with no line shows `empty`. |
-| **Keyboard hint bar** | 24 px, `pane.nav` bg, bottom of window. 4–5 `Keybind` chips + 1 word each: `j k` File · `n p` Hunk · `v` Viewed · `s` Split · `?` Keys. Hide with `?` → "Hide hints". |
+| **Keyboard hint bar** | 24 px, `pane.nav` bg, bottom of window. One `Keybind` chip + 1 word per key: `j k` File · `n p` Hunk · `v` Mark viewed · `s` Side by side · `m` Symbols · `f` Whole file · `t` Turns · `o` Output, and `?` All keys at the right. Hide with `?` → "Hide hints". |
 
 ## 7. States (copy ≤ 8 words; glyph 20 px tertiary, at 1/3 of the pane height, one line, at most one button)
 
@@ -175,7 +177,6 @@ Use OpenCode's Inter and IBM Plex Mono. Reserve 15 / 600 for the current action 
 | --- | --- | --- |
 | Row selection / hover tint | `INSTANT` 0.1 s | instant |
 | Pane focus change (bar color) | `SNAP` 0.25 s | instant |
-| Viewed check (flair ②) | `POP` 0.25 s, bounce 0.15: box scales 0.85 → 1 while it fills | `REDUCED_FADE` |
 | Viewed meter width (flair ③) | `SETTLE` 0.3 s | instant |
 | Jump to hunk / file scroll | `SNAP` 0.25 s | instant jump |
 | Live dot (flair ①) | opacity 1 → 0.35 → 1, 1.6 s ease-in-out, loops only while running | static dot with a 1 px ring |
