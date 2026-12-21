@@ -1,0 +1,26 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <!-- Open Review app icon. Source for every platform icon: run `sh app/assets/make-icons.sh` after editing.
+       Apple grid: 824 px tile with 100 px margin. Colors from docs/design-system.md (bg #161616,
+       gray #5C5C5C, added #6BD586, removed #F17471). -->
+  <defs><clipPath id="tile"><rect x="100" y="100" width="824" height="824" rx="185"/></clipPath></defs>
+  <rect x="100" y="100" width="824" height="824" rx="185" fill="#161616"/>
+  <g clip-path="url(#tile)" transform="translate(0 14)">
+    <rect x="300" y="250" width="300" height="64" rx="32" fill="#5C5C5C"/>
+    <rect x="100" y="336" width="824" height="108" fill="#F17471" fill-opacity="0.16"/>
+    <rect x="100" y="336" width="22" height="108" fill="#F17471"/>
+    <rect x="196" y="382" width="48" height="16" rx="8" fill="#F17471"/>
+    <rect x="300" y="358" width="360" height="64" rx="32" fill="#F17471"/>
+    <rect x="100" y="444" width="824" height="108" fill="#6BD586" fill-opacity="0.16"/>
+    <rect x="100" y="444" width="22" height="108" fill="#6BD586"/>
+    <rect x="196" y="490" width="48" height="16" rx="8" fill="#6BD586"/>
+    <rect x="212" y="474" width="16" height="48" rx="8" fill="#6BD586"/>
+    <rect x="300" y="466" width="440" height="64" rx="32" fill="#6BD586"/>
+    <rect x="100" y="552" width="824" height="108" fill="#6BD586" fill-opacity="0.16"/>
+    <rect x="100" y="552" width="22" height="108" fill="#6BD586"/>
+    <rect x="196" y="598" width="48" height="16" rx="8" fill="#6BD586"/>
+    <rect x="212" y="582" width="16" height="48" rx="8" fill="#6BD586"/>
+    <rect x="300" y="574" width="280" height="64" rx="32" fill="#6BD586"/>
+    <rect x="300" y="682" width="220" height="64" rx="32" fill="#5C5C5C"/>
+  </g>
+  <rect x="101" y="101" width="822" height="822" rx="184" fill="none" stroke="#FFFFFF" stroke-opacity="0.08" stroke-width="2"/>
+</svg>

@@ -3,6 +3,7 @@
 #   macOS:   Open Review.app, plus open-review-<version>-macos-<arch>.zip
 #   Linux:   open-review-<version>-linux-<arch>.tar.gz
 #   Windows: open-review-<version>-windows-<arch>.zip (Git Bash, needs 7z)
+# The icons come from app/assets (see make-icons.sh); Windows links its icon into the .exe.
 set -eu
 
 root=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
@@ -17,7 +18,7 @@ command -v cargo >/dev/null || { echo "Install Rust using https://rustup.rs and 
 
 version=$(sed -n 's/^version = "\(.*\)"$/\1/p' "$root/app/Cargo.toml" | head -n 1)
 arch=$(uname -m)
-bin="$root/app/target/release"
+bin="${CARGO_TARGET_DIR:-$root/app/target}/release"
 out="$root/dist"
 rm -rf "$out"
 mkdir -p "$out"
@@ -25,8 +26,9 @@ mkdir -p "$out"
 case "$(uname -s)" in
   Darwin)
     app="$out/Open Review.app"
-    mkdir -p "$app/Contents/MacOS"
+    mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
     cp "$bin/open-review" "$app/Contents/MacOS/Open Review"
+    cp "$root/app/assets/icon.icns" "$app/Contents/Resources/Open Review.icns"
     cat > "$app/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -36,6 +38,7 @@ case "$(uname -s)" in
   <key>CFBundleDisplayName</key><string>Open Review</string>
   <key>CFBundleIdentifier</key><string>local.openreview.standalone</string>
   <key>CFBundleExecutable</key><string>Open Review</string>
+  <key>CFBundleIconFile</key><string>Open Review</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleShortVersionString</key><string>$version</string>
   <key>CFBundleVersion</key><string>$version</string>
@@ -49,7 +52,8 @@ EOF
     ditto -c -k --keepParent "$app" "$out/open-review-$version-macos-$arch.zip"
     ;;
   Linux)
-    tar -czf "$out/open-review-$version-linux-$arch.tar.gz" -C "$bin" open-review
+    # The icon goes along for desktop entries (~/.local/share/icons, a .desktop file).
+    tar -czf "$out/open-review-$version-linux-$arch.tar.gz" -C "$bin" open-review -C "$root/app/assets" icon.png
     ;;
   MINGW* | MSYS* | CYGWIN*)
     (cd "$bin" && 7z a -tzip "$out/open-review-$version-windows-$arch.zip" open-review.exe >/dev/null)
