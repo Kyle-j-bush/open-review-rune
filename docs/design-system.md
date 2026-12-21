@@ -141,7 +141,7 @@ Use OpenCode's Inter and IBM Plex Mono. Reserve 15 / 600 for the current action 
 
 | Component | Spec |
 | --- | --- |
-| **Project group header** | Chevron + folder name + session count. Click to fold; drag to reorder. A folded group retains the live indicator. |
+| **Project group header** | Chevron + folder name + session count. Click to fold. Projects and sessions keep OpenCode's order (no reordering). A folded group retains the live indicator. |
 | **Session row** | [live dot 6 px or empty slot] title, 1 line, ellipsis · relative time on the right (tertiary, e.g. `4m`). Running: live dot pulses, title primary. Idle: title secondary. |
 | **Turn row** | `#3` (mono tertiary) + first line of the prompt + `+18 −4` at right. **Range:** a 2 px accent rail in the left gutter joins the start and end rows, with 6 px dots at each end. Every row in the range gets `row.selected`. Shift+click or Shift+↑/↓ extends the range. |
 | **Uncommitted changes source** | Pinned above the turns: glyph `⎇` + "Uncommitted" + counts. Same row style. |
