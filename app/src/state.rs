@@ -10,6 +10,7 @@ use rune_kit::diff::{DiffMode, DiffState, FileDiff, parse_folded};
 use crate::activity::{self, Activity, Kind};
 use crate::client::{self, Endpoint, Event};
 use crate::model::{self, Change, Session, Turn};
+use crate::symbols::{self, SymbolChange};
 use crate::viewed::{self, Viewed};
 
 /// Live event kinds the app listens for.
@@ -85,13 +86,15 @@ struct Loaded<F = Vec<FileDiff>> {
     pub changes: Vec<Change>,
     pub files: F,
     pub marks: Vec<String>,
+    /// Each change's changed functions and types, read from its patch.
+    pub symbols: Vec<Vec<SymbolChange>>,
     repo: Option<String>,
 }
 
 // Workers send owned files; the UI and Rune can share them without copying hunks.
 impl Loaded {
     fn shared(self) -> Loaded<Rc<Vec<FileDiff>>> {
-        Loaded { files: Rc::new(self.files), changes: self.changes, marks: self.marks, repo: self.repo }
+        Loaded { files: Rc::new(self.files), changes: self.changes, marks: self.marks, symbols: self.symbols, repo: self.repo }
     }
 }
 
@@ -127,6 +130,10 @@ pub struct State {
     pub changes: Vec<Change>,
     /// Each change's viewed mark, computed once per load.
     marks: Vec<String>,
+    /// Each change's changed symbols, parallel to `changes`.
+    pub symbols: Vec<Vec<SymbolChange>>,
+    /// The symbol map shows in place of the diff.
+    pub symbol_map: bool,
     pub changes_for: Option<DiffKey>,
     snapshot: Loaded<Rc<Vec<FileDiff>>>,
     history: Loaded<Rc<Vec<FileDiff>>>,
@@ -173,6 +180,8 @@ impl State {
             anchor: 0,
             changes: Vec::new(),
             marks: Vec::new(),
+            symbols: Vec::new(),
+            symbol_map: false,
             changes_for: None,
             snapshot: Loaded::default(),
             history: Loaded::default(),
@@ -467,6 +476,7 @@ impl State {
         self.snapshot = Loaded::default();
         self.changes.clear();
         self.marks.clear();
+        self.symbols.clear();
         self.changes_for = None;
         self.diff_error = None;
         self.diff_loading = false;
@@ -497,6 +507,12 @@ impl State {
                 self.diff.scroll_to_file(next, tx);
             }
         }
+    }
+
+    /// Scrolls the diff to `file`'s line `line` (on the old side when `old_side`).
+    pub fn jump_to_symbol(&mut self, file: usize, line: u32, old_side: bool, tx: &mut Tx) {
+        let side = if old_side { rune_kit::diff::Side::Old } else { rune_kit::diff::Side::New };
+        self.diff.scroll_to_line(file, rune_kit::diff::LineRef::new(side, line), tx);
     }
 
     pub fn set_split(&mut self, split: bool) {
@@ -710,7 +726,8 @@ impl State {
             self.diff.set_files(loaded.files[range.clone()].to_vec());
         }
         self.changes = loaded.changes[range.clone()].to_vec();
-        self.marks = loaded.marks[range].to_vec();
+        self.marks = loaded.marks[range.clone()].to_vec();
+        self.symbols = loaded.symbols[range].to_vec();
         for i in 0..self.changes.len() {
             if self.is_viewed(i) {
                 self.diff.set_collapsed(i, true);
@@ -748,6 +765,7 @@ impl State {
                     self.toggle_viewed(file, tx);
                 }
                 "s" => self.set_split(self.diff.mode() != DiffMode::Split),
+                "m" => self.symbol_map = !self.symbol_map,
                 "u" if self.working_available() => self.select_source(Source::Working),
                 "a" => self.select_all_turns(),
                 "r" => self.reload(),
@@ -780,7 +798,8 @@ fn prepare(scope: &str, changes: Vec<Change>) -> Loaded {
         })
         .collect();
     let marks = changes.iter().map(|c| viewed::mark(scope, &c.file, &c.patch)).collect();
-    Loaded { changes, files, marks, repo: None }
+    let symbols = changes.iter().map(|c| symbols::changed_symbols(&c.file, &c.patch)).collect();
+    Loaded { changes, files, marks, symbols, repo: None }
 }
 
 fn prepare_history(session: &str, activity: Activity) -> (Activity, Loaded) {

@@ -12,6 +12,7 @@ use crate::state::{Conn, Picker, Source, State};
 use crate::theme::{self, Tokens, size};
 
 pub mod sidebar;
+mod symbols;
 
 /// The running-session pulse: the only looping motion in the app (flair ①).
 const PULSE: Cycle = Cycle { period: 1.6, phase: 0.0, stops: &[(0.0, 1.0), (0.5, 0.35), (1.0, 1.0)], still: 1.0, fps: Cycle::DISPLAY_RATE };
@@ -22,6 +23,7 @@ const KEYS: &[(&str, &str)] = &[
     ("n p", "Next / previous hunk"),
     ("v", "Mark viewed, go to next"),
     ("s", "Inline or side by side"),
+    ("m", "Show or hide changed symbols"),
     ("b", "Show or hide sessions"),
     ("d", "Compact or roomy sessions"),
     ("− =", "Less / more Activity space"),
@@ -859,9 +861,21 @@ fn file_row(s: &State, k: &Kit, t: &Tokens, i: usize, change: &Change, current: 
         .help(change.file.clone())
         .child(status_glyph(k, t, change.status))
         .child(path_label(k, t, &change.file, current, viewed, true))
+        .child(api_mark(k, t, s.symbols.get(i).map_or(&[][..], Vec::as_slice)))
         .child(counts(k, t, change.additions, change.deletions))
         .child(viewed_box(k, t, &format!("viewed-{i}"), i, viewed))
         .on_press(move |s: &mut State, tx: &mut Tx| s.diff.scroll_to_file(i, tx))
+}
+
+/// A small mark on files that change public API; red when it may break callers.
+fn api_mark(k: &Kit, t: &Tokens, symbols: &[crate::symbols::SymbolChange]) -> El {
+    let breaking = symbols.iter().filter(|c| c.breaking()).count();
+    let api = symbols.iter().filter(|c| c.public).count();
+    match (breaking, api) {
+        (0, 0) => el(),
+        (0, n) => text("API").font(k.ty.small_medium).color(t.text3).help(format!("{n} public API changes")),
+        (n, _) => text("API").font(k.ty.small_medium).color(t.deleted).help(format!("{n} may break callers")),
+    }
 }
 
 /// The viewed checkbox; it pops as it fills (flair ②).
@@ -887,6 +901,9 @@ fn viewed_box(k: &Kit, t: &Tokens, key: &str, file: usize, viewed: bool) -> El {
 
 fn diff_pane(s: &State, k: &Kit, t: &Tokens) -> El {
     let mut pane = col().key("diff-pane").grow(1.0).shrink().h_full().fill(t.diff).child(toolbar(s, k, t));
+    if s.symbol_map && !s.changes.is_empty() {
+        pane = pane.child(symbols::symbol_map(s, k, t));
+    }
     if let Some(said) = s.current_activity().map(|a| a.said.as_str()).filter(|w| !w.is_empty()) {
         pane = pane.child(said_row(k, t, said));
     }
@@ -1024,7 +1041,24 @@ fn toolbar(s: &State, k: &Kit, t: &Tokens) -> El {
         .child(crumb_button(t, "next-file", &ic::CHEVRON_RIGHT, "Next file  j").disabled(current == s.changes.len())
             .on_press(|s: &mut State, tx: &mut Tx| _ = s.diff.next_file(true, tx)))
         .child(spacer())
+        .child(symbols_button(s, k, t))
         .child(modes.build(k))
+}
+
+/// Shows or hides the symbol map; says how many API breaks it holds.
+fn symbols_button(s: &State, k: &Kit, t: &Tokens) -> El {
+    let breaking = s.symbols.iter().flatten().filter(|c| c.breaking()).count();
+    let mut b = button(k, t, "symbols", "Symbols")
+        .checked(s.symbol_map)
+        .help(if s.symbol_map { "Hide changed functions and types  m" } else { "Show changed functions and types  m" })
+        .on_press(|s: &mut State| s.symbol_map = !s.symbol_map);
+    if s.symbol_map {
+        b = b.fill(t.selected);
+    }
+    if breaking > 0 {
+        b = b.gap(6.0).child(tabular(text(breaking.to_string()).font(k.ty.small_medium).color(t.deleted)));
+    }
+    b
 }
 
 fn file_header(s: &State, k: &Kit, t: &Tokens, file: usize, collapsed: bool) -> El {
@@ -1069,6 +1103,7 @@ fn hint_bar(s: &State, k: &Kit, t: &Tokens) -> El {
         .child(hint("n p", "Hunk"))
         .child(hint("v", "Mark viewed"))
         .child(hint("s", split_words))
+        .child(hint("m", "Symbols"))
         .child(hint("t", "Turns"))
         .child(hint("o", "Output"))
         .child(spacer())
