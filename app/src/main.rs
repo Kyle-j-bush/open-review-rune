@@ -10,6 +10,7 @@ mod activity;
 mod client;
 mod fixture;
 mod model;
+mod symbols;
 mod state;
 mod theme;
 mod ui;
@@ -53,6 +54,7 @@ fn main() {
     let spec = AppSpec {
         scenes: &[
             ("demo", fixture::demo),
+            ("symbols", fixture::demo_symbols),
             ("range", fixture::demo_range),
             ("failed", fixture::failed),
             ("done", fixture::done),

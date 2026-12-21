@@ -144,6 +144,12 @@ pub fn done(s: &mut State) {
     s.show_activity(turn_three(Ending::Fixed));
 }
 
+/// The demo with the symbol map open above the diff.
+pub fn demo_symbols(s: &mut State) {
+    demo(s);
+    s.symbol_map = true;
+}
+
 /// The demo with two turns selected as a range and one file viewed.
 pub fn demo_range(s: &mut State) {
     demo(s);
