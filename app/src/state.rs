@@ -55,6 +55,13 @@ pub enum Picker {
     Turn,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Preview {
+    Reply,
+    /// Timeline row and result within a group of reads or searches.
+    Step(usize, usize),
+}
+
 /// What the diff shows: the folder's uncommitted changes, or turns `a..=b` (oldest-first indices).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Source {
@@ -191,8 +198,7 @@ pub struct State {
     list_width_saver: Option<Saver>,
     /// Command to reopen with `o`; defaults to the latest command.
     run_pick: Option<usize>,
-    /// Timeline row and result within a group of reads or searches.
-    pub preview: Option<(usize, usize)>,
+    pub preview: Option<Preview>,
     /// The selected turns' timeline, once it has loaded for `activity_for`.
     pub activity: Option<Activity>,
     pub activity_for: Option<ActKey>,
@@ -505,15 +511,15 @@ impl State {
         if row.kind == Kind::Run {
             self.run_pick = Some(step);
         }
-        self.preview = (!matches!(self.preview, Some((i, _)) if i == step)).then_some((step, 0));
+        self.preview = (!matches!(self.preview, Some(Preview::Step(i, _)) if i == step)).then_some(Preview::Step(step, 0));
     }
 
     pub fn step_result(&mut self, forward: bool) {
-        let Some((i, index)) = self.preview else { return };
+        let Some(Preview::Step(i, index)) = self.preview else { return };
         let Some(row) = self.current_activity().and_then(|a| a.steps.get(i)) else { return };
         let next = if forward { index + 1 } else { index.saturating_sub(1) };
         if next < row.previews.len() {
-            self.preview = Some((i, next));
+            self.preview = Some(Preview::Step(i, next));
         }
     }
 
@@ -992,7 +998,10 @@ impl State {
                 let unchanged = |i: usize| self.activity.as_ref().and_then(|a| a.steps.get(i))
                     .zip(activity.steps.get(i)).is_some_and(|(a, b)| a.start == b.start && a.kind == b.kind);
                 self.run_pick = self.run_pick.filter(|&i| unchanged(i));
-                self.preview = self.preview.filter(|&(i, _)| unchanged(i));
+                self.preview = self.preview.filter(|&preview| match preview {
+                    Preview::Step(i, _) => unchanged(i),
+                    Preview::Reply => !activity.said.is_empty(),
+                });
                 self.history = history.shared();
                 self.activity = Some(activity);
                 self.activity_for = Some(key);
@@ -1429,11 +1438,14 @@ mod tests {
         let changes = s.changes.clone();
         s.inspect(1);
         s.step_result(false);
-        assert_eq!(s.preview, Some((1, 0)));
+        assert_eq!(s.preview, Some(Preview::Step(1, 0)));
         s.step_result(true);
-        assert_eq!(s.preview, Some((1, 1)));
+        assert_eq!(s.preview, Some(Preview::Step(1, 1)));
+        s.preview = Some(Preview::Reply);
+        s.step_result(true);
+        assert_eq!(s.preview, Some(Preview::Reply));
         s.toggle_output();
-        assert_eq!(s.preview, Some((5, 0)));
+        assert_eq!(s.preview, Some(Preview::Step(5, 0)));
         s.toggle_output();
         assert_eq!(s.preview, None);
         assert_eq!(s.changes, changes);

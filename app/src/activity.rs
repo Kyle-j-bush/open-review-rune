@@ -75,7 +75,7 @@ pub struct Activity {
     pub error: Option<String>,
     /// `Thinking` or `Writing` while the agent is between tool calls.
     pub between: Option<&'static str>,
-    /// The agent's latest words, first paragraph.
+    /// The latest nonempty assistant message in the selection.
     pub said: String,
 }
 
@@ -202,9 +202,8 @@ fn parse_tool(p: Node<'_>) -> Tool {
     let name = s(p, "/name");
     if matches!(name, "shell" | "bash") {
         output = tail(&output, PREVIEW_BYTES);
-    } else if output.len() > PREVIEW_BYTES {
-        output.truncate(output.floor_char_boundary(PREVIEW_BYTES));
-        output.push_str("\n… Preview truncated");
+    } else {
+        limit_preview(&mut output);
     }
     Tool {
         name: name.to_owned(),
@@ -412,6 +411,13 @@ fn push(steps: &mut Vec<Step>, step: Step) {
     steps.push(step);
 }
 
+fn limit_preview(text: &mut String) {
+    if text.len() > PREVIEW_BYTES {
+        text.truncate(text.floor_char_boundary(PREVIEW_BYTES));
+        text.push_str("\n… Preview truncated");
+    }
+}
+
 /// The timeline from user message `from` up to (not including) `until`. `msgs` is oldest first.
 fn build(msgs: &[Msg], from: &str, until: Option<&str>, root: &str) -> Activity {
     let start = msgs.iter().position(|m| m.id() == Some(from)).unwrap_or(0);
@@ -451,17 +457,22 @@ fn build(msgs: &[Msg], from: &str, until: Option<&str>, root: &str) -> Activity 
                     a.model = model.clone();
                 }
                 a.between = None;
+                let mut reply = String::new();
                 for part in parts {
                     match part {
                         Part::Tool(tool) => push(&mut a.steps, step_from(tool, root)),
-                        Part::Text(text) => {
-                            let para = text.split("\n\n").map(str::trim).find(|p| !p.is_empty()).unwrap_or_default();
-                            if !para.is_empty() {
-                                a.said = para.chars().take(400).collect();
+                        Part::Text(text) if !text.trim().is_empty() => {
+                            if !reply.is_empty() {
+                                reply.push_str("\n\n");
                             }
+                            reply.push_str(text.trim());
                         }
-                        Part::Thinking => {}
+                        Part::Text(_) | Part::Thinking => {}
                     }
+                }
+                if !reply.is_empty() {
+                    limit_preview(&mut reply);
+                    a.said = reply;
                 }
                 if !done {
                     a.between = match parts.last() {
@@ -648,7 +659,8 @@ mod tests {
         {"id":"msg_i","type":"idle","time":{"created":8000},"outcome":"succeeded"},
         {"id":"msg_a2","type":"assistant","agent":"build","model":{"id":"opus"},"time":{"created":5000,"completed":7000},"content":[
             {"type":"tool","name":"shell","state":{"status":"completed","input":{"command":"cd /r/app && cargo test retry\ngit status"},"content":[{"type":"text","text":"1 failed"}],"metadata":{"exit":101}},"time":{"created":5000,"completed":6000}},
-            {"type":"text","text":"Capped the delay.\n\nMore words."}
+            {"type":"text","text":"Capped the **delay**.\n\nMore words."},
+            {"type":"text","text":"See `retry.rs`."}
         ]},
         {"id":"msg_a1","type":"assistant","agent":"build","model":{"id":"opus"},"time":{"created":2000,"completed":4000},"content":[
             {"type":"reasoning","text":"hm"},
@@ -682,7 +694,7 @@ mod tests {
         assert_eq!(a.steps[3].command, "cd /r/app && cargo test retry\ngit status");
         assert_eq!(a.steps[3].output, "1 failed");
         assert_eq!((a.agent.as_str(), a.model.as_str()), ("build", "opus"));
-        assert_eq!(a.said, "Capped the delay.");
+        assert_eq!(a.said, "Capped the **delay**.\n\nMore words.\n\nSee `retry.rs`.");
         assert_eq!((a.start, a.end), (1000.0, Some(8000.0)));
         assert_eq!(a.phase(false), Phase::Failed, "the last check failed");
         assert_eq!(a.last_run(), Some(3));
@@ -707,7 +719,7 @@ mod tests {
         msgs.truncate(3); // up to msg_a2, before the idle marker
         if let Some(Msg::Assistant { done, parts, .. }) = msgs.last_mut() {
             *done = false;
-            parts.pop();
+            parts.retain(|p| matches!(p, Part::Tool(_)));
         }
         let a = build(&msgs, "msg_u1", None, "/r");
         assert_eq!(a.end, None);

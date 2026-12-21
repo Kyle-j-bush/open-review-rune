@@ -117,7 +117,7 @@ fn turn_three(ending: Ending) -> Activity {
         steps[run].end = Some(at(55.0));
         steps[run].exit = Some(101);
         steps[run].detail = "exit 101".into();
-        steps[run].output = format!("{TEST_RUN}test retry::respects_max_delay ... FAILED\n\nfailures:\n\n---- retry::respects_max_delay stdout ----\nthread 'retry::respects_max_delay' panicked at tests/retry.rs:42:5:\nassertion failed: delay <= Duration::from_secs(5)\n  left: 6000ms\n right: 5000ms\n\ntest result: FAILED. 7 passed; 1 failed; 0 ignored\n");
+        steps[run].output = format!("{TEST_RUN}test retry::respects_max_delay ... \x1b[31mFAILED\x1b[0m\n\nfailures:\n\n---- retry::respects_max_delay stdout ----\nthread 'retry::respects_max_delay' panicked at tests/retry.rs:42:5:\nassertion failed: delay <= Duration::from_secs(5)\n  left: 6000ms\n right: 5000ms\n\ntest result: \x1b[31mFAILED\x1b[0m. 7 passed; 1 failed; 0 ignored\n");
         a.end = Some(at(56.0));
         a.said = "One test fails: jitter can push the delay past the 5 s cap.".into();
     }
@@ -129,7 +129,7 @@ fn turn_three(ending: Ending) -> Activity {
         rerun.output = format!("{TEST_RUN}test retry::respects_max_delay ... ok\n\ntest result: ok. 8 passed; 0 failed; 0 ignored\n");
         steps.push(rerun);
         a.end = Some(at(74.0));
-        a.said = "I capped the delay after adding jitter. All 8 retry tests pass.".into();
+        a.said = "I capped the delay **after adding jitter** in `src/net/backoff.rs`.\n\nAll **8 retry tests** pass, including `respects_max_delay`.".into();
     }
     a.steps = steps;
     a
