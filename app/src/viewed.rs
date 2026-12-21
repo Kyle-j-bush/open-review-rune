@@ -19,7 +19,7 @@ pub struct Viewed {
 }
 
 /// The background writer: one pending snapshot (newer replaces older), or `None` to stop.
-struct Saver {
+pub(crate) struct Saver {
     slot: Arc<(Mutex<Slot>, Condvar)>,
     thread: Option<JoinHandle<()>>,
 }
@@ -31,11 +31,12 @@ struct Slot {
 }
 
 impl Saver {
-    fn start(path: PathBuf) -> Option<Saver> {
+    pub(crate) fn start(path: PathBuf) -> Option<Saver> {
+        let writer = path.file_stem()?.to_string_lossy().into_owned();
         let slot: Arc<(Mutex<Slot>, Condvar)> = Arc::default();
         let shared = Arc::clone(&slot);
         let thread = std::thread::Builder::new()
-            .name("viewed-writer".into())
+            .name(format!("{writer}-writer"))
             .spawn(move || {
                 let (lock, ready) = &*shared;
                 loop {
@@ -55,12 +56,12 @@ impl Saver {
                     }
                 }
             })
-            .map_err(|e| eprintln!("open-review: viewed marks won't be saved: {e}"))
+            .map_err(|e| eprintln!("open-review: couldn't start {writer} writer: {e}"))
             .ok()?;
         Some(Saver { slot, thread: Some(thread) })
     }
 
-    fn save(&self, snapshot: String) {
+    pub(crate) fn save(&self, snapshot: String) {
         let (lock, ready) = &*self.slot;
         if let Ok(mut slot) = lock.lock() {
             slot.pending = Some(snapshot);
@@ -69,7 +70,7 @@ impl Saver {
     }
 
     /// Writes anything pending and waits for the disk.
-    fn finish(&mut self) {
+    pub(crate) fn finish(&mut self) {
         let (lock, ready) = &*self.slot;
         if let Ok(mut slot) = lock.lock() {
             slot.stop = true;
@@ -82,10 +83,10 @@ impl Saver {
 }
 
 fn write_atomically(path: &Path, text: &str) {
-    let tmp = path.with_extension("tmp");
+    let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
     let written = path.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|()| std::fs::write(&tmp, text));
     if let Err(e) = written.and_then(|()| std::fs::rename(&tmp, path)) {
-        eprintln!("open-review: couldn't save viewed marks to {}: {e}", path.display());
+        eprintln!("open-review: couldn't save {}: {e}", path.display());
     }
 }
 
@@ -112,12 +113,12 @@ fn one_field(text: &str) -> std::borrow::Cow<'_, str> {
     out.into()
 }
 
-fn store_path() -> Option<PathBuf> {
+pub(crate) fn data_dir() -> Option<PathBuf> {
     if let Some(dir) = std::env::var_os("OPEN_REVIEW_DATA").filter(|d| !d.is_empty()) {
-        return Some(PathBuf::from(dir).join("viewed.txt"));
+        return Some(PathBuf::from(dir));
     }
     if cfg!(windows) {
-        return Some(PathBuf::from(std::env::var_os("APPDATA")?).join("Open Review").join("viewed.txt"));
+        return Some(PathBuf::from(std::env::var_os("APPDATA")?).join("Open Review"));
     }
     let home = std::env::home_dir()?;
     let dir = if cfg!(target_os = "macos") {
@@ -125,7 +126,7 @@ fn store_path() -> Option<PathBuf> {
     } else {
         std::env::var_os("XDG_DATA_HOME").map(PathBuf::from).unwrap_or_else(|| home.join(".local/share")).join("open-review")
     };
-    Some(dir.join("viewed.txt"))
+    Some(dir)
 }
 
 impl Viewed {
@@ -136,7 +137,8 @@ impl Viewed {
 
     /// Loads saved marks and starts the background writer.
     pub fn load() -> Viewed {
-        let Some(path) = store_path() else { return Viewed::in_memory() };
+        let Some(dir) = data_dir() else { return Viewed::in_memory() };
+        let path = dir.join("viewed.txt");
         let text = std::fs::read_to_string(&path).unwrap_or_default();
         let mut viewed = Viewed::in_memory();
         for line in text.lines().filter(|l| !l.is_empty()) {

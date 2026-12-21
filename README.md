@@ -28,6 +28,8 @@ The builds are unsigned. On macOS, right-click → **Open** the first time. On W
 
 Pick a turn, Shift-click for a range, or choose **All turns** or **Uncommitted** (Git changes).
 
+Drag the divider between Activity and Changes to resize them vertically, or the divider beside the diff to resize the whole left column. Open Review remembers the column width between launches.
+
 | Click an edit to see just its files | Ranges and light theme |
 | --- | --- |
 | [![One edit selected](docs/open-review-edit.png)](docs/open-review-edit.png) | [![Two turns, light theme](docs/open-review-range.png)](docs/open-review-range.png) |
@@ -47,6 +49,8 @@ Pick a turn, Shift-click for a range, or choose **All turns** or **Uncommitted**
 | `t` · `o` | Turn picker · command output |
 | `u` · `a` · `r` | Uncommitted · all turns · reload |
 | `b` · `d` · `-` `=` | Sidebar · compact rows · Activity size |
+| `,` `.` · `←` `→` on the divider | Narrower / wider Changes |
+| `Esc` while dragging a divider | Cancel resize |
 | `?` | Show or hide keys |
 
 ## Development

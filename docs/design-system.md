@@ -130,8 +130,8 @@ Use OpenCode's Inter and IBM Plex Mono. Reserve 15 / 600 for the current action 
 | Item | Value |
 | --- | --- |
 | Sessions pane | 240, or hidden |
-| Activity + Changes | 300 wide. Drag the 12 px divider; minimum heights 160 and 120. |
-| Diff pane | Takes the remaining width |
+| Activity + Changes | 300 px wide by default, at least 240 px. Width is remembered between launches. Minimum heights 160 and 120 px. |
+| Diff pane | Takes the remaining width, reserving 480 px when setting the Activity + Changes width. At the 960 px minimum with Sessions visible, Activity + Changes stays at 240 px and the diff gets 467 px. |
 | Review header | 72 high. Project, session and turn menus above status, time and phase totals. |
 | Titlebar / diff toolbar / hint bar | 28 / 36 / 24 |
 | Project header / session row / turn row / file row | 28 / 30 / 28 / 26. Compact: project and session rows 24. |
@@ -161,11 +161,12 @@ Use OpenCode's Inter and IBM Plex Mono. Reserve 15 / 600 for the current action 
 | **Context button** | Ghost button in the file header: 24 px, radius 6, padding 8, expand glyph 14 px + `small_medium` words, both `text2`; `hover` fill. **Show full file** while any unchanged lines are folded (tooltip "Show N unchanged lines  f"); **Changes only** (collapse glyph) once they're all open. Absent when there's nothing to fold (small, new or deleted files), when OpenCode sent only part of the file, and while the file is folded. `f` does the same for the current file. |
 | **Gap bar** | A folded range of unchanged lines: 32 px, `gap` fill (`#181D2A` dark, `#F3F5FA` light), `hover` on hover, pointer cursor. The whole bar is one button: expand glyph 14 px `text2` · "Show N unchanged lines" `small_medium` `text2` · the next hunk's header `small` `text3`. Opens the whole range in place; the reader's row stays put. Ranges without the file's full text keep Rune's plain "N unchanged lines" count with no button. |
 | **Output** | 28 px command bar. Selecting a command updates the bar without expanding it. Toggle the 220 px output area with the bar or `o`. |
+| **Resize separator** | 12 px hit area, centered 1 px `border` rule and a 32 × 3 px `text3` grip (rotated for the vertical separator). `hover` fill and axis-matched resize cursor. Drag between Activity and Changes to resize heights; drag between Changes and diff to resize widths. `Esc` restores the size before the drag. The width separator has the label "Resize Changes and diff" and a 2 px keyboard focus ring. |
 | **Hunk header** | `gap` bg, full width, 24 tall: `@@ −12,7 +12,9 @@` faint + function context muted. Clicking expands the hidden lines (`FoldRow::Summary`). |
 | **Diff line (unified)** | old # · new # · `+`/`−`/space · code. 3 pt bar at the left edge on changed lines. |
 | **Diff line (split)** | old # · code ‖ new # · code. 1 px center `border`. The side with no line shows `empty`. |
 | **Marked line** (symbol jump) | `DiffView::marked_line` on the exact file, side and line a symbol row jumped to: `selected(line, gutter)` fill (dark `#1D233E` / `#212B59`, light `#E7EBFE` / `#D8DEFD`), and an accent bar on a context line (changed lines keep their `+`/`−` bar and glyph). Only one side is marked in split view. Clears with the selection when you scroll the line away or navigate elsewhere. |
-| **Keyboard hint bar** | 24 px, `pane.nav` bg, bottom of window. One `Keybind` chip + 1 word per key: `j k` File · `n p` Hunk · `v` Mark viewed · `s` Side by side · `m` Symbols · `f` Full file (Changes only when the current file is open) · `t` Turns · `o` Output, and `?` All keys at the right. Hide with `?` → "Hide hints". |
+| **Keyboard hint bar** | 24 px, `pane.nav` bg, bottom of window. One `Keybind` chip + 1 word per key: `j k` File · `n p` Hunk · `v` Mark viewed · `s` Side by side · `m` Symbols · `f` Full file (Changes only when the current file is open) · `t` Turns · `o` Output · `, .` Width, and `?` All keys at the right. Hide with `?` → "Hide hints". |
 
 ## 7. States (copy ≤ 8 words; glyph 20 px tertiary, at 1/3 of the pane height, one line, at most one button)
 
@@ -212,9 +213,11 @@ Never flash a loading state over content that is about to be replaced: while the
 | `Return` / `Space` on a symbol row | jump to its line |
 | `↑` `↓` | move in the focused pane · `Shift+↑↓` extends the turn range |
 | `Tab` / `Shift+Tab`, `1` `2` `3` | cycle / jump pane focus |
+| `-` / `=` | less / more Activity space |
+| `,` / `.` or `←` / `→` on the width separator | narrower / wider Changes, in 24 px steps |
 | `u` | select "Uncommitted" |
 | `/` | filter files by path |
-| `Esc` | close the open menu or key list, then return from an edit to all changes |
+| `Esc` | cancel an active resize, close the open menu or key list, or return from an edit to all changes |
 | `r` | retry (when not connected or on error) |
 | `?` | show / hide the key hints |
 

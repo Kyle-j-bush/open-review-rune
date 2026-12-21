@@ -1,7 +1,7 @@
 //! Sessions on the left; on the right, what the agent is doing now over its timeline, the changed
 //! files and the diff. Layout follows `docs/design-system.md`.
 
-use rune::{Align, Color, Cursor, Cx, Cycle, El, GrowthSpec, Icon, ScrollSpec, Side, Tx, col, el, icon, row, text};
+use rune::{Align, Color, Cursor, Cx, Cycle, El, GrowthSpec, Icon, Key, Orientation, Phase as DragPhase, ScrollSpec, Side, Tx, col, el, icon, row, text};
 use rune_kit::diff::{DiffMode, DiffRowKind, DiffRowMeta, DiffView, Expand, FoldRow};
 use rune_kit::{Kit, SegmentedControl};
 use rune_theme_opencode::icons as ic;
@@ -17,7 +17,7 @@ mod symbols;
 /// The running-session pulse: the only looping motion in the app (flair ①).
 const PULSE: Cycle = Cycle { period: 1.6, phase: 0.0, stops: &[(0.0, 1.0), (0.5, 0.35), (1.0, 1.0)], still: 1.0, fps: Cycle::DISPLAY_RATE };
 
-/// Every key, for the `?` list. The hint bar shows the first five.
+/// Every key, for the `?` list.
 const KEYS: &[(&str, &str)] = &[
     ("j k", "Next / previous file"),
     ("n p", "Next / previous hunk"),
@@ -28,12 +28,13 @@ const KEYS: &[(&str, &str)] = &[
     ("b", "Show or hide sessions"),
     ("d", "Compact or roomy sessions"),
     ("− =", "Less / more Activity space"),
+    (", .", "Narrower / wider Changes (← / → on divider)"),
     ("↑ ↓", "Newer / older turn"),
     ("⇧ ↑ ↓", "Extend turn range"),
     ("a", "Select all turns"),
     ("t", "Pick a turn"),
     ("o", "Show or hide command output"),
-    ("Esc", "Show all changes after an edit"),
+    ("Esc", "Cancel resize or show all changes after an edit"),
     ("u", "Uncommitted changes"),
     ("r", "Reload"),
     ("?", "Show or hide keys"),
@@ -55,8 +56,10 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         panes = panes.child(sidebar::sessions_pane(s, &k, &t, inset > 0.0)).child(divider(&t));
         width - size::NAV_W - 1.0
     };
+    let list_width = s.list_width(main_width);
     let work = row().key("work").w_full().grow(1.0).shrink()
-        .child(list_pane(s, &k, &t, height)).child(divider(&t)).child(diff_pane(s, &k, &t));
+        .child(list_pane(s, &k, &t, height, list_width))
+        .child(changes_resize(&t, main_width)).child(diff_pane(s, &k, &t));
     let main = col().key("main").grow(1.0).shrink().h_full().fill(t.diff)
         .child(now_header(s, &k, &t, main_width, inset)).child(work);
     let mut root = col().w_full().h_full().fill(t.diff).child(panes.child(main)).child(hint_bar(s, &k, &t));
@@ -273,14 +276,43 @@ fn sidebar_button(_k: &Kit, t: &Tokens, hidden: bool) -> El {
 
 // ---------- turns + files ----------
 
-fn list_pane(s: &State, k: &Kit, t: &Tokens, height: f32) -> El {
+fn changes_resize(t: &Tokens, main_width: f32) -> El {
+    el().key("changes-resize").w(size::HANDLE).h_full().center()
+        .role("separator").orientation(Orientation::Vertical).label("Resize Changes and diff")
+        .help("Drag to resize Changes and diff  , .  or ← → when focused")
+        .cursor(Cursor::ResizeEw).hover_fill(t.hover)
+        .focusable(true).focus_ring(2.0, -2.0, t.accent)
+        .child(el().w(1.0).h_full().fill(t.border))
+        .child(el().absolute(5.0, 0.0).w(3.0).h_full().center()
+            .child(el().size(3.0, 32.0).radius(2.0).fill(t.text3)))
+        .on_key(move |s: &mut State, ev, tx| {
+            if ev.mods.cmd || ev.mods.ctrl || ev.mods.alt || !matches!(&ev.key, Key::Left | Key::Right) {
+                return false;
+            }
+            s.step_list_width(ev.key == Key::Right, main_width, tx);
+            true
+        })
+        .on_drag(move |s: &mut State, drag, tx| {
+            match drag.phase {
+                DragPhase::Down => drag.data = s.list_width(main_width),
+                DragPhase::Move => s.preview_list_width(drag.data + drag.dx),
+                DragPhase::Up => {
+                    let width = (!drag.cancelled() && drag.dx != 0.0).then_some(drag.data + drag.dx);
+                    s.finish_list_drag(width, main_width);
+                }
+            }
+            tx.instant();
+        })
+}
+
+fn list_pane(s: &State, k: &Kit, t: &Tokens, height: f32, width: f32) -> El {
     // Reserve each pane's header and a few rows even at the smallest window size.
-    let travel = (height - size::HEADER_H - size::HINTS_H - size::HANDLE_H - 160.0 - 120.0).max(1.0);
-    let handle = el().key("activity-resize").w_full().h(size::HANDLE_H).center()
+    let travel = (height - size::HEADER_H - size::HINTS_H - size::HANDLE - 160.0 - 120.0).max(1.0);
+    let handle = el().key("activity-resize").w_full().h(size::HANDLE).center()
         .role("separator").label("Resize Activity and Changes").help("Drag to resize Activity and Changes  − =")
         .cursor(Cursor::ResizeNs).hover_fill(t.hover)
         .child(el().w_full().h(1.0).fill(t.border))
-        .child(el().absolute((size::LIST_W - 32.0) / 2.0, 5.0).size(32.0, 3.0).radius(2.0).fill(t.text3))
+        .child(el().absolute((width - 32.0) / 2.0, 5.0).size(32.0, 3.0).radius(2.0).fill(t.text3))
         .on_drag(move |s: &mut State, drag, _| {
             if drag.phase == rune::Phase::Down {
                 drag.data = s.activity_share;
@@ -289,7 +321,7 @@ fn list_pane(s: &State, k: &Kit, t: &Tokens, height: f32) -> El {
         });
     col()
         .key("list-pane")
-        .w(size::LIST_W)
+        .w(width)
         .h_full()
         .fill(t.list)
         .child(activity_section(s, k, t).h(160.0 + (travel * s.activity_share).round()))
@@ -1206,6 +1238,7 @@ fn hint_bar(s: &State, k: &Kit, t: &Tokens) -> El {
         .child(hint("f", if s.context_action(s.current_file()) == Some(Context::ChangesOnly) { "Changes only" } else { "Full file" }))
         .child(hint("t", "Turns"))
         .child(hint("o", "Output"))
+        .child(hint(", .", "Width"))
         .child(spacer())
         .child(hint("?", if s.keys_open { "Hide keys" } else { "All keys" }))
 }

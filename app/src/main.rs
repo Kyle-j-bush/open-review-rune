@@ -25,7 +25,7 @@ fn has_arg(names: &[&str]) -> bool {
     std::env::args().any(|a| names.contains(&a.as_str()))
 }
 
-/// Captures never save viewed marks.
+/// Captures never read or save local preferences or viewed marks.
 fn is_capture() -> bool {
     has_arg(&["--scene", "--snap", "--tree", "--script"])
 }
@@ -41,9 +41,9 @@ fn poll(s: &mut State, _: f64, tx: &mut Tx) -> bool {
     s.poll(tx)
 }
 
-/// Writes pending viewed marks before the process exits.
+/// Writes pending local data before the process exits.
 fn on_quit(s: &mut State, _: &mut Tx) {
-    s.viewed.finish();
+    s.finish_saving();
 }
 
 fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
@@ -68,11 +68,18 @@ fn main() {
         families: rune_theme_opencode::FAMILIES,
         ..AppSpec::without_init("Open Review", (1360.0, 860.0), ui::view)
     };
-    let viewed = if is_capture() { Viewed::in_memory() } else { Viewed::load() };
+    let capture = is_capture();
+    let viewed = if capture { Viewed::in_memory() } else { Viewed::load() };
     App::new(spec)
         .chrome(rune::Chrome { drag_regions: true, ..rune::Chrome::DEFAULT })
         .modifier_keys()
         .on_quit(on_quit)
-        .init(move || State::new(viewed))
+        .init(move || {
+            let mut state = State::new(viewed);
+            if !capture && let Some(dir) = viewed::data_dir() {
+                state.load_list_width(dir.join("changes-width.txt"));
+            }
+            state
+        })
         .run();
 }
