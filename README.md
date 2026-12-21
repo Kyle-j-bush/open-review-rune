@@ -21,7 +21,7 @@ The builds are unsigned. On macOS, right-click → **Open** the first time. On W
 - **Sessions** grouped by project, hidden at first (`b` or the sidebar button shows them). Same order as OpenCode; click a project to fold it. The newest session opens on its own.
 - **Activity**: what the agent read, edited and ran, live.
 - **Changes**: every file with `+`/`−` counts. Press `v` to mark the file you're reading viewed; it folds away and the meter fills.
-- **Diff**: inline or side by side, with word-level highlights. **Whole file** (`f`) shows every file in full, with the changes in place. The button on a file's header does it for just that file.
+- **Diff**: inline or side by side, with word-level highlights. Each change shows 3 lines around it; click a **Show N unchanged lines** bar to open that range, or **Show full file** in a file's header (`f` for the file you're on) to open them all. **Changes only** folds them again.
 - **Symbols** (`m`): the functions and types each file changed, added or removed. Changes to public API come first, and a removed or re-signed public symbol is marked **Breaking** with its old and new signature. Click one to jump to it in the diff. It reads Rust, TypeScript/JavaScript, Python, Go, Swift and Kotlin straight from the patch, in microseconds per file, with no model.
 
 ![The symbol map above the diff](docs/open-review-symbols.png)
@@ -41,7 +41,7 @@ Pick a turn, Shift-click for a range, or choose **All turns** or **Uncommitted**
 | `j` `k` · `n` `p` | Next / previous file · hunk |
 | `v` | Mark viewed, jump to the next unviewed file |
 | `s` | Inline ↔ side by side |
-| `f` | Whole files ↔ just the changes |
+| `f` | Current file: full ↔ changes only |
 | `m` | Symbol map: changed functions, types and API |
 | `↑` `↓` | Newer / older turn (`⇧` extends the range) |
 | `t` · `o` | Turn picker · command output |

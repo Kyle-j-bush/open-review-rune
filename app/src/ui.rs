@@ -2,13 +2,13 @@
 //! files and the diff. Layout follows `docs/design-system.md`.
 
 use rune::{Align, Color, Cursor, Cx, Cycle, El, GrowthSpec, Icon, ScrollSpec, Side, Tx, col, el, icon, row, text};
-use rune_kit::diff::{DiffMode, DiffView, FoldRow};
+use rune_kit::diff::{DiffMode, DiffRowKind, DiffRowMeta, DiffView, Expand, FoldRow};
 use rune_kit::{Kit, SegmentedControl};
 use rune_theme_opencode::icons as ic;
 
 use crate::activity::{self, Activity, Kind, Phase, Step};
 use crate::model::{Change, Status};
-use crate::state::{ACTIVITY_ROWS, Conn, Picker, Source, State};
+use crate::state::{ACTIVITY_ROWS, Conn, Context, Picker, Source, State};
 use crate::theme::{self, Tokens, size};
 
 pub mod sidebar;
@@ -24,7 +24,7 @@ const KEYS: &[(&str, &str)] = &[
     ("v", "Mark viewed, go to next"),
     ("s", "Inline or side by side"),
     ("m", "Show or hide changed symbols"),
-    ("f", "Whole files or just changes"),
+    ("f", "Show the current file in full, or fold it back"),
     ("b", "Show or hide sessions"),
     ("d", "Compact or roomy sessions"),
     ("− =", "Less / more Activity space"),
@@ -906,24 +906,55 @@ fn api_mark(k: &Kit, t: &Tokens, symbols: &[crate::symbols::SymbolChange]) -> El
     }
 }
 
-/// Shows one file whole or back to its changes, from the file header.
-fn whole_file_button(s: &State, t: &Tokens, file: usize) -> El {
-    let whole = s.is_whole(file);
-    let tip = if whole { "Show only the changes" } else { "Show the whole file" };
-    let glyph = if whole { &ic::COLLAPSE } else { &ic::EXPAND };
-    el().key(format!("whole-{file}"))
+/// "Show full file" or "Changes only" at the right of a file header (also `f` on the current file).
+fn context_button(k: &Kit, t: &Tokens, file: usize, action: Context, hidden: u32) -> El {
+    let (words, tip) = match action {
+        Context::ShowAll => ("Show full file", format!("Show {} unchanged {}  f", hidden, if hidden == 1 { "line" } else { "lines" })),
+        Context::ChangesOnly => ("Changes only", "Fold the unchanged lines again  f".to_owned()),
+    };
+    row().key(format!("context-{file}"))
         .role("button")
         .focusable(true)
-        .label(tip)
+        .label(words)
         .help(tip)
-        .checked(whole)
-        .size(24.0, 24.0)
-        .center()
-        .radius(4.0)
-        .fill(if whole { t.selected } else { Color::TRANSPARENT })
+        .h(24.0)
+        .px(8.0)
+        .gap(6.0)
+        .items_center()
+        .radius(6.0)
         .hover_fill(t.hover)
-        .child(icon(glyph, 14.0).color(if whole { t.accent } else { t.text2 }))
-        .on_press(move |s: &mut State, tx: &mut Tx| s.toggle_whole_file(file, tx))
+        .child(icon(if action == Context::ShowAll { &ic::EXPAND } else { &ic::COLLAPSE }, 14.0).color(t.text2))
+        .child(text(words).font(k.ty.small_medium).color(t.text2))
+        .on_press(move |s: &mut State, tx: &mut Tx| s.toggle_context(file, tx))
+}
+
+/// A folded range the reader can open: the whole bar is one button, "Show N unchanged lines".
+/// Ranges without the file's full text (truncated patches) keep Rune's plain count.
+fn gap_bar(s: &State, k: &Kit, t: &Tokens, meta: DiffRowMeta, plain: El) -> El {
+    let DiffRowKind::Gap(gap) = meta.kind else { return plain };
+    let file = meta.file;
+    let hidden = s.diff.hidden(file, gap).unwrap_or(0);
+    if hidden == 0 || !s.diff.can_expand(file) {
+        return plain;
+    }
+    let words = format!("Show {hidden} unchanged {}", if hidden == 1 { "line" } else { "lines" });
+    let mut bar = row()
+        .w_full()
+        .h(32.0)
+        .pl(12.0)
+        .gap(8.0)
+        .items_center()
+        .fill(t.gap)
+        .hover_fill(t.hover)
+        .cursor(Cursor::Pointer)
+        .role("button")
+        .label(words.clone())
+        .child(icon(&ic::EXPAND, 14.0).color(t.text2))
+        .child(text(words).font(k.ty.small_medium).color(t.text2));
+    if let Some(h) = s.diff.files().get(file).and_then(|f| f.hunks.get(gap)) {
+        bar = bar.child(text(h.header()).font(k.ty.small).color(t.text3).max_lines(1).shrink());
+    }
+    bar.on_press(move |s: &mut State| s.diff.expand(file, gap, Expand::All))
 }
 
 // ---------- diff ----------
@@ -943,12 +974,14 @@ fn diff_pane(s: &State, k: &Kit, t: &Tokens) -> El {
     }
     let header_k = k.clone();
     let header_t = *t;
+    let (gap_k, gap_t) = (k.clone(), *t);
     let diff = DiffView::new(|s: &State| &s.diff, |s: &mut State| &mut s.diff)
         .key(s.edit_pick.map_or_else(|| "diff".to_owned(), |i| format!("edit-diff-{i}")))
         .look(theme::diff_look(k))
         .fold_row(FoldRow::Summary)
         .header_height(28.0)
         .file_header(move |s: &State, file, collapsed| file_header(s, &header_k, &header_t, file, collapsed))
+        .decorate_row(move |s: &State, meta, row| gap_bar(s, &gap_k, &gap_t, meta, row))
         .on_visible_rows(|s: &mut State, _| s.on_visible_rows())
         .build(s, k);
     pane.child(diff).child(output.unwrap_or_else(el))
@@ -1071,16 +1104,8 @@ fn toolbar(s: &State, k: &Kit, t: &Tokens) -> El {
         .child(crumb_button(t, "next-file", &ic::CHEVRON_RIGHT, "Next file  j").disabled(current == s.changes.len())
             .on_press(|s: &mut State, tx: &mut Tx| s.step_file(true, tx)))
         .child(spacer())
-        .child(whole_all_button(s, k, t))
         .child(symbols_button(s, k, t))
         .child(modes.build(k))
-}
-
-/// Shows every file whole, or just the lines around each change.
-fn whole_all_button(s: &State, k: &Kit, t: &Tokens) -> El {
-    toggle_button(k, t, "whole-all", "Whole file", s.whole_all)
-        .help(if s.whole_all { "Show only the changes  f" } else { "Show every file whole  f" })
-        .on_press(|s: &mut State, tx: &mut Tx| s.toggle_whole_all(tx))
 }
 
 /// Shows or hides the symbol map; says how many API breaks it holds.
@@ -1112,8 +1137,8 @@ fn file_header(s: &State, k: &Kit, t: &Tokens, file: usize, collapsed: bool) -> 
     if change.truncated {
         header = header.child(text("Truncated").font(k.ty.small_medium).color(t.text2).px(4.0).radius(4.0).border(1.0, t.border).help("OpenCode sent part of this file"));
     }
-    if s.can_show_whole(file) && !collapsed {
-        header = header.child(spacer()).child(whole_file_button(s, t, file));
+    if let Some(action) = s.context_action(file).filter(|_| !collapsed) {
+        header = header.child(spacer()).child(context_button(k, t, file, action, s.hidden_lines(file)));
     }
     header
 }
@@ -1141,7 +1166,7 @@ fn hint_bar(s: &State, k: &Kit, t: &Tokens) -> El {
         .child(hint("v", "Mark viewed"))
         .child(hint("s", split_words))
         .child(hint("m", "Symbols"))
-        .child(hint("f", "Whole file"))
+        .child(hint("f", if s.context_action(s.current_file()) == Some(Context::ChangesOnly) { "Changes only" } else { "Full file" }))
         .child(hint("t", "Turns"))
         .child(hint("o", "Output"))
         .child(spacer())

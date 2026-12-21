@@ -58,6 +58,7 @@ Dark first. Light is a fallback. The app is built on Rune and `rune-kit`, and it
 | `accent.fill` (+ white text, 5.2:1) | `#3B5CF6` | `#3B5CF6` | primary button |
 | `focus.ring` = `border_focus` | `#A2BCFF`, 2 px, offset 1 | `#7698FD` | keyboard focus only |
 | `live` (running dot) | `#7698FD` | `#3B5CF6` | §8 pulse |
+| `gap` (folded unchanged lines) | `#181D2A` | `#F3F5FA` | gap bars; matches `diff_look`'s gap |
 
 ### 3.2 Status (file rows, counts)
 
@@ -147,14 +148,16 @@ Use OpenCode's Inter and IBM Plex Mono. Reserve 15 / 600 for the current action 
 | **Uncommitted changes source** | Pinned above the turns: glyph `⎇` + "Uncommitted" + counts. Same row style. |
 | **Files header** | "Changes" for a snapshot, "Saved edits" for recorded patches. Selecting an edit highlights it and shows "All changes" to return. Keep the line counts, viewed fraction (mono) and 2 px meter. |
 | **File row** | [status glyph] `name` primary + `dir/` tertiary (the directory truncates first, from the middle) · `API` mark · `+N −M`. No checkbox: rows stay one tap target. Viewed (`v`): name drops to secondary and the file folds in the diff. Renamed: `old → new`, old part tertiary. |
-| **Diff toolbar** | ‹ File 1 of 5 › · spacer · toggle buttons [Whole file] [Symbols N] · `SegmentedControl` [Inline \| Side by side]. Height 36. |
-| **Toggle button** | 24 px, radius 6, `small_medium` words. Off: `raised` fill, `border`, primary words. On: `row.selected` fill, 1 px accent border, accent words. Set `checked`. Use for views that stay on (Whole file, Symbols); never for one-off actions. |
-| **File header** | 28 px `raised`: fold chevron · status glyph · path · counts · "Truncated" tag · at the right a 24 px icon button, expand glyph, that shows this file whole (collapse glyph, accent on `row.selected`, while on). Hidden while the file is folded or when OpenCode sent only part of it. |
+| **Diff toolbar** | ‹ File 1 of 5 › · spacer · toggle button [Symbols N] · `SegmentedControl` [Inline \| Side by side]. Height 36. "File N" is the current file: where navigation last put you while it's on screen, else the file at the top. No global whole-file switch: context is per file. |
+| **Toggle button** | 24 px, radius 6, `small_medium` words. Off: `raised` fill, `border`, primary words. On: `row.selected` fill, 1 px accent border, accent words. Set `checked`. Use for views that stay on (Symbols); never for one-off actions. |
+| **File header** | 28 px `raised`: fold chevron · status glyph · path · counts · "Truncated" tag · at the right the context button. |
+| **Context button** | Ghost button in the file header: 24 px, radius 6, padding 8, expand glyph 14 px + `small_medium` words, both `text2`; `hover` fill. **Show full file** while any unchanged lines are folded (tooltip "Show N unchanged lines  f"); **Changes only** (collapse glyph) once they're all open. Absent when there's nothing to fold (small, new or deleted files), when OpenCode sent only part of the file, and while the file is folded. `f` does the same for the current file. |
+| **Gap bar** | A folded range of unchanged lines: 32 px, `gap` fill (`#181D2A` dark, `#F3F5FA` light), `hover` on hover, pointer cursor. The whole bar is one button: expand glyph 14 px `text2` · "Show N unchanged lines" `small_medium` `text2` · the next hunk's header `small` `text3`. Opens the whole range in place; the reader's row stays put. Ranges without the file's full text keep Rune's plain "N unchanged lines" count with no button. |
 | **Output** | 28 px command bar. Selecting a command updates the bar without expanding it. Toggle the 220 px output area with the bar or `o`. |
 | **Hunk header** | `gap` bg, full width, 24 tall: `@@ −12,7 +12,9 @@` faint + function context muted. Clicking expands the hidden lines (`FoldRow::Summary`). |
 | **Diff line (unified)** | old # · new # · `+`/`−`/space · code. 3 pt bar at the left edge on changed lines. |
 | **Diff line (split)** | old # · code ‖ new # · code. 1 px center `border`. The side with no line shows `empty`. |
-| **Keyboard hint bar** | 24 px, `pane.nav` bg, bottom of window. One `Keybind` chip + 1 word per key: `j k` File · `n p` Hunk · `v` Mark viewed · `s` Side by side · `m` Symbols · `f` Whole file · `t` Turns · `o` Output, and `?` All keys at the right. Hide with `?` → "Hide hints". |
+| **Keyboard hint bar** | 24 px, `pane.nav` bg, bottom of window. One `Keybind` chip + 1 word per key: `j k` File · `n p` Hunk · `v` Mark viewed · `s` Side by side · `m` Symbols · `f` Full file (Changes only when the current file is open) · `t` Turns · `o` Output, and `?` All keys at the right. Hide with `?` → "Hide hints". |
 
 ## 7. States (copy ≤ 8 words; glyph 20 px tertiary, at 1/3 of the pane height, one line, at most one button)
 
