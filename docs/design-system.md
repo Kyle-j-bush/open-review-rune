@@ -181,8 +181,11 @@ Use OpenCode's Inter and IBM Plex Mono. Reserve 15 / 600 for the current action 
 | Jump to hunk / file scroll | `SNAP` 0.25 s | instant jump |
 | Live dot (flair ①) | opacity 1 → 0.35 → 1, 1.6 s ease-in-out, loops only while running | static dot with a 1 px ring |
 | Skeleton → content | `CSS_ENTER` 150 ms fade | instant |
+| Activity step arrives live | Growth stack: the new row grows in through a feather and the pinned bottom glides with it (`GrowthSpec::default()`, `Tx::grow_visible_tail`). Only for new steps on the timeline already showing; another turn's timeline lands at once | lands at once |
 
 Never animate list reordering, pane resizing, or arriving diff content.
+
+Never flash a loading state over content that is about to be replaced: while the next turn's timeline loads for the same session, keep the last one on screen (its rows take no clicks) and swap when it arrives.
 
 ## 9. Keyboard
 
