@@ -878,14 +878,11 @@ fn files_section(s: &State, k: &Kit, t: &Tokens) -> El {
         list = list.child(symbols::none_found(k, t));
     }
     for (i, change) in s.changes.iter().enumerate() {
-        // One strong row per pane: a selected symbol takes it, and its file row goes quiet.
+        // Only the target is filled: a selected symbol takes it, and its file keeps medium weight.
         let on_symbol = outline && symbols::selected(at, i, file_symbols(s, i)).is_some();
-        let sel = match (i == current, on_symbol) {
-            (false, _) => Sel::None,
-            (true, false) => Sel::Strong,
-            (true, true) => Sel::Quiet,
-        };
-        list = list.child(file_row(s, k, t, i, change, sel));
+        let sel = if i == current && !on_symbol { Sel::Strong } else { Sel::None };
+        let children = outline && !file_symbols(s, i).is_empty();
+        list = list.child(file_row(s, k, t, i, change, sel, i == current, children));
         if outline {
             for row in symbols::rows(k, t, i, change, file_symbols(s, i), at) {
                 list = list.child(row);
@@ -899,18 +896,35 @@ fn files_section(s: &State, k: &Kit, t: &Tokens) -> El {
     pane.child(list)
 }
 
-fn file_row(s: &State, k: &Kit, t: &Tokens, i: usize, change: &Change, sel: Sel) -> El {
+fn file_row_key(i: usize, path: &str) -> String {
+    format!("file-{i}-{path}")
+}
+
+/// A file in Changes. `current` keeps its name medium even when one of its symbols holds the
+/// selection; `children` starts the outline's guide under its status glyph.
+#[allow(clippy::too_many_arguments)]
+fn file_row(s: &State, k: &Kit, t: &Tokens, i: usize, change: &Change, sel: Sel, current: bool, children: bool) -> El {
     let viewed = s.is_viewed(i);
-    let current = sel != Sel::None;
-    list_row(format!("file-{i}-{}", change.file), t, size::FILE_ROW_H, sel, false)
+    // Hover brightens the folder instead of filling the row; only the target is filled.
+    let (dir, name) = split_path(&change.file);
+    let label = row().grow(1.0).shrink().pl(2.0).gap(8.0).items_center()
+        .child(text(name.to_owned()).font(if current { k.ty.ui_medium } else { k.ty.ui }).color(if viewed { t.text2 } else { t.text }).max_lines(1))
+        .child(text(dir.to_owned()).font(k.ty.small).color(t.text3).group_color(t.text).max_lines(1).shrink().elide_middle());
+    let mut r = list_row(file_row_key(i, &change.file), t, size::FILE_ROW_H, sel, false)
+        .hover_fill(if sel == Sel::None { Color::TRANSPARENT } else { t.selected })
+        .hover_group_pointer()
         .role("button")
         .label(change.file.clone())
         .help(change.file.clone())
         .child(status_glyph(k, t, change.status))
-        .child(path_label(k, t, &change.file, current, viewed, true))
+        .child(label)
         .child(api_risk(k, t, file_symbols(s, i)))
         .child(counts(k, t, change.additions, change.deletions))
-        .on_press(move |s: &mut State, tx: &mut Tx| s.go_to_file(i, tx))
+        .on_press(move |s: &mut State, tx: &mut Tx| s.go_to_file(i, tx));
+    if children && sel == Sel::None {
+        r = r.child(symbols::guide_start(t, size::FILE_ROW_H));
+    }
+    r
 }
 
 /// After the path in the diff's file header while a symbol jump landed there: `:17 · Backoff::next`.

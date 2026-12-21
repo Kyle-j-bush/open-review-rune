@@ -144,9 +144,73 @@ pub fn done(s: &mut State) {
     s.show_activity(turn_three(Ending::Fixed));
 }
 
-/// The demo with Changes as an outline: each file's changed symbols under it.
+/// The demo with Changes as an outline: each file's changed symbols under it. Here the agent
+/// also removed `Backoff::reset`, so every kind of row shows: body, new signature, removal.
 pub fn demo_symbols(s: &mut State) {
     demo(s);
+    let removed = backoff_patch()
+        .replace("+1,24 @@", "+1,21 @@")
+        .replace("     pub fn reset(&mut self) {\n         self.attempt = 0;\n     }\n", "-    pub fn reset(&mut self) {\n-        self.attempt = 0;\n-    }\n");
+    let changes = s.changes.iter().map(|c| if c.file == "src/net/backoff.rs" { change(&c.file, c.status, removed.clone()) } else { c.clone() }).collect();
+    let key = DiffKey::Turns { session: "ses_demo1".into(), from: "msg_t3".into(), to: "msg_t3".into() };
+    s.show_changes(key, changes);
+    s.symbol_map = true;
+}
+
+/// A new 365-line Rust file with seven new types and functions, as an agent writes a probe.
+fn probe_patch() -> String {
+    let decls: &[(u32, &str)] = &[
+        (18, "pub struct Launch {"),
+        (36, "}"),
+        (37, "impl Launch {"),
+        (38, "    pub fn new(bin: &str) -> Launch {"),
+        (50, "    }"),
+        (51, "}"),
+        (52, ""),
+        (53, "pub struct Running {"),
+        (58, "}"),
+        (59, "impl Running {"),
+        (60, "    pub fn stop(self) {"),
+        (64, "    }"),
+        (65, "}"),
+        (66, ""),
+        (67, "pub fn start(launch: &Launch) -> Running {"),
+        (105, "}"),
+        (106, "pub fn read_receipt(path: &str) -> Option<String> {"),
+        (113, "}"),
+        (114, "pub fn launch(bin: &str) -> Running {"),
+        (365, "}"),
+    ];
+    let mut patch = String::from("--- /dev/null\n+++ b/crates/rune-bench/src/probe.rs\n@@ -0,0 +1,365 @@\n");
+    let mut inside = "";
+    for n in 1..=365u32 {
+        let line = match decls.iter().find(|d| d.0 == n) {
+            Some(&(_, code)) => {
+                inside = match code {
+                    c if c.starts_with("pub struct") || c.starts_with("impl") => "    ",
+                    c if c.starts_with("    pub fn") => "        ",
+                    c if c.starts_with("pub fn") => "    ",
+                    "    }" => "    ",
+                    _ => "",
+                };
+                code.to_owned()
+            }
+            None if n < 18 => format!("// Probe setup, line {n}."),
+            None if inside.is_empty() => String::new(),
+            None => format!("{inside}let step_{n} = {n};"),
+        };
+        patch.push('+');
+        patch.push_str(&line);
+        patch.push('\n');
+    }
+    patch
+}
+
+/// A new file with seven new symbols, the outline on: the case where `Added` would repeat.
+pub fn new_file(s: &mut State) {
+    demo(s);
+    let key = DiffKey::Turns { session: "ses_demo1".into(), from: "msg_t3".into(), to: "msg_t3".into() };
+    s.show_changes(key, vec![change("crates/rune-bench/src/probe.rs", Status::Added, probe_patch())]);
     s.symbol_map = true;
 }
 
@@ -169,4 +233,52 @@ pub fn demo_range(s: &mut State) {
 /// No OpenCode running.
 pub fn offline(s: &mut State) {
     s.conn = Conn::Down("OpenCode is not running".into());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::symbols::Delta;
+    use crate::viewed::Viewed;
+
+    fn outline(s: &State, file: usize) -> Vec<(u32, bool, &str, Delta)> {
+        s.symbols[file].iter().map(|c| (c.line, c.old_side, c.name.as_str(), c.delta)).collect()
+    }
+
+    #[test]
+    fn the_new_file_scene_has_the_owners_seven_symbols() {
+        let mut s = State::new(Viewed::in_memory());
+        new_file(&mut s);
+        assert_eq!((s.changes.len(), s.changes[0].additions), (1, 365));
+        let added = |line, name| (line, false, name, Delta::Added);
+        assert_eq!(
+            outline(&s, 0),
+            [
+                added(18, "Launch"),
+                added(38, "Launch::new"),
+                added(53, "Running"),
+                added(60, "Running::stop"),
+                added(67, "start"),
+                added(106, "read_receipt"),
+                added(114, "launch"),
+            ]
+        );
+    }
+
+    #[test]
+    fn the_symbols_scene_shows_a_body_change_a_new_signature_and_a_removal() {
+        let mut s = State::new(Viewed::in_memory());
+        demo_symbols(&mut s);
+        let backoff = s.changes.iter().position(|c| c.file == "src/net/backoff.rs").unwrap();
+        assert_eq!(
+            outline(&s, backoff),
+            [
+                (4, false, "Backoff", Delta::Body),
+                (12, false, "Backoff::new", Delta::Body),
+                (17, false, "Backoff::next", Delta::Signature),
+                (22, true, "Backoff::reset", Delta::Removed),
+            ]
+        );
+        assert!(s.symbol_map);
+    }
 }
