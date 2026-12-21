@@ -14,6 +14,7 @@ mod symbols;
 mod state;
 mod theme;
 mod ui;
+mod update;
 mod viewed;
 
 use rune::{App, AppSpec, KeyEvent, Tx, Waker};
@@ -31,6 +32,9 @@ fn is_capture() -> bool {
 }
 
 fn setup(s: &mut State, waker: Waker) {
+    if !is_capture() {
+        s.check_for_update(waker.clone());
+    }
     // Scenes are made-up data; everything else (including a live --snap) connects.
     if !has_arg(&["--scene"]) {
         s.connect(waker);
@@ -60,6 +64,10 @@ fn main() {
             ("failed", fixture::failed),
             ("done", fixture::done),
             ("offline", fixture::offline),
+            ("update", |s| {
+                fixture::offline(s);
+                s.update = Some(update::Update { version: semver::Version::new(1, 0, 0), skip_file: None });
+            }),
         ],
         setup: Some(setup),
         poll: Some(poll),
