@@ -22,7 +22,7 @@ The builds are unsigned. On macOS, right-click → **Open** the first time. On W
 - **Activity**: what the agent read, edited and ran, live.
 - **Changes**: every file with `+`/`−` counts. Press `v` to mark the file you're reading viewed; it folds away and the meter fills.
 - **Diff**: inline or side by side, with word-level highlights. Each change shows 3 lines around it; click a **Show N unchanged lines** bar to open that range, or **Show full file** in a file's header (`f` for the file you're on) to open them all. **Changes only** folds them again.
-- **Symbols** (`m`): Changes becomes an outline. Under each file are the functions and types it changed, in diff order, each with its line (`New 17`, or `Old 12` for removed code) and how it changed: Added, Removed, Signature changed or Body changed. A public symbol that was removed or re-signed gets an **API risk** tag; hover a changed signature to see before and after. Click a symbol (or Tab to it and press Return) to jump there: the line is marked in the diff and the file header says `:17 · Backoff::next`. It reads Rust, TypeScript/JavaScript, Python, Go, Swift and Kotlin straight from the patch, in microseconds per file, with no model.
+- **Symbols** (`m`): Changes becomes an outline. Under each file are the functions and types it changed, in diff order, one line each: line number, kind and name (`17 fn Backoff::next`). A body change says **Body** at the right; a new signature or a removal gets a second line (**Signature changed**, or **Removed** with its old line number in red). In a new file every symbol is new, so it just lists them. A public symbol that was removed or re-signed gets an **API risk** tag; hover a changed signature to see before and after. Click a symbol (or Tab to it and press Return) to jump there: the line is marked in the diff and the file header says `:17 · Backoff::next`. It reads Rust, TypeScript/JavaScript, Python, Go, Swift and Kotlin straight from the patch, in microseconds per file, with no model.
 
 ![Changes as a symbol outline, with the jumped-to line marked in the diff](docs/open-review-symbols.png)
 
@@ -53,7 +53,7 @@ Pick a turn, Shift-click for a range, or choose **All turns** or **Uncommitted**
 
 | Task | Command |
 | --- | --- |
-| Run with made-up data | `sh review.sh --scene demo` (also `symbols`, `range`, `failed`, `done`, `offline`) |
+| Run with made-up data | `sh review.sh --scene demo` (also `symbols`, `new-file`, `range`, `failed`, `done`, `offline`) |
 | Test | `cd app && cargo test` |
 | Test against your running OpenCode | `cd app && cargo test -- --ignored live` |
 | Package for this OS | `sh package.sh` → `dist/` |

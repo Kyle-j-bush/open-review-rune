@@ -55,6 +55,7 @@ fn main() {
         scenes: &[
             ("demo", fixture::demo),
             ("symbols", fixture::demo_symbols),
+            ("new-file", fixture::new_file),
             ("range", fixture::demo_range),
             ("failed", fixture::failed),
             ("done", fixture::done),
