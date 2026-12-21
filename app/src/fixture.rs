@@ -144,6 +144,22 @@ pub fn done(s: &mut State) {
     s.show_activity(turn_three(Ending::Fixed));
 }
 
+pub fn git(s: &mut State) {
+    demo(s);
+    s.toggle_pin();
+    s.sessions[0].busy = false;
+    let mut a = turn_three(Ending::Fixed);
+    let mut check = made_up(Kind::Run, "git diff -- config/retry.toml", "", Step::Done, a.start + 74_000.0, &[]);
+    check.command = "cd /work/acme-api && git diff -- config/retry.toml".into();
+    check.exit = Some(0);
+    check.output = format!("diff --git a/config/retry.toml b/config/retry.toml\n{}", config_patch());
+    a.end = check.end;
+    a.steps.push(check);
+    a.said = "I checked `config/retry.toml` with `git diff`.".into();
+    s.show_activity(a);
+    s.output_open = true;
+}
+
 /// The demo with Changes as an outline: each file's changed symbols under it. Here the agent
 /// also removed `Backoff::reset`, so every kind of row shows: body, new signature, removal.
 pub fn demo_symbols(s: &mut State) {

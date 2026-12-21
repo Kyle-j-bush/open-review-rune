@@ -159,6 +159,7 @@ pub struct State {
     pub source: Source,
     /// The fixed end of a Shift-extended range.
     pub anchor: usize,
+    pub turn_pinned: bool,
     pub changes: Vec<Change>,
     /// Each change's viewed mark, computed once per load.
     marks: Vec<String>,
@@ -221,6 +222,7 @@ impl State {
             turns_error: None,
             source: Source::Working,
             anchor: 0,
+            turn_pinned: false,
             changes: Vec::new(),
             marks: Vec::new(),
             symbols: Vec::new(),
@@ -544,6 +546,7 @@ impl State {
             return;
         }
         self.session = Some(id);
+        self.turn_pinned = false;
         self.full_files.clear();
         self.turns.clear();
         self.turns_for = None;
@@ -556,6 +559,7 @@ impl State {
     fn clear_session(&mut self) {
         self.picker = None;
         self.session = None;
+        self.turn_pinned = false;
         self.turns.clear();
         self.turns_for = None;
         self.turns_error = None;
@@ -571,9 +575,23 @@ impl State {
             self.pick_edit(None);
             return;
         }
+        self.turn_pinned = false;
         self.source = source;
         self.clear_changes();
         self.request_diff();
+    }
+
+    pub fn toggle_pin(&mut self) {
+        self.picker = None;
+        let Some(last) = self.turns.len().checked_sub(1) else { return };
+        if self.turn_pinned {
+            self.turn_pinned = false;
+            if self.source != Source::Turns(last, last) {
+                self.click_turn(last, false);
+            }
+        } else {
+            self.turn_pinned = self.source == Source::Turns(last, last);
+        }
     }
 
     /// Plain click picks one turn; Shift-click extends a turn range from its anchor.
@@ -996,14 +1014,17 @@ impl State {
         self.turns_for = Some(id.to_owned());
         let find = |id: &Option<String>| id.as_ref().and_then(|id| self.turns.iter().position(|t| &t.id == id));
         let latest = self.turns.len().checked_sub(1);
-        self.source = match (first_load || was_on_latest, latest, ends) {
+        self.source = match (first_load || (was_on_latest && !self.turn_pinned), latest, ends) {
             (true, Some(last), _) => Source::Turns(last, last),
             (true, None, _) => Source::Working,
             (false, _, Some((a, b))) => match (find(&a), find(&b), latest) {
                 (Some(a), Some(b), Some(last)) if grows && a < b => Source::Turns(a, last),
                 (Some(_), Some(b), Some(last)) if grows => Source::Turns(last, b),
                 (Some(a), Some(b), _) => Source::Turns(a, b),
-                _ => latest.map_or(Source::Working, |last| Source::Turns(last, last)),
+                _ => {
+                    self.turn_pinned = false;
+                    latest.map_or(Source::Working, |last| Source::Turns(last, last))
+                }
             },
             (false, _, None) => Source::Working,
         };
@@ -1381,6 +1402,25 @@ mod tests {
         s.apply_turns("ses_1", Ok(turns(3)));
         assert_eq!(s.source, Source::Turns(2, 2));
         assert_eq!(s.diff_key(), Some(DiffKey::Turns { session: "ses_1".into(), from: "msg_2".into(), to: "msg_2".into() }));
+    }
+
+    #[test]
+    fn pin_tracks_the_message_until_following_resumes() {
+        let mut s = with_session();
+        s.apply_turns("ses_1", Ok(turns(3)));
+        s.toggle_pin();
+        let mut moved = turns(4);
+        moved.remove(0);
+        s.apply_turns("ses_1", Ok(moved));
+        assert_eq!(s.source, Source::Turns(1, 1));
+        assert_eq!(s.act_key().unwrap().until.as_deref(), Some("msg_3"));
+        s.toggle_pin();
+        assert_eq!(s.source, Source::Turns(2, 2));
+        s.apply_turns("ses_1", Ok(turns(5)));
+        assert_eq!(s.source, Source::Turns(4, 4));
+        s.toggle_pin();
+        s.click_turn(1, false);
+        assert!(!s.turn_pinned);
     }
 
     #[test]

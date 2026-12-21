@@ -46,6 +46,8 @@ pub struct Step {
     /// Only completed edits with a recorded diff, including those delegated to a child.
     pub patches: Vec<Change>,
     pub child: Option<String>,
+    /// Original shell input, including directory changes and multi-line scripts.
+    pub command: String,
     /// A command's output (its end, when long).
     pub output: String,
     pub exit: Option<i64>,
@@ -337,7 +339,7 @@ fn step_from(tool: &Tool, root: &str) -> Step {
         }
     }
     let child = if kind == Kind::Agent { tool.child.clone() } else { None };
-    Step { kind, title, detail, status, start: tool.start, end: tool.end, files, patches, child, output, exit: tool.exit }
+    Step { kind, title, detail, status, start: tool.start, end: tool.end, files, patches, child, command: tool.command.clone(), output, exit: tool.exit }
 }
 
 /// Folds a step into the one before when both are finished reads (or searches).
@@ -389,6 +391,7 @@ fn build(msgs: &[Msg], from: &str, until: Option<&str>, root: &str) -> Activity 
                     files: Vec::new(),
                     patches: Vec::new(),
                     child: None,
+                    command: String::new(),
                     output: String::new(),
                     exit: None,
                 });
@@ -581,6 +584,7 @@ pub fn made_up(kind: Kind, title: &str, detail: &str, status: Status, start: f64
         files: files.iter().map(|f| (*f).to_owned()).collect(),
         patches: Vec::new(),
         child: None,
+        command: if kind == Kind::Run { title.to_owned() } else { String::new() },
         output: String::new(),
         exit: None,
     }
@@ -594,7 +598,7 @@ mod tests {
         {"id":"msg_u2","type":"user","time":{"created":9000},"text":"next turn"},
         {"id":"msg_i","type":"idle","time":{"created":8000},"outcome":"succeeded"},
         {"id":"msg_a2","type":"assistant","agent":"build","model":{"id":"opus"},"time":{"created":5000,"completed":7000},"content":[
-            {"type":"tool","name":"shell","state":{"status":"completed","input":{"command":"cd /r/app && cargo test retry"},"content":[{"type":"text","text":"1 failed"}],"metadata":{"exit":101}},"time":{"created":5000,"completed":6000}},
+            {"type":"tool","name":"shell","state":{"status":"completed","input":{"command":"cd /r/app && cargo test retry\ngit status"},"content":[{"type":"text","text":"1 failed"}],"metadata":{"exit":101}},"time":{"created":5000,"completed":6000}},
             {"type":"text","text":"Capped the delay.\n\nMore words."}
         ]},
         {"id":"msg_a1","type":"assistant","agent":"build","model":{"id":"opus"},"time":{"created":2000,"completed":4000},"content":[
@@ -621,6 +625,7 @@ mod tests {
         assert_eq!(a.steps[1].detail, "src/net/  ·  tests/");
         assert_eq!(a.steps[3].status, Status::Failed);
         assert_eq!(a.steps[3].detail, "exit 101");
+        assert_eq!(a.steps[3].command, "cd /r/app && cargo test retry\ngit status");
         assert_eq!(a.steps[3].output, "1 failed");
         assert_eq!((a.agent.as_str(), a.model.as_str()), ("build", "opus"));
         assert_eq!(a.said, "Capped the delay.");

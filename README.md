@@ -30,6 +30,10 @@ The builds are unsigned. On macOS, right-click → **Open** the first time. On W
 
 Pick a turn, Shift-click for a range, or choose **All turns** or **Uncommitted** (Git changes).
 
+**Pin turn** keeps the newest turn in view as it updates and stays there when another turn starts. **Follow latest** jumps back to the newest turn. Choosing another turn or session clears the pin.
+
+Click a command in **Activity** to see the full, selectable shell input and recent output. Press `o` to toggle the panel. Git patches use syntax highlighting.
+
 Drag the divider between Activity and Changes to resize them vertically, or the divider beside the diff to resize the whole left column. Open Review remembers the column width between launches.
 
 | Click an edit to see just its files | Ranges and light theme |

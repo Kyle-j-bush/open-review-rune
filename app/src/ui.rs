@@ -3,6 +3,7 @@
 
 use rune::{Align, Color, Cursor, Cx, Cycle, El, GrowthSpec, Icon, Key, Orientation, Phase as DragPhase, ScrollSpec, Side, Tx, col, el, icon, row, text};
 use rune_kit::diff::{DiffMode, DiffRowKind, DiffRowMeta, DiffView, Expand, FoldRow};
+use rune_kit::syntax::{Highlighter, SyntaxTheme};
 use rune_kit::{Kit, SegmentedControl};
 use rune_theme_opencode::icons as ic;
 
@@ -664,8 +665,18 @@ fn breadcrumb(s: &State, k: &Kit, t: &Tokens, inset: f32) -> El {
     crumb = crumb
         .child(menu(Picker::Project, folder_name(&session.directory), "Switch project"))
         .child(menu(Picker::Session, &session.title, "Switch session"))
-        .child(menu(Picker::Turn, &source_title(s), "Choose turn  t"))
-        .child(spacer());
+        .child(menu(Picker::Turn, &source_title(s), "Choose turn  t"));
+    if s.turn_pinned || matches!(s.source, Source::Turns(a, b) if a == b && b + 1 == s.turns.len()) {
+        let (title, help) = if s.turn_pinned {
+            ("Follow latest", "Turn pinned. Jump to the newest turn and follow new turns")
+        } else {
+            ("Pin turn", "Stay on this turn when a new one starts")
+        };
+        crumb = crumb.child(button(k, t, "pin-turn", title).no_window_drag().help(help)
+            .fill(if s.turn_pinned { t.selected } else { t.raised })
+            .on_press(State::toggle_pin));
+    }
+    crumb = crumb.child(spacer());
     if let Source::Turns(_, cursor) = s.source && s.turns.len() > 1 {
         let nav = |key: &str, title: &str, tip: &str, newer: bool, disabled: bool| {
             let mut control = row().key(key.to_owned()).role("button").focusable(true).no_window_drag()
@@ -787,7 +798,12 @@ fn step_row(s: &State, k: &Kit, t: &Tokens, a: &Activity, i: usize, step: &Step,
         .items_center()
         .child(glyph)
         .child(if last { el() } else { el().w(1.0).grow(1.0).fill(t.text3).opacity(0.4) });
-    let mut words = col().grow(1.0).shrink().child(text(step.title.clone()).font(k.ty.ui_medium).color(ink).max_lines(1));
+    let title = if step.kind == Kind::Run {
+        code(k, &step.title, "bash", ink)
+    } else {
+        text(step.title.clone()).font(k.ty.ui_medium).color(ink)
+    };
+    let mut words = col().grow(1.0).shrink().child(title.max_lines(1));
     if !step.detail.is_empty() {
         words = words.child(text(step.detail.clone()).font(k.ty.small).color(t.text3).max_lines(1).elide_middle());
     }
@@ -816,7 +832,7 @@ fn step_row(s: &State, k: &Kit, t: &Tokens, a: &Activity, i: usize, step: &Step,
         return row_el; // A held timeline, about to be replaced: nothing to pick.
     }
     match step.kind {
-        Kind::Run => row_el.role("button").label(format!("Select command: {}", step.title)).on_press(move |s: &mut State| s.pick_run(i)),
+        Kind::Run => row_el.role("button").focusable(true).label(format!("Select command: {}", step.title)).on_press(move |s: &mut State| s.pick_run(i)),
         _ if !step.patches.is_empty() => row_el.role("button").focusable(true)
             .label(format!("Show saved edits: {}", step.title))
             .on_press(move |s: &mut State| s.pick_edit(Some(i))),
@@ -1128,6 +1144,15 @@ fn diff_pane(s: &State, k: &Kit, t: &Tokens) -> El {
 
 /// The agent's latest words, one line; hover for the rest.
 fn said_row(k: &Kit, t: &Tokens, said: &str) -> El {
+    let mut message = text(said.to_owned()).font(k.ty.ui).color(t.text2).max_lines(1).grow(1.0).shrink();
+    let mut ticks = said.match_indices('`').map(|(i, _)| i);
+    let mut delimiters = Vec::new();
+    while let (Some(start), Some(end)) = (ticks.next(), ticks.next()) {
+        if end > start + 1 && !said[start..end].contains('\n') {
+            message = message.span_family(start + 1..end, rune::SpanFamily::Mono);
+            delimiters.extend([start..start + 1, end..end + 1]);
+        }
+    }
     row()
         .key("said")
         .w_full()
@@ -1139,7 +1164,7 @@ fn said_row(k: &Kit, t: &Tokens, said: &str) -> El {
         .help(said.to_owned())
         .child(icon(&ic::SPEECH_BUBBLE, 14.0).color(t.text3))
         .child(text("Agent").font(k.ty.small_medium).color(t.text3))
-        .child(text(said.to_owned()).font(k.ty.ui).color(t.text2).max_lines(1).grow(1.0).shrink())
+        .child(message.conceal(delimiters))
 }
 
 /// The last `max` lines of `text`.
@@ -1154,6 +1179,11 @@ fn last_lines(text: &str, max: usize) -> &str {
         }
     }
     text
+}
+
+fn code(k: &Kit, source: &str, lang: &str, ink: Color) -> El {
+    let highlights = Highlighter::builtin().highlight(Some(lang), source);
+    text(source.to_owned()).font(k.ty.mono).color(ink).spans(SyntaxTheme::from_kit(k).spans(&highlights, 0))
 }
 
 /// The picked command (or the latest): status, command, exit and time; its output opens below (`o`).
@@ -1176,6 +1206,7 @@ fn output_strip(s: &State, k: &Kit, t: &Tokens) -> Option<El> {
         None => took,
     };
     let open = s.output_open;
+    let git = step.title.split_whitespace().next() == Some("git");
     let bar = row()
         .key("output-bar")
         .role("button")
@@ -1190,7 +1221,8 @@ fn output_strip(s: &State, k: &Kit, t: &Tokens) -> Option<El> {
         .border_sides([1.0, 0.0, 0.0, 0.0], t.border)
         .hover_fill(t.hover)
         .child(glyph)
-        .child(text(step.title.clone()).font(k.ty.mono).color(t.text).max_lines(1).grow(1.0).shrink())
+        .child(text(if git { "Git" } else { "Shell" }).font(k.ty.small_medium).color(t.text2))
+        .child(if open { spacer() } else { code(k, &step.title, "bash", t.text).max_lines(1).grow(1.0).shrink() })
         .child(tabular(text(facts).font(k.ty.mono).color(t.text3)))
         .child(text("Output").font(k.ty.small_medium).color(t.text2))
         .child(icon(&ic::CHEVRON_DOWN, 12.0).color(t.text2).icon_rotation(if open { 0.0 } else { std::f32::consts::PI }))
@@ -1198,16 +1230,25 @@ fn output_strip(s: &State, k: &Kit, t: &Tokens) -> Option<El> {
     let mut strip = col().key("output").w_full().fill(t.nav).child(bar);
     if open {
         let shown = last_lines(&step.output, 400).trim_end();
-        let body = if shown.trim().is_empty() { "No output yet" } else { shown };
+        let body = if shown.trim().is_empty() {
+            text(if step.end.is_some() { "No output" } else { "No output yet" }).font(k.ty.mono).color(t.text3)
+        } else if git && shown.lines().any(|line| line.starts_with("diff --git ")) {
+            code(k, shown, "diff", t.text2)
+        } else {
+            text(shown.to_owned()).font(k.ty.mono).color(t.text2)
+        };
+        strip = strip.child(col().key(format!("command-{i}")).w_full().max_h(88.0).px(12.0).py(6.0)
+            .fill(t.raised).scroll(ScrollSpec { stick_bottom: false })
+            .child(code(k, &step.command, "bash", t.text).wrap().selectable(true)));
         strip = strip.child(
             col()
                 .key(format!("output-text-{i}"))
                 .w_full()
-                .h(220.0)
+                .h(180.0)
                 .px(12.0)
                 .py(8.0)
                 .scroll(ScrollSpec { stick_bottom: true })
-                .child(text(body.to_owned()).font(k.ty.mono).color(t.text2).wrap().selectable(true)),
+                .child(body.wrap().selectable(true)),
         );
     }
     Some(strip)
