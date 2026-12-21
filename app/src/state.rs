@@ -651,6 +651,8 @@ impl State {
             Source::Working => None,
         };
         let was_on_latest = matches!(self.source, Source::Turns(a, b) if a == b && b + 1 == self.turns.len());
+        // A range that reaches the newest turn (like "all turns") grows to take in new ones.
+        let grows = matches!(self.source, Source::Turns(a, b) if a != b && a.max(b) + 1 == self.turns.len());
         self.turns = turns;
         self.turns_for = Some(id.to_owned());
         let find = |id: &Option<String>| id.as_ref().and_then(|id| self.turns.iter().position(|t| &t.id == id));
@@ -658,8 +660,10 @@ impl State {
         self.source = match (first_load || was_on_latest, latest, ends) {
             (true, Some(last), _) => Source::Turns(last, last),
             (true, None, _) => Source::Working,
-            (false, _, Some((a, b))) => match (find(&a), find(&b)) {
-                (Some(a), Some(b)) => Source::Turns(a, b),
+            (false, _, Some((a, b))) => match (find(&a), find(&b), latest) {
+                (Some(a), Some(b), Some(last)) if grows && a < b => Source::Turns(a, last),
+                (Some(_), Some(b), Some(last)) if grows => Source::Turns(last, b),
+                (Some(a), Some(b), _) => Source::Turns(a, b),
                 _ => latest.map_or(Source::Working, |last| Source::Turns(last, last)),
             },
             (false, _, None) => Source::Working,
@@ -669,7 +673,10 @@ impl State {
         }
         let after = self.diff_key();
         if first_load || after != before {
-            self.clear_changes();
+            // A grown range keeps showing its files (and scroll) until the bigger diff arrives.
+            if !grows || first_load {
+                self.clear_changes();
+            }
             self.request_diff();
         }
     }
@@ -943,6 +950,33 @@ mod tests {
         s.apply_turns("ses_1", Ok(turns(4)));
         assert_eq!(s.source, Source::Turns(3, 3), "was on the latest, so it follows");
         assert!(s.changes.is_empty() && s.changes_for.is_none(), "the old turn's files are gone");
+    }
+
+    #[test]
+    fn all_turns_takes_in_new_turns_and_keeps_its_files_meanwhile() {
+        let mut s = with_session();
+        s.apply_turns("ses_1", Ok(turns(3)));
+        s.select_all_turns();
+        let key = s.diff_key().unwrap();
+        s.show_changes(key, vec![change("a.rs")]);
+        s.apply_turns("ses_1", Ok(turns(4)));
+        assert_eq!(s.source, Source::Turns(0, 3));
+        assert_eq!(s.diff_key(), Some(DiffKey::Turns { session: "ses_1".into(), from: "msg_0".into(), to: "msg_3".into() }));
+        assert_eq!(s.changes, [change("a.rs")], "the old files stay until the new diff loads");
+    }
+
+    #[test]
+    fn a_range_ending_at_the_latest_turn_grows_from_either_end() {
+        let mut s = with_session();
+        s.apply_turns("ses_1", Ok(turns(5)));
+        s.click_turn(4, false);
+        s.click_turn(2, true); // anchor on the latest, extended down
+        s.apply_turns("ses_1", Ok(turns(6)));
+        assert_eq!(s.source, Source::Turns(5, 2));
+        s.click_turn(1, false);
+        s.click_turn(3, true); // ends before the latest: stays put
+        s.apply_turns("ses_1", Ok(turns(7)));
+        assert_eq!(s.source, Source::Turns(1, 3));
     }
 
     #[test]
