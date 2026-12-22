@@ -1169,6 +1169,7 @@ mod tests {
     #[test]
     fn local_reference_previews_without_moving_the_diff() {
         let mut rt = opened(crate::fixture::linked, View::Both);
+        rt.set_viewport((960.0, 560.0), 1.0);
         let send = at(&rt, "client.rs", "Client::send_with_retry");
         let map = Rc::make_mut(rt.state.map.map.as_mut().expect("a map"));
         let i = map.about(send).used_by.len();
@@ -1181,10 +1182,15 @@ mod tests {
         settle(&mut rt);
         let before = rt.state.current_line();
         let key = format!("map-ref-Used by-{i}");
-        click(&mut rt, &key);
+        let body = format!("map-details-{}-{}", send.0, send.1);
+        let (x, y) = rt.find(&body).expect("details scroll area");
+        let (_, row_y) = rt.find(&key).expect("local reference");
+        // The columns stack at this width. Scroll the reference into the visible clip.
+        rt.wheel(x, y, y - row_y);
+        rt.click(&key);
         assert_eq!(rt.state.map.preview.as_ref(), Some(&key));
         assert_eq!(rt.state.current_line(), before);
-        click(&mut rt, &key);
+        rt.click(&key);
         assert!(rt.state.map.preview.is_none());
     }
 
