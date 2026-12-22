@@ -675,7 +675,7 @@ mod tests {
     fn opened(scene: fn(&mut State), view: View) -> rune::Runtime<State> {
         let mut s = State::new(crate::viewed::Viewed::in_memory());
         scene(&mut s);
-        let mut rt = rune::Runtime::new(s, crate::ui::view, (1360.0, 860.0), rune::Env { system_dark: true, scale: 1.0 });
+        let mut rt = rune::Runtime::new(s, crate::ui::view, (1360.0, 860.0), rune::Env { system_dark: false, scale: 1.0 });
         settle(&mut rt);
         rt.state.show(view, &mut Tx::default());
         let (changes, symbols) = (rt.state.changes.clone(), rt.state.symbols.clone());

@@ -46,9 +46,8 @@ const KEYS: &[(&str, &str)] = &[
 ];
 
 pub fn view(s: &State, cx: &mut Cx<State>) -> El {
-    let dark = cx.system_dark();
-    let k = theme::kit(dark);
-    let t = theme::tokens(dark);
+    let k = theme::kit();
+    let t = theme::tokens();
     let mut root = col().w_full().h_full().fill(t.diff);
     if s.sessions.is_empty() && !matches!(s.conn, Conn::Live(_) | Conn::Demo) {
         root = root.child(not_connected(s, &k, &t));
@@ -1540,7 +1539,7 @@ mod tests {
         s.show_changes(s.diff_key().expect("the demo has a turn"), changes);
         s.show_activity(timeline(steps));
         s.symbol_map = outline;
-        let mut rt = rune::Runtime::new(s, view, (1360.0, 860.0), rune::Env { system_dark: true, scale: 1.0 });
+        let mut rt = rune::Runtime::new(s, view, (1360.0, 860.0), rune::Env { system_dark: false, scale: 1.0 });
         settle(&mut rt);
         rt
     }

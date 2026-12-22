@@ -44,9 +44,9 @@ Click a command to see its full, selectable shell input and recent output. Press
 
 Drag the divider between Activity and Changes to resize them vertically, or the divider beside the diff to resize the whole left column. Open Review remembers the column width between launches.
 
-| Click an edit to see just its files | Ranges and light theme |
+| Click an edit to see just its files | A range of turns |
 | --- | --- |
-| [![One edit selected](docs/open-review-edit.png)](docs/open-review-edit.png) | [![Two turns, light theme](docs/open-review-range.png)](docs/open-review-range.png) |
+| [![One edit selected](docs/open-review-edit.png)](docs/open-review-edit.png) | [![Two turns selected](docs/open-review-range.png)](docs/open-review-range.png) |
 
 **All changes** or `Esc` goes back to the full turn. If a turn's snapshot is empty (for example, the session edited files outside its folder), Open Review shows **Saved edits**: the patches recorded for each edit, including subagents'. Edits made by shell commands can be missing there.
 
