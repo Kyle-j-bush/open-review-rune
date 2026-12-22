@@ -218,7 +218,7 @@ pub struct State {
     /// The full key list is open.
     pub keys_open: bool,
     pub picker: Option<Picker>,
-    pub sidebar: crate::ui::sidebar::Sidebar,
+    pub sidebar_hidden: bool,
     pub activity_share: f32,
     list_width: f32,
     list_width_preview: Option<f32>,
@@ -275,7 +275,7 @@ impl State {
             viewed,
             keys_open: false,
             picker: None,
-            sidebar: Default::default(),
+            sidebar_hidden: false,
             activity_share: 0.58,
             list_width: size::LIST_W,
             list_width_preview: None,
@@ -596,9 +596,6 @@ impl State {
 
     pub fn select_session(&mut self, id: String) {
         self.picker = None;
-        if let Some(session) = self.sessions.iter().find(|session| session.id == id) {
-            self.sidebar.expand(&session.directory);
-        }
         if self.session.as_deref() == Some(id.as_str()) {
             return;
         }
@@ -791,7 +788,8 @@ impl State {
     /// to, if any. Only for places you go yourself: scrolling and live refreshes leave the Map
     /// where it is.
     fn show_on_map(&mut self, file: usize, symbol: Option<crate::map::At>, tx: &mut Tx) {
-        if self.view() != View::Both {
+        // The API review stays put: you're working down it.
+        if self.view() != View::Both || self.map.is_api() {
             return;
         }
         self.map.set_pick(symbol, tx);
@@ -819,8 +817,12 @@ impl State {
         // Going anywhere from the Map alone leaves it: it's for finding a place, the diff is for
         // reading it. Beside the diff it stays.
         let map_only = self.view() == View::Map;
-        self.map.open &= !map_only;
-        if self.preview.take().is_some() | map_only {
+        let was_preview = self.preview.take().is_some();
+        if map_only {
+            self.show(View::Diff, tx);
+            self.map.back = true;
+        }
+        if was_preview || map_only {
             // Rune can only reveal virtual rows once the diff is visible again.
             tx.after_presented(move |s: &mut State, _, tx| {
                 if s.diff_shown() && s.target.is_some_and(|t| t.file == file && t.line == line) {
@@ -893,18 +895,29 @@ impl State {
         self.preview.is_none() && self.view() != View::Map
     }
 
+    fn request_map(&mut self) {
+        let root = self.selected().filter(|s| s.workspace.is_none() && self.endpoint().is_some())
+            .map(|s| PathBuf::from(self.working_repo().unwrap_or(&s.directory)));
+        self.map.request(&self.changes, &self.symbols, root);
+    }
+
     /// Switches the review area (the toolbar, `m`, `\`). Links are read each time the Map opens.
     pub fn show(&mut self, view: View, tx: &mut Tx) {
         self.jump = None;
+        self.map.back = false;
         let was = self.view();
         self.map.open = view != View::Diff && !self.changes.is_empty();
+        if view == View::Diff {
+            self.sidebar_hidden = false;
+            self.preview = None;
+        }
         if self.map.open {
             self.map.beside = view == View::Both;
             if view == View::Map {
                 self.preview = None;
             }
             if was == View::Diff {
-                self.map.request(&self.changes, &self.symbols);
+                self.request_map();
             }
             // Its canvas is a different size now.
             if was != view {
@@ -926,14 +939,44 @@ impl State {
 
     /// The panes around the Map changed size: fit its cards to the new room once it's laid out.
     pub fn resized(&mut self, tx: &mut Tx) {
-        if self.view() == View::Both {
+        if self.view() != View::Diff {
             tx.after_presented(|s: &mut State, _, tx| s.fit_map(tx));
         }
     }
 
     pub fn toggle_sidebar(&mut self, tx: &mut Tx) {
-        self.sidebar.hidden = !self.sidebar.hidden;
+        self.sidebar_hidden = !self.sidebar_hidden;
         self.resized(tx);
+    }
+
+    /// Opens a file picked on the Map's overview or folder list: its links when it has any to
+    /// draw, and the diff beside them. A file with no symbols can only open in the diff.
+    pub fn open_from_map(&mut self, path: &str, tx: &mut Tx) {
+        let Some(file) = self.changes.iter().rposition(|c| c.file == path) else { return };
+        let drawn = self.map.has_card(path);
+        if drawn {
+            self.map.set_focus(Some(path.to_owned()), tx);
+        }
+        if !drawn || self.view() == View::Both {
+            self.go_to_file(file, tx);
+        }
+    }
+
+    /// Switches what the Map shows (the tabs above it).
+    pub fn show_page(&mut self, page: crate::ui::map::Page, tx: &mut Tx) {
+        self.map.set_page(page, tx);
+        self.fit_map(tx);
+    }
+
+    /// `⇧ A`: the API review, opening the Map the way you last had it.
+    fn show_api(&mut self, tx: &mut Tx) {
+        self.show(if self.map.beside { View::Both } else { View::Map }, tx);
+        self.show_page(crate::ui::map::Page::Api, tx);
+    }
+
+    /// Back to the Map as you left it, after a jump from it opened the diff.
+    pub fn back_to_map(&mut self, tx: &mut Tx) {
+        self.show(View::Map, tx);
     }
 
     fn fit_map(&mut self, tx: &mut Tx) {
@@ -1337,7 +1380,7 @@ impl State {
         self.marks = loaded.marks[range.clone()].to_vec();
         self.symbols = loaded.symbols[range].to_vec();
         if self.map.open {
-            self.map.request(&self.changes, &self.symbols);
+            self.request_map();
         }
         self.fold_loaded_files();
         // A live refresh keeps you on the file you were reading.
@@ -1365,6 +1408,7 @@ impl State {
             Key::Escape if self.view() != View::Diff && self.map.pick.is_some() => self.close_details(tx),
             Key::Escape if self.map.open && self.map.focus.is_some() => self.map.set_focus(None, tx),
             Key::Escape if self.view() != View::Diff => self.show(View::Diff, tx),
+            Key::Escape if self.map.back => self.back_to_map(tx),
             Key::Escape if self.edit_pick.is_some() => self.pick_edit(None),
             Key::Text(t) => match t.as_str() {
                 "j" | "k" if self.preview.is_some() => self.step_result(t == "j"),
@@ -1381,6 +1425,7 @@ impl State {
                 "s" => self.set_split(self.diff.mode() != DiffMode::Split),
                 "m" => self.toggle_map(tx),
                 "\\" => self.show(if self.view() == View::Both { View::Map } else { View::Both }, tx),
+                "A" if !self.changes.is_empty() => self.show_api(tx),
                 "M" => self.symbol_map = !self.symbol_map,
                 "f" => self.toggle_context(self.current_file(), tx),
                 "u" if self.working_available() => self.select_source(Source::Working),
@@ -1389,10 +1434,9 @@ impl State {
                 "o" => self.toggle_output(),
                 "t" if self.session.is_some() => self.picker = (self.picker != Some(Picker::Turn)).then_some(Picker::Turn),
                 "b" => self.toggle_sidebar(tx),
-                "d" => self.sidebar.compact = !self.sidebar.compact,
-                "-" => self.activity_share = (self.activity_share - 0.1).max(0.0),
-                "=" => self.activity_share = (self.activity_share + 0.1).min(1.0),
-                "," | "." => {
+                "-" if !self.sidebar_hidden => self.activity_share = (self.activity_share - 0.1).max(0.0),
+                "=" if !self.sidebar_hidden => self.activity_share = (self.activity_share + 0.1).min(1.0),
+                "," | "." if !self.sidebar_hidden => {
                     let wider = t == ".";
                     tx.read_layout("work", move |s: &mut State, rect, tx| {
                         if let Some([_, _, width, _]) = rect {
@@ -1439,7 +1483,7 @@ fn prepare_history(session: &str, activity: Activity) -> (Activity, Loaded) {
     (activity, prepare(session, patches))
 }
 
-fn git_root(path: &std::path::Path) -> Option<&std::path::Path> {
+pub(crate) fn git_root(path: &std::path::Path) -> Option<&std::path::Path> {
     path.ancestors().find(|dir| dir.join(".git").exists())
 }
 
@@ -1531,7 +1575,6 @@ mod tests {
         s.set_list_width(2000.0, 1360.0);
         assert_eq!(s.list_width(1360.0), 868.0);
         assert_eq!(s.list_width(960.0), 468.0);
-        assert_eq!(s.list_width(960.0 - size::NAV_W - 1.0), 240.0);
         s.set_list_width(500.0, 960.0);
         assert_eq!(s.list_width(1360.0), 868.0, "pushing against the limit preserves the preferred width");
     }
