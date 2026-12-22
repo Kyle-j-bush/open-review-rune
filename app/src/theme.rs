@@ -151,6 +151,11 @@ pub mod size {
     pub const LIST_W: f32 = 300.0;
     pub const LIST_MIN_W: f32 = 240.0;
     pub const DIFF_MIN_W: f32 = 480.0;
+    pub const MAP_MIN_W: f32 = 320.0;
+    /// Room for every column of the Map's file list.
+    pub const LIST_WIDE_W: f32 = 560.0;
+    /// Each of the Map and the diff, when they stack.
+    pub const STACK_MIN_H: f32 = 160.0;
     pub const TITLEBAR_H: f32 = 28.0;
     pub const HEADER_H: f32 = 72.0;
     pub const HANDLE: f32 = 12.0;

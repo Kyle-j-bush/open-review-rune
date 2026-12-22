@@ -252,6 +252,174 @@ pub fn demo_range(s: &mut State) {
     s.show_activity(both);
 }
 
+/// The demo as a finished change whose files use each other, for the Map (press `m`).
+pub fn linked(s: &mut State) {
+    done(s);
+    let changes = vec![
+        change("config/retry.toml", Status::Modified, r##"--- a/config/retry.toml
++++ b/config/retry.toml
+@@ -1,3 +1,4 @@
+ [retry]
+-attempts = 3
++attempts = 5
++jitter = 0.2
+ base_ms = 100
+"##.into()),
+        change("docs/retry.md", Status::Added, r##"--- /dev/null
++++ b/docs/retry.md
+@@ -0,0 +1,3 @@
++# Retry backoff
++
++Waits double up to `max_ms`, then spread by `jitter`.
+"##.into()),
+        change("src/api/orders.rs", Status::Modified, r##"--- a/src/api/orders.rs
++++ b/src/api/orders.rs
+@@ -1,12 +1,12 @@
+ use crate::net::client::Client;
+ 
+ pub async fn create_order(client: &Client, order: Order) -> Result<Receipt, ApiError> {
+     order.validate()?;
+-    let reply = client.send_once(order.request()).await?;
++    let reply = client.send_with_retry(order.request(), Retry::Safe).await?;
+     Receipt::read(reply)
+ }
+ 
+ pub async fn cancel_order(client: &Client, id: OrderId) -> Result<(), ApiError> {
+-    client.send_once(id.cancel_request()).await?;
++    client.send_with_retry(id.cancel_request(), Retry::Never).await?;
+     Ok(())
+ }
+"##.into()),
+        change("src/api/webhooks.rs", Status::Modified, r##"--- a/src/api/webhooks.rs
++++ b/src/api/webhooks.rs
+@@ -1,8 +1,6 @@
+ use crate::net::client::Client;
+ 
+ pub async fn deliver(client: &Client, hook: &Webhook) -> Result<(), ApiError> {
+-    while client.send_once(hook.request()).await.is_err() {
+-        sleep_fixed(250).await;
+-    }
++    client.send_with_retry(hook.request(), Retry::Safe).await?;
+     Ok(())
+ }
+"##.into()),
+        change("src/net/backoff.rs", Status::Modified, r##"--- a/src/net/backoff.rs
++++ b/src/net/backoff.rs
+@@ -1,19 +1,36 @@
+ use std::time::Duration;
+ 
+ pub struct Backoff {
+     base: Duration,
+     max: Duration,
+     attempt: u32,
++    jitter: f32,
+ }
+ 
+ impl Backoff {
+-    pub fn wait_time(&mut self) -> Duration {
+-        let wait = self.base * 2u32.pow(self.attempt);
++    pub fn wait_time(&mut self, roll: f32) -> Duration {
++        let wait = self.base.saturating_mul(2u32.saturating_pow(self.attempt));
+         self.attempt += 1;
+-        wait.min(self.max)
++        spread(wait, self.jitter, roll).min(self.max)
+     }
+ 
+     pub fn reset(&mut self) {
+         self.attempt = 0;
+     }
+ }
++
++/// Moves `wait` up or down by up to `jitter` of itself.
++fn spread(wait: Duration, jitter: f32, roll: f32) -> Duration {
++    wait.mul_f32(1.0 + jitter * (roll * 2.0 - 1.0))
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn doubles() { assert!(true); }
++
++    #[test]
++    fn stays_under_the_cap() { assert!(true); }
++}
+"##.into()),
+        change("src/net/budget.rs", Status::Added, r##"--- /dev/null
++++ b/src/net/budget.rs
+@@ -0,0 +1,12 @@
++/// Stops retries from piling up when the server is down.
++pub struct RetryBudget {
++    left: u32,
++}
++
++impl RetryBudget {
++    pub fn try_spend(&mut self) -> bool {
++        if self.left == 0 { return false }
++        self.left -= 1;
++        true
++    }
++}
+"##.into()),
+        change("src/net/client.rs", Status::Modified, r##"--- a/src/net/client.rs
++++ b/src/net/client.rs
+@@ -1,11 +1,22 @@
+ use super::backoff::Backoff;
++use super::budget::RetryBudget;
+ 
+ pub struct Client {
+     http: Http,
++    budget: RetryBudget,
+ }
+ 
++#[derive(Clone, Copy)]
++pub enum Retry { Safe, Never }
++
+ impl Client {
+-    pub async fn send_once(&self, request: Request) -> Result<Reply, NetError> {
+-        self.http.call(request).await
+-    }
++    pub async fn send_with_retry(&mut self, request: Request, retry: Retry) -> Result<Reply, NetError> {
++        let mut backoff = Backoff::default();
++        loop {
++            match self.http.call(&request).await {
++                Err(e) if e.is_temporary() && self.budget.try_spend() => pause(backoff.wait_time(roll())).await,
++                done => return done,
++            }
++        }
++    }
+ }
+"##.into()),
+        change("src/net/legacy.rs", Status::Deleted, r##"--- a/src/net/legacy.rs
++++ /dev/null
+@@ -1,3 +0,0 @@
+-pub async fn sleep_fixed(ms: u64) {
+-    timer(Duration::from_millis(ms)).await
+-}
+"##.into()),
+    ];
+    show(s, changes);
+}
+
+/// A change too big for one canvas: 60 files in ten folders, for the Map's list.
+pub fn linked_large(s: &mut State) {
+    done(s);
+    let changes = (0..60).map(|i| {
+        let calls = if i % 3 == 0 { format!("load_{}(id)", (i + 7) % 60) } else { "id".to_owned() };
+        let path = format!("src/service_{:02}/handler_{i:02}.rs", i / 6);
+        let patch = format!("--- a/{path}\n+++ b/{path}\n@@ -1,3 +1,4 @@\n-pub fn load_{i}(id: u32) -> u32 {{\n-    id\n+pub fn load_{i}(id: u64) -> u64 {{\n+    let id = {calls};\n+    id + {i}\n }}\n");
+        change(&path, Status::Modified, patch)
+    }).collect();
+    show(s, changes);
+}
+
+fn show(s: &mut State, changes: Vec<Change>) {
+    if let Some(key) = s.diff_key() {
+        s.show_changes(key, changes);
+    }
+}
+
 /// No OpenCode running.
 pub fn offline(s: &mut State) {
     s.conn = Conn::Down("OpenCode is not running".into());

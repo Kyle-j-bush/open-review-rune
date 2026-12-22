@@ -22,9 +22,13 @@ The builds are unsigned. On macOS, right-click → **Open** the first time. On W
 
 - **Sessions** grouped by project, hidden at first (`b` or the sidebar button shows them). Same order as OpenCode; click a project to fold it. The newest session opens on its own.
 - **Activity**: what the agent read, edited and ran, live.
-- **Changes**: the bar under each file’s `+`/`−` counts shows how many lines changed relative to the largest edit. Press `v` to mark the file you're reading viewed; it folds away and the meter fills.
+- **Changes**: the bar under each file’s `+`/`−` counts shows how many lines changed relative to the largest edit. Press `v` to mark the file you're reading viewed; it dims and folds away. The total beside the title says how many files changed; hover it to see how many you've viewed.
 - **Diff**: inline or side by side, with word-level highlights. Each change shows 3 lines around it; click a **Show N unchanged lines** bar to open that range, or **Show full file** in a file's header (`f` for the file you're on) to open them all. **Changes only** folds them again.
-- **Symbols** (`m`): Changes becomes an outline. Under each file are the functions and types it changed, in diff order, one line each: line number, kind and name (`17 fn Backoff::next`). A body change says **Body** at the right; a new signature or a removal gets a second line (**Signature changed**, or **Removed** with its old line number in red). In a new file every symbol is new, so it just lists them. A public symbol that was removed or re-signed gets an **API risk** tag; hover a changed signature to see before and after. Click a symbol (or Tab to it and press Return) to jump there: the line is marked in the diff and the file header says `:17 · Backoff::next`. It reads Rust, TypeScript/JavaScript, Python, Go, Swift and Kotlin straight from the patch, in microseconds per file, with no model.
+- **Map** (`m`, or **Diff | Map | Both** above the diff): shows which changed functions and types use each other, across files. Green lines are new uses, dashed red ones were dropped, grey ones were there before. Click a symbol to open its line in the diff. Above 12 files it starts as a list; pick a file to see what it links to. Press `\` (**Both**) to keep the diff open beside it: pick a function on the Map and the diff goes there, or move through the diff and the Map shows where you are. Drag the line between them to resize. Links are matched by name inside the changed files, so callers in files that didn't change aren't shown.
+
+![The Map beside the diff: a dropped method selected on the Map, its old line marked in the diff](docs/open-review-both.png)
+
+- **Symbols** (`⇧ M`, or `</>` in the Changes header): Changes becomes an outline. Under each file are the functions and types it changed, in diff order, one line each: line number, kind and name (`17 fn Backoff::next`). A body change says **Body** at the right; a new signature or a removal gets a second line (**Signature changed**, or **Removed** with its old line number in red). In a new file every symbol is new, so it just lists them. A public symbol that was removed or re-signed gets an **API risk** tag; hover a changed signature to see before and after. Click a symbol (or Tab to it and press Return) to jump there: the line is marked in the diff and the file header says `:17 · Backoff::next`. It reads Rust, TypeScript/JavaScript, Python, Go, Swift and Kotlin straight from the patch, in microseconds per file, with no model.
 
 ![Changes as a symbol outline, with the jumped-to line marked in the diff](docs/open-review-symbols.png)
 
@@ -54,7 +58,9 @@ Drag the divider between Activity and Changes to resize them vertically, or the 
 | `v` | Mark viewed, jump to the next unviewed file |
 | `s` | Inline ↔ side by side |
 | `f` | Current file: full ↔ changes only |
-| `m` | Changed functions and types under each file in Changes |
+| `m` | Diff or Map |
+| `\` | Map beside the diff, or on its own |
+| `⇧ M` | Changed functions and types under each file in Changes |
 | `↑` `↓` | Newer / older turn (`⇧` extends the range) |
 | `t` · `o` | Turn picker · command output |
 | `u` · `a` · `r` | Uncommitted · all turns · reload |
@@ -67,7 +73,7 @@ Drag the divider between Activity and Changes to resize them vertically, or the 
 
 | Task | Command |
 | --- | --- |
-| Run with made-up data | `sh review.sh --scene demo` (also `symbols`, `new-file`, `range`, `failed`, `done`, `offline`) |
+| Run with made-up data | `sh review.sh --scene demo` (also `symbols`, `new-file`, `linked`, `linked-large`, `range`, `failed`, `done`, `offline`) |
 | Test | `cd app && cargo test` |
 | Test against your running OpenCode | `cd app && cargo test -- --ignored live` |
 | Package for this OS | `sh package.sh` → `dist/` |

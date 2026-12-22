@@ -1,0 +1,881 @@
+//! The Map (`m`): changed files as cards, with lines from each symbol to what it uses. A large
+//! change opens as a list instead, and draws only the file you pick with the files it links to.
+//! Beside the diff (`\`) the two follow each other: the file and symbol you're reading are marked
+//! here, and picking one here scrolls the diff to it.
+
+use std::collections::BTreeMap;
+use std::rc::Rc;
+
+use rune::{Color, El, GrowthSpec, Key, Latest, Phase as DragPhase, ScrollSpec, Tx, Waker, col, el, icon, row, text};
+use rune_kit::Kit;
+use rune_kit::diff::{LineRef, Side};
+use rune_kit::node_graph::{EdgeStroke, GraphEdge, GraphNode, GridStyle, NodeGraph, NodeGraphState, PortEndpoint, PortSpec, PortStyle, PortTone};
+use rune_theme_opencode::icons as ic;
+
+use super::{button, counts, spacer, split_path, status_glyph, symbols, tabular};
+use crate::map::{Card, Item, Link, Map};
+use crate::model::Change;
+use crate::state::{State, View};
+use crate::symbols::{Delta, SymbolChange};
+use crate::theme::{Tokens, size};
+
+const CARD_W: f32 = 272.0;
+const HEAD_H: f32 = 34.0;
+const ROW_H: f32 = 24.0;
+const SIG_H: f32 = 18.0;
+const CARD_PAD: f32 = 8.0;
+const GAP_X: f32 = 64.0;
+const GAP_Y: f32 = 24.0;
+const FOOT_H: f32 = 28.0;
+const LIST_ROW_H: f32 = 28.0;
+/// Past this many cards, start with the list: a canvas of 55 files is unreadable.
+const CARD_LIMIT: usize = 12;
+/// Past this many links, one line per pair of cards instead of one per symbol.
+const LINK_LIMIT: usize = 24;
+/// Rows a card shows before the rest fold into "N more".
+const ROW_LIMIT: usize = 6;
+const MIN_SCALE: f32 = 0.4;
+const MAX_SCALE: f32 = 1.5;
+/// Beside the diff, fitting stops here so names stay readable: two columns of cards fit, and the
+/// Map pans to the file you're reading.
+const READ_SCALE: f32 = 0.7;
+const FIT_PAD: f32 = 24.0;
+
+/// The Map's own state. Links are read when it opens, so reviews that never open it pay nothing.
+pub struct MapView {
+    pub open: bool,
+    /// Beside the diff rather than instead of it; kept while the Map is closed.
+    pub beside: bool,
+    /// How much of the room above both minimums the Map takes beside the diff, 0 to 1.
+    share: f32,
+    /// The file drawn on its own with the files it links to.
+    pub focus: Option<String>,
+    pub map: Option<Rc<Map>>,
+    /// The cards on the canvas; empty while the list shows.
+    shown: Vec<usize>,
+    graph: NodeGraphState,
+    /// Different cards are on the canvas, so the camera has to find them.
+    unfitted: bool,
+    job: Latest<Map>,
+}
+
+impl Default for MapView {
+    fn default() -> MapView {
+        MapView {
+            open: false,
+            beside: false,
+            share: 0.6,
+            focus: None,
+            map: None,
+            shown: Vec::new(),
+            graph: NodeGraphState::default(),
+            unfitted: false,
+            job: Latest::default(),
+        }
+    }
+}
+
+impl MapView {
+    pub fn set_waker(&mut self, waker: Waker) {
+        self.job.set_waker(waker);
+    }
+
+    pub fn clear(&mut self) {
+        self.job.cancel();
+        self.map = None;
+        self.focus = None;
+        self.shown.clear();
+    }
+
+    pub fn request(&mut self, changes: &[Change], symbols: &[Vec<SymbolChange>]) {
+        self.job.request((changes.to_vec(), symbols.to_vec()), |(changes, symbols)| crate::map::build(&changes, &symbols));
+    }
+
+    /// Takes a finished map. Returns whether one arrived.
+    pub fn poll(&mut self, tx: &mut Tx) -> bool {
+        let Some(map) = self.job.take() else { return false };
+        self.map = Some(Rc::new(map));
+        self.draw(tx);
+        true
+    }
+
+    pub fn needs_fit(&self) -> bool {
+        self.unfitted
+    }
+
+    pub fn set_focus(&mut self, path: Option<String>, tx: &mut Tx) {
+        self.focus = path;
+        self.draw(tx);
+        self.fit(self.focus.clone(), tx);
+    }
+
+    /// Brings `path` into view, drawing it with its links if a focused canvas doesn't have it.
+    pub fn reveal(&mut self, path: &str, tx: &mut Tx) {
+        let Some(c) = self.map.as_ref().and_then(|m| m.cards.iter().position(|c| c.path == path)) else { return };
+        if self.shown.contains(&c) {
+            self.graph.reveal_node(&c.to_string().into(), tx);
+        } else if self.focus.is_some() {
+            self.set_focus(Some(path.to_owned()), tx);
+        } else if let Some(i) = self.map.as_ref().and_then(|m| list_lines(m).iter().position(|l| matches!(l, Line::File(at) if *at == c))) {
+            tx.scroll_into_view_in("map-list", format!("map-line-{i}"));
+        }
+    }
+
+    /// Fits the cards to the canvas. Beside the diff they keep a readable size, and `current`
+    /// stays in view when they don't all fit.
+    pub fn fit(&mut self, current: Option<String>, tx: &mut Tx) {
+        self.unfitted = false;
+        tx.read_layout("diff-pane", |s: &mut State, rect, tx| {
+            let pane = rect.map_or([800.0, 640.0], |[_, _, w, h]| [w, h]);
+            let size = canvas_size(pane, &s.map);
+            s.map.graph.measure_viewport(size, FIT_PAD, if s.map.beside { READ_SCALE } else { MIN_SCALE }, MAX_SCALE);
+            s.map.graph.fit_graph(tx);
+            if s.map.beside {
+                // Read from the left, where the users are, unless you're on a file further along.
+                if let Some(first) = s.map.shown.first() {
+                    let at = |c: &usize| s.map.graph.world_position(&c.to_string().into()).unwrap_or_default();
+                    let first = s.map.shown.iter().min_by(|a, b| at(a)[0].total_cmp(&at(b)[0]).then(at(a)[1].total_cmp(&at(b)[1]))).unwrap_or(first).to_string();
+                    s.map.graph.reveal_node(&first.into(), tx);
+                }
+                if let Some(path) = current {
+                    s.map.reveal(&path, tx);
+                }
+            }
+        });
+    }
+
+    /// Lays the cards out again. The camera moves only when different files are on the canvas, so
+    /// a live refresh leaves your pan and zoom alone.
+    fn draw(&mut self, tx: &mut Tx) {
+        let Some(map) = self.map.clone() else { return };
+        let paths = |shown: &[usize], map: &Map| shown.iter().filter_map(|&c| map.cards.get(c)).map(|c| c.path.clone()).collect::<Vec<_>>();
+        let was: Vec<String> = self.graph.nodes().iter().map(|n| n.title.clone()).collect();
+        let focus = self.focus.as_ref().and_then(|p| map.cards.iter().position(|c| &c.path == p));
+        self.focus = focus.map(|c| map.cards[c].path.clone());
+        self.shown = match focus {
+            Some(c) => std::iter::once(c).chain(map.neighbours(c)).collect(),
+            None if map.cards.len() <= CARD_LIMIT => (0..map.cards.len()).collect(),
+            None => Vec::new(),
+        };
+        let camera = self.graph.viewport_snapshot();
+        self.graph = graph(&map, &self.shown, focus);
+        if self.shown.is_empty() {
+            return;
+        }
+        if was == paths(&self.shown, &map) {
+            self.graph.restore_viewport(camera, tx);
+        } else {
+            self.unfitted = true;
+        }
+    }
+}
+
+/// How the Map and the diff share the review area: side by side, or stacked when the window is too
+/// narrow to give the diff its minimum width.
+pub struct Split {
+    pub stacked: bool,
+    /// The Map's width, or its height when stacked.
+    pub map: f32,
+    /// How far the separator can move.
+    travel: f32,
+}
+
+/// `[w, h]` is the area below the toolbar.
+pub fn split([w, h]: [f32; 2], share: f32) -> Split {
+    let beside = w - size::HANDLE - size::MAP_MIN_W - size::DIFF_MIN_W;
+    let stacked = beside < 0.0;
+    let (min, travel) = if stacked { (size::STACK_MIN_H, h - size::HANDLE - 2.0 * size::STACK_MIN_H) } else { (size::MAP_MIN_W, beside) };
+    let travel = travel.max(0.0);
+    Split { stacked, map: min + (travel * share).round(), travel }
+}
+
+/// The canvas inside a review area of `[w, h]`, toolbar included.
+fn canvas_size([w, h]: [f32; 2], view: &MapView) -> [f32; 2] {
+    let h = h - size::TOOLBAR_H;
+    let [w, h] = match split([w, h], view.share) {
+        _ if !view.beside => [w, h],
+        s if s.stacked => [w, s.map],
+        s => [s.map, h],
+    };
+    [w.max(1.0), (h - FOOT_H).max(1.0)]
+}
+
+// ---------- layout ----------
+
+/// The rows a card shows, most important first, and how many it folds away. `all` shows each one.
+fn shown_rows(card: &Card, all: bool) -> (Vec<usize>, usize) {
+    let mut order: Vec<usize> = (0..card.items.len()).collect();
+    if all || order.len() <= ROW_LIMIT {
+        return (order, 0);
+    }
+    order.sort_by_key(|&i| match card.items[i].change.delta {
+        Delta::Signature => 0,
+        Delta::Removed => 1,
+        Delta::Added => 2,
+        Delta::Body => 3,
+    });
+    let more = order.len() - ROW_LIMIT;
+    order.truncate(ROW_LIMIT);
+    (order, more)
+}
+
+fn signatures(c: &SymbolChange) -> Option<(&str, &str)> {
+    match (c.delta, &c.old, &c.new) {
+        (Delta::Signature, Some(old), Some(new)) => Some((old, new)),
+        _ => None,
+    }
+}
+
+fn item_h(item: &Item) -> f32 {
+    if signatures(&item.change).is_some() { ROW_H + 2.0 * SIG_H + 4.0 } else { ROW_H }
+}
+
+fn card_h(card: &Card, all: bool) -> f32 {
+    let (rows, more) = shown_rows(card, all);
+    let extra = usize::from(more > 0) + usize::from(card.tests > 0);
+    HEAD_H + rows.iter().map(|&i| item_h(&card.items[i])).sum::<f32>() + extra as f32 * ROW_H + CARD_PAD
+}
+
+/// Where each card goes: users on the left, what they use on the right. Same input, same picture.
+fn place(heights: &[f32], links: &[(usize, usize)]) -> Vec<[f32; 2]> {
+    let n = heights.len();
+    // Longest path from a card nothing uses, ignoring links that would close a loop.
+    fn visit(c: usize, links: &[(usize, usize)], seen: &mut [u8], order: &mut Vec<usize>, keep: &mut Vec<(usize, usize)>) {
+        seen[c] = 1;
+        for &(_, to) in links.iter().filter(|l| l.0 == c) {
+            if seen[to] != 1 {
+                keep.push((c, to));
+            }
+            if seen[to] == 0 {
+                visit(to, links, seen, order, keep);
+            }
+        }
+        seen[c] = 2;
+        order.push(c);
+    }
+    let (mut seen, mut order, mut keep) = (vec![0u8; n], Vec::new(), Vec::new());
+    for c in 0..n {
+        if seen[c] == 0 {
+            visit(c, links, &mut seen, &mut order, &mut keep);
+        }
+    }
+    let mut rank = vec![0usize; n];
+    for &c in order.iter().rev() {
+        for &(_, to) in keep.iter().filter(|l| l.0 == c) {
+            rank[to] = rank[to].max(rank[c] + 1);
+        }
+    }
+    let linked = |c: usize| links.iter().any(|&(a, b)| a == c || b == c);
+    let mut columns: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    for c in (0..n).filter(|&c| linked(c)) {
+        columns.entry(rank[c]).or_default().push(c);
+    }
+    let mut at = vec![[0.0f32; 2]; n];
+    let mut bottom = 0.0f32;
+    for (x, mut cards) in columns.into_values().enumerate() {
+        // Next to the average height of its users, which keeps most lines short.
+        let pull = |c: usize| {
+            let ys: Vec<f32> = keep.iter().filter(|l| l.1 == c).map(|l| at[l.0][1]).collect();
+            if ys.is_empty() { 0.0 } else { ys.iter().sum::<f32>() / ys.len() as f32 }
+        };
+        let keys: BTreeMap<usize, f32> = cards.iter().map(|&c| (c, pull(c))).collect();
+        cards.sort_by(|a, b| keys[a].total_cmp(&keys[b]).then(a.cmp(b)));
+        let mut y = 0.0;
+        for c in cards {
+            at[c] = [x as f32 * (CARD_W + GAP_X), y];
+            y += heights[c] + GAP_Y;
+        }
+        bottom = bottom.max(y);
+    }
+    // Cards nothing links to wrap in a grid underneath.
+    let mut ends = [bottom; 3];
+    for c in (0..n).filter(|&c| !linked(c)) {
+        let x = (0..ends.len()).min_by(|a, b| ends[*a].total_cmp(&ends[*b])).unwrap_or(0);
+        at[c] = [x as f32 * (CARD_W + GAP_X), ends[x]];
+        ends[x] += heights[c] + GAP_Y;
+    }
+    at
+}
+
+fn graph(map: &Map, shown: &[usize], focus: Option<usize>) -> NodeGraphState {
+    let slot: BTreeMap<usize, usize> = shown.iter().enumerate().map(|(i, &c)| (c, i)).collect();
+    // On a focused canvas, only the picked file's links.
+    let edges: Vec<_> = map.edges.iter()
+        .filter(|e| e.from.0 != e.to.0 && slot.contains_key(&e.from.0) && slot.contains_key(&e.to.0))
+        .filter(|e| focus.is_none_or(|f| e.from.0 == f || e.to.0 == f))
+        .collect();
+    let heights: Vec<f32> = shown.iter().map(|&c| card_h(&map.cards[c], focus == Some(c))).collect();
+    let mut pairs: Vec<_> = edges.iter().map(|e| (slot[&e.from.0], slot[&e.to.0])).collect();
+    pairs.sort_unstable();
+    pairs.dedup();
+    let mut g = NodeGraphState::new().with_allow_cycles(true).with_allow_parallel_edges(true);
+    let hidden = PortStyle::new().with_radius(0.5).with_hit_size(1.0);
+    for ((&c, at), &h) in shown.iter().zip(place(&heights, &pairs)).zip(&heights) {
+        let card = &map.cards[c];
+        let mut node = GraphNode::new(c.to_string(), card.path.clone(), at).size(CARD_W, h).draggable(false).selectable(false);
+        let mut ports = vec![(String::new(), HEAD_H / 2.0)];
+        let mut y = HEAD_H;
+        for i in shown_rows(card, focus == Some(c)).0 {
+            ports.push((i.to_string(), y + ROW_H / 2.0));
+            y += item_h(&card.items[i]);
+        }
+        for (id, y) in ports {
+            for port in [PortSpec::input(format!("in{id}"), ""), PortSpec::output(format!("out{id}"), "")] {
+                g.set_port_style(PortEndpoint::new(c.to_string(), port.id.as_str()), hidden);
+                node = node.port(port.offset(y / h));
+            }
+        }
+        g.add_node(node);
+    }
+    // A folded row's lines, and every line past the limit, join the cards' headers.
+    let whole = edges.len() > LINK_LIMIT;
+    let end = |(c, i): (usize, usize)| {
+        let row = !whole && shown_rows(&map.cards[c], focus == Some(c)).0.contains(&i);
+        (c, if row { i.to_string() } else { String::new() })
+    };
+    let mut lines = BTreeMap::new();
+    for e in edges {
+        lines.entry((end(e.from), end(e.to))).and_modify(|x| if *x != e.link { *x = Link::Same }).or_insert(e.link);
+    }
+    for (n, (((a, from), (b, to)), link)) in lines.into_iter().enumerate() {
+        let mut edge = GraphEdge::new(n.to_string(), PortEndpoint::new(a.to_string(), format!("out{from}")), PortEndpoint::new(b.to_string(), format!("in{to}")));
+        edge.selectable = false;
+        // Tones, not colors, so the lines follow a theme change.
+        let (tone, stroke) = match link {
+            Link::Same => (PortTone::Neutral, EdgeStroke::new().with_opacity(0.45).with_width(1.0)),
+            Link::Added => (PortTone::Success, EdgeStroke::new().with_width(1.5)),
+            Link::Removed => (PortTone::Danger, EdgeStroke::new().with_width(1.5).with_dash([4.0, 4.0])),
+        };
+        g.add_edge_with_stroke(edge.tone(tone), stroke);
+    }
+    g
+}
+
+// ---------- cards ----------
+
+/// Both signatures without the front they share, so the part that changed is in view.
+fn trim_shared(old: &str, new: &str) -> (String, String) {
+    let same = old.char_indices().zip(new.chars()).find(|((_, a), b)| a != b).map_or(old.len().min(new.len()), |((i, _), _)| i);
+    let cut = old[..same].rfind(['(', ',']).map_or(0, |i| i + 1);
+    if cut < 12 {
+        return (old.to_owned(), new.to_owned());
+    }
+    (format!("…{}", &old[cut..]), format!("…{}", &new[cut..]))
+}
+
+/// The 2 px bar of a selected row, as in Changes.
+fn rail(t: &Tokens, row_h: f32) -> El {
+    el().absolute(0.0, (row_h - 16.0) / 2.0).size(2.0, 16.0).radius(1.0).fill(t.accent)
+}
+
+/// Where the reader is: the file, and the line a symbol jump landed on.
+type Here = (usize, Option<LineRef>);
+
+fn is_here(item: &Item, here: Option<Here>) -> bool {
+    let c = &item.change;
+    here.is_some_and(|(file, at)| item.patch == file && at.is_some_and(|at| at.line == c.line && c.old_side == (at.side == Side::Old)))
+}
+
+fn item_row(k: &Kit, t: &Tokens, c: usize, i: usize, path: &str, item: &Item, on: bool) -> El {
+    let slot = el().size(12.0, 16.0).center();
+    let change = &item.change;
+    let dot = el().size(6.0, 6.0).radius(3.0);
+    let (glyph, ink) = match change.delta {
+        Delta::Added => (text("+").font(k.ty.ui_medium).color(t.added), t.text),
+        Delta::Removed => (text("−").font(k.ty.ui_medium).color(t.deleted), t.text3),
+        Delta::Signature => (dot.fill(t.modified), t.text),
+        Delta::Body => (dot.border(1.0, t.text3), t.text),
+    };
+    let split = change.name.rfind("::").map(|i| i + 2).or_else(|| change.name.rfind('.').map(|i| i + 1)).unwrap_or(0);
+    let (owner, name) = change.name.split_at(split);
+    let mut words = row().grow(1.0).shrink().items_center();
+    if !owner.is_empty() {
+        words = words.child(text(owner.to_owned()).font(k.ty.mono).color(t.text3).max_lines(1));
+    }
+    let mut head = row().w_full().h(ROW_H).px(10.0).gap(8.0).items_center()
+        .child(slot.child(glyph))
+        .child(words.child(text(name.to_owned()).font(k.ty.mono).color(ink).max_lines(1).shrink().elide_middle()));
+    if change.breaking() {
+        head = head.child(icon(&ic::WARNING, 12.0).color(t.deleted));
+    }
+    let tip = symbols::tip(change);
+    let mut out = col().key(format!("map-item-{c}-{i}")).w_full().h(item_h(item))
+        .fill(if on { t.selected } else { Color::TRANSPARENT }).hover_fill(if on { t.selected } else { t.hover })
+        .role("button").focusable(true).press_on_return().label(symbols::spoken(path, change)).help(tip[0].clone())
+        .focus_ring(2.0, -2.0, t.accent)
+        .child(head);
+    for more in &tip[1..] {
+        out = out.help_row(more.clone());
+    }
+    if let Some((old, new)) = signatures(change) {
+        let line = |sig: String, fill: Color, ink: Color| row().w_full().h(SIG_H).pl(30.0).pr(10.0).items_center().fill(fill)
+            .child(text(sig).font(k.ty.mono).color(ink).max_lines(1).shrink());
+        let (old, new) = trim_shared(old, new);
+        out = out.child(line(old, t.deleted_bg, t.deleted)).child(line(new, t.added_bg, t.added));
+    }
+    if on {
+        out = out.child(rail(t, ROW_H));
+    }
+    let (patch, line, old_side) = (item.patch, change.line, change.old_side);
+    out.on_press(move |s: &mut State, tx: &mut Tx| s.jump_to_symbol(patch, line, old_side, tx))
+}
+
+fn quiet_row(k: &Kit, t: &Tokens, words: String) -> El {
+    row().w_full().h(ROW_H).pl(30.0).pr(10.0).items_center().child(text(words).font(k.ty.small_medium).color(t.text3))
+}
+
+fn card_el(k: &Kit, t: &Tokens, c: usize, card: &Card, all: bool, current: bool, here: Option<Here>) -> El {
+    let patch = card.patch;
+    let (rows, more) = shown_rows(card, all);
+    // One selection: a symbol takes it from its file, as in Changes.
+    let picked = rows.iter().copied().find(|&i| current && is_here(&card.items[i], here));
+    let on = current && picked.is_none();
+    let (dir, name) = split_path(&card.path);
+    let head = row().key(format!("map-card-{c}")).w_full().h(HEAD_H).px(10.0).gap(8.0).items_center()
+        .role("button").focusable(true).press_on_return().label(format!("Show {} in the diff", card.path)).help(card.path.clone())
+        .radius(7.0).fill(if on { t.selected } else { Color::TRANSPARENT }).hover_fill(if on { t.selected } else { t.hover })
+        .focus_ring(2.0, -2.0, t.accent)
+        .child(status_glyph(k, t, card.status))
+        .child(text(name.to_owned()).font(k.ty.ui_medium).color(t.text).max_lines(1).shrink().elide_middle())
+        // The folder takes only what the name leaves.
+        .child(row().w(0.0).grow(1.0).shrink().child(text(dir.to_owned()).font(k.ty.small).color(t.text3).max_lines(1).shrink().elide_middle()))
+        .child(counts(k, t, card.additions, card.deletions))
+        .on_press(move |s: &mut State, tx: &mut Tx| s.go_to_file(patch, tx));
+    let head = if on { head.child(rail(t, HEAD_H)) } else { head };
+    let mut out = col().w_full().h_full().radius(8.0).fill(t.list).border(1.0, t.border).child(head);
+    for i in rows {
+        out = out.child(item_row(k, t, c, i, &card.path, &card.items[i], picked == Some(i)));
+    }
+    if more > 0 {
+        let path = card.path.clone();
+        out = out.child(quiet_row(k, t, format!("{more} more")).key(format!("map-more-{c}")).hover_fill(t.hover)
+            .role("button").focusable(true).press_on_return().label(format!("Show {more} more in {}", card.path)).help("Show every symbol and its links")
+            .focus_ring(2.0, -2.0, t.accent)
+            .on_press(move |s: &mut State, tx: &mut Tx| s.map.set_focus(Some(path.clone()), tx)));
+    }
+    if card.tests > 0 {
+        out = out.child(quiet_row(k, t, plural(card.tests, "test", "tests")));
+    }
+    out
+}
+
+fn plural(n: usize, one: &str, many: &str) -> String {
+    format!("{n} {}", if n == 1 { one } else { many })
+}
+
+// ---------- the list, for large changes ----------
+
+enum Line {
+    Folder(String),
+    File(usize),
+}
+
+/// Every card under its folder, folders in path order.
+fn list_lines(map: &Map) -> Vec<Line> {
+    let mut folders: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
+    for (c, card) in map.cards.iter().enumerate() {
+        folders.entry(split_path(&card.path).0).or_default().push(c);
+    }
+    folders.into_iter().flat_map(|(dir, cards)| {
+        let dir = if dir.is_empty() { "/" } else { dir };
+        std::iter::once(Line::Folder(dir.to_owned())).chain(cards.into_iter().map(Line::File))
+    }).collect()
+}
+
+/// `narrow` keeps room for the name beside the diff: what's left out is in Changes.
+fn file_line(k: &Kit, t: &Tokens, map: &Map, c: usize, on: bool, narrow: bool) -> El {
+    let card = &map.cards[c];
+    let quiet = |words: String, w: f32| tabular(text(words).font(k.ty.small).color(t.text3).max_lines(1)).w(w);
+    let links = map.neighbours(c).len();
+    let path = card.path.clone();
+    let mut out = row().w_full().h(LIST_ROW_H).px(12.0).gap(8.0).items_center().radius(4.0)
+        .role("button").focusable(true).press_on_return().label(format!("Show links for {}", card.path)).help(card.path.clone())
+        .fill(if on { t.selected } else { Color::TRANSPARENT }).hover_fill(if on { t.selected } else { t.hover })
+        .focus_ring(2.0, -2.0, t.accent)
+        .child(status_glyph(k, t, card.status))
+        .child(text(split_path(&card.path).1.to_owned()).font(if on { k.ty.ui_medium } else { k.ty.ui }).color(t.text).max_lines(1).grow(1.0).shrink().elide_middle());
+    let risk = match card.risks() {
+        0 => None,
+        1 => Some("1 change may break callers".to_owned()),
+        n => Some(format!("{n} changes may break callers")),
+    };
+    if let Some(tip) = risk {
+        out = out.child(if narrow { icon(&ic::WARNING, 12.0).color(t.deleted).help(tip) } else { symbols::risk_tag(k, t, tip) });
+    }
+    if !narrow {
+        out = out.child(quiet(plural(card.items.len(), "symbol", "symbols"), 72.0));
+    }
+    if on {
+        out = out.child(rail(t, LIST_ROW_H));
+    }
+    let patch = card.patch;
+    out.child(quiet(if links == 0 { String::new() } else { plural(links, "linked file", "linked files") }, 84.0))
+        .child(row().w(88.0).child(spacer()).child(counts(k, t, card.additions, card.deletions)))
+        .on_press(move |s: &mut State, tx: &mut Tx| {
+            s.map.set_focus(Some(path.clone()), tx);
+            if s.view() == View::Both {
+                s.go_to_file(patch, tx);
+            }
+        })
+}
+
+fn list(k: &Kit, t: &Tokens, map: Rc<Map>, current: Option<String>, narrow: bool) -> El {
+    let lines = list_lines(&map);
+    let (k, t) = (k.clone(), *t);
+    let rows = col().key("map-rows").w_full().growth(GrowthSpec::default()).virtual_rows(
+        lines.len(),
+        LIST_ROW_H,
+        |_: &State, i| format!("map-line-{i}").into(),
+        move |_: &State, i| match lines.get(i) {
+            Some(Line::Folder(dir)) => row().w_full().h(LIST_ROW_H).px(12.0).items_center()
+                .child(text(dir.clone()).font(k.ty.small_medium).color(t.text3).max_lines(1).shrink().elide_middle()),
+            Some(&Line::File(c)) => file_line(&k, &t, &map, c, current.as_ref() == Some(&map.cards[c].path), narrow),
+            None => el(),
+        },
+    );
+    col().key("map-list").w_full().grow(1.0).shrink().px(4.0).py(4.0).scroll(ScrollSpec { stick_bottom: false }).child(rows)
+}
+
+// ---------- the pane ----------
+
+fn footer(k: &Kit, t: &Tokens, map: &Map, focused: bool) -> El {
+    let mut bar = row().key("map-footer").w_full().h(FOOT_H).px(12.0).gap(16.0).items_center().border_sides([1.0, 0.0, 0.0, 0.0], t.border);
+    if focused {
+        bar = bar.child(button(k, t, "map-all", "All files").h(20.0).help("Show all files  Esc")
+            .on_press(|s: &mut State, tx: &mut Tx| s.map.set_focus(None, tx)));
+    }
+    let tally = crate::symbols::Tally::of(map.cards.iter().flat_map(|c| &c.items).map(|i| &i.change));
+    for (n, one, many, ink) in [
+        (tally.signature, "signature", "signatures", t.modified),
+        (tally.added, "added", "added", t.added),
+        (tally.removed, "removed", "removed", t.deleted),
+        (tally.body, "body", "bodies", t.text2),
+    ] {
+        if n > 0 {
+            bar = bar.child(row().gap(4.0).items_center()
+                .child(tabular(text(n.to_string()).font(k.ty.mono).color(ink)))
+                .child(text(if n == 1 { one } else { many }).font(k.ty.small).color(t.text2)));
+        }
+    }
+    bar = bar.child(spacer());
+    if !map.other.is_empty() {
+        let mut names = map.other.iter().take(12).cloned().collect::<Vec<_>>();
+        if map.other.len() > names.len() {
+            names.push(format!("and {} more", map.other.len() - names.len()));
+        }
+        bar = bar.child(text(plural(map.other.len(), "other file", "other files")).font(k.ty.small).color(t.text3).help(names.join("\n")));
+    }
+    bar
+}
+
+/// The separator between the Map and the diff.
+pub fn resize(t: &Tokens, split: &Split) -> El {
+    let (stacked, travel) = (split.stacked, split.travel.max(1.0));
+    super::separator(t, "map-resize", stacked, "Resize Map and diff", if stacked { "Drag to resize Map and diff  ↑ or ↓ when focused" } else { "Drag to resize Map and diff  ← or → when focused" })
+        .on_key(move |s: &mut State, ev, tx| {
+            let step = match &ev.key {
+                _ if ev.mods.cmd || ev.mods.ctrl || ev.mods.alt => return false,
+                Key::Left if !stacked => -24.0,
+                Key::Right if !stacked => 24.0,
+                Key::Up if stacked => -24.0,
+                Key::Down if stacked => 24.0,
+                _ => return false,
+            };
+            s.map.share = (s.map.share + step / travel).clamp(0.0, 1.0);
+            s.resized(tx);
+            tx.instant();
+            true
+        })
+        .on_drag(move |s: &mut State, drag, tx| {
+            if drag.phase == DragPhase::Down {
+                drag.data = s.map.share;
+            }
+            let moved = if stacked { drag.dy } else { drag.dx };
+            s.map.share = if drag.cancelled() { drag.data } else { (drag.data + moved / travel).clamp(0.0, 1.0) };
+            tx.instant();
+            if drag.phase == DragPhase::Up {
+                s.resized(tx);
+            }
+        })
+}
+
+/// How the review area, `[w, h]` with its toolbar, divides now.
+pub fn split_now(s: &State, [w, h]: [f32; 2]) -> Split {
+    split([w, h - size::TOOLBAR_H], s.map.share)
+}
+
+/// The Map for a review area of `area`, toolbar included. The caller sizes the pane.
+pub fn pane(s: &State, area: [f32; 2], k: &Kit, t: &Tokens) -> El {
+    let out = col().key("map").shrink();
+    // Reading the links takes a few milliseconds; nothing flashes meanwhile.
+    let Some(map) = s.map.map.clone() else { return out };
+    if map.cards.is_empty() {
+        return out.child(super::note(k, t, "No changed functions or types found"));
+    }
+    let foot = footer(k, t, &map, s.map.focus.is_some());
+    // Activity details hide the diff, and Changes drops its selection then too.
+    let here = s.preview.is_none().then(|| (s.current_file(), s.current_line().map(|(_, at)| at)));
+    let current = here.and_then(|(file, _)| s.changes.get(file)).map(|c| c.file.clone());
+    if s.map.shown.is_empty() {
+        let narrow = canvas_size(area, &s.map)[0] < size::LIST_WIDE_W;
+        return out.child(list(k, t, map, current, narrow)).child(foot);
+    }
+    let focus = s.map.focus.clone();
+    let (kit, tok) = (k.clone(), *t);
+    let canvas = NodeGraph::new(|s: &mut State| &mut s.map.graph)
+        .key("map-graph").label("Changed code").read_only(true).grid(GridStyle::None).edge_width(1.5)
+        .padding(FIT_PAD).min_scale(MIN_SCALE).max_scale(MAX_SCALE)
+        .with_look(move |l| {
+            l.pane_fill = tok.diff;
+            l.edge = tok.text3;
+            l.success = tok.added;
+            l.danger = tok.deleted;
+        })
+        .node_view(move |node, _, _| {
+            let c = node.id.as_str().parse::<usize>().unwrap_or(usize::MAX);
+            map.cards.get(c).map_or_else(el, |card| {
+                card_el(&kit, &tok, c, card, focus.as_ref() == Some(&card.path), current.as_ref() == Some(&card.path), here)
+            })
+        })
+        .build(&s.map.graph, canvas_size(area, &s.map), k);
+    out.child(col().key("map-canvas").w_full().grow(1.0).shrink().child(canvas)).child(foot)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn users_sit_left_of_what_they_use_and_loops_still_place() {
+        let at = place(&[100.0; 5], &[(0, 1), (1, 2), (0, 2)]);
+        assert!(at[0][0] < at[1][0] && at[1][0] < at[2][0]);
+        assert!(at[3][1] > at[0][1] && at[3][1] == at[4][1] && at[3][0] != at[4][0], "unlinked cards sit underneath, side by side");
+        let looped = place(&[100.0; 2], &[(0, 1), (1, 0)]);
+        assert_ne!(looped[0], looped[1]);
+        assert_eq!(place(&[], &[]), Vec::<[f32; 2]>::new());
+    }
+
+    #[test]
+    fn long_signatures_start_where_they_differ() {
+        let (old, new) = trim_shared("pub fn wait_time(&mut self) -> Duration", "pub fn wait_time(&mut self, roll: f32) -> Duration");
+        assert_eq!((old.as_str(), new.as_str()), ("…&mut self) -> Duration", "…&mut self, roll: f32) -> Duration"));
+        assert_eq!(trim_shared("fn a()", "fn b()"), ("fn a()".into(), "fn b()".into()));
+        trim_shared("fn café_au_lait(é: u8)", "fn café_au_lait(è: u8)"); // cuts between characters
+    }
+
+    const FRAME: f64 = 1.0 / 60.0;
+
+    fn settle(rt: &mut rune::Runtime<State>) {
+        for _ in 0..30 {
+            rt.frame(FRAME);
+        }
+    }
+
+    /// `scene` with its Map open, laid out and settled.
+    fn opened(scene: fn(&mut State), view: View) -> rune::Runtime<State> {
+        let mut s = State::new(crate::viewed::Viewed::in_memory());
+        scene(&mut s);
+        let mut rt = rune::Runtime::new(s, crate::ui::view, (1360.0, 860.0), rune::Env { system_dark: true, scale: 1.0 });
+        settle(&mut rt);
+        rt.state.show(view, &mut Tx::default());
+        let (changes, symbols) = (rt.state.changes.clone(), rt.state.symbols.clone());
+        rt.state.map.map = Some(Rc::new(crate::map::build(&changes, &symbols)));
+        rt.state.map.draw(&mut Tx::default());
+        rt.state.map.graph.measure_viewport([800.0, 640.0], FIT_PAD, MIN_SCALE, MAX_SCALE);
+        rt.state.map.graph.fit_graph(&mut Tx::default());
+        rt.invalidate();
+        settle(&mut rt);
+        rt
+    }
+
+    fn click(rt: &mut rune::Runtime<State>, key: &str) {
+        let (x, y) = rt.find(key).unwrap_or_else(|| panic!("{key} isn't built"));
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        settle(rt);
+    }
+
+    fn press(rt: &mut rune::Runtime<State>, key: rune::Key) {
+        let mut tx = Tx::default();
+        rt.state.on_key(&rune::KeyEvent { key, mods: rune::Mods::default() }, &mut tx);
+        rt.invalidate();
+        settle(rt);
+    }
+
+    #[test]
+    fn a_symbol_opens_its_line_in_the_diff() {
+        let mut rt = opened(crate::fixture::linked, View::Map);
+        let map = rt.state.map.map.clone().expect("a map");
+        let c = map.cards.iter().position(|c| c.path.ends_with("client.rs")).expect("client.rs");
+        let i = map.cards[c].items.iter().position(|i| i.change.old_side).expect("a removal");
+        let item = map.cards[c].items[i].clone();
+        click(&mut rt, &format!("map-item-{c}-{i}"));
+        assert!(!rt.state.map.open, "going somewhere leaves the Map");
+        let (file, at) = rt.state.current_line().expect("on a line");
+        assert_eq!((file, at.line, at.side), (item.patch, item.change.line, rune_kit::diff::Side::Old));
+    }
+
+    #[test]
+    fn a_large_change_lists_files_and_draws_the_one_you_pick() {
+        let mut rt = opened(crate::fixture::linked_large, View::Map);
+        assert!(rt.state.map.shown.is_empty() && rt.find("map-canvas").is_none(), "no canvas for 60 files");
+        click(&mut rt, "map-line-1"); // below its folder
+        assert_eq!(rt.state.map.shown.len(), 2, "the file and the one it uses");
+        assert!(rt.find("map-canvas").is_some() && rt.state.map.open);
+        press(&mut rt, rune::Key::Escape);
+        assert!(rt.state.map.open && rt.state.map.focus.is_none(), "Esc goes back to all files first");
+        press(&mut rt, rune::Key::Escape);
+        assert!(!rt.state.map.open);
+    }
+
+    #[test]
+    fn m_and_shift_m_do_different_things_and_v_waits() {
+        let mut s = State::new(crate::viewed::Viewed::in_memory());
+        crate::fixture::linked(&mut s);
+        assert!(!s.map.open, "the diff comes first");
+        let key = |s: &mut State, t: &str| s.on_key(&rune::KeyEvent { key: rune::Key::Text(t.into()), mods: rune::Mods::default() }, &mut Tx::default());
+        key(&mut s, "M");
+        assert!(s.symbol_map && !s.map.open);
+        key(&mut s, "m");
+        assert!(s.symbol_map && s.map.open);
+        key(&mut s, "v");
+        assert_eq!(s.viewed_count(), 0, "nothing to mark while the diff is out of sight");
+        key(&mut s, "m");
+        assert!(!s.map.open);
+    }
+
+    fn card(rt: &rune::Runtime<State>, name: &str) -> usize {
+        rt.state.map.map.as_ref().expect("a map").cards.iter().position(|c| c.path.ends_with(name)).expect(name)
+    }
+
+    fn rect(rt: &rune::Runtime<State>, key: &str) -> [f32; 4] {
+        rt.presented(key).unwrap_or_else(|| panic!("{key} isn't shown")).0
+    }
+
+    fn text_key(t: &str) -> rune::Key {
+        rune::Key::Text(t.into())
+    }
+
+    #[test]
+    fn both_shows_the_map_and_a_diff_of_at_least_its_minimum() {
+        let rt = opened(crate::fixture::linked, View::Both);
+        let (map, diff) = (rect(&rt, "map"), rect(&rt, "diff-side"));
+        assert!(map[0] + map[2] <= diff[0] && map[2] >= size::MAP_MIN_W && diff[2] >= size::DIFF_MIN_W, "{map:?} {diff:?}");
+        assert_eq!(map[1], diff[1], "side by side");
+        // The app's smallest window with Changes at its smallest.
+        let narrow = split([960.0 - 252.0, 428.0], 0.6);
+        assert!(narrow.stacked && narrow.map >= size::STACK_MIN_H && 428.0 - size::HANDLE - narrow.map >= size::STACK_MIN_H);
+        assert!(!split([812.0, 700.0], 0.0).stacked && split([811.0, 700.0], 0.0).stacked);
+        for share in [0.0, 1.0] {
+            let s = split([1048.0, 700.0], share);
+            assert!(s.map >= size::MAP_MIN_W && 1048.0 - size::HANDLE - s.map >= size::DIFF_MIN_W);
+        }
+    }
+
+    #[test]
+    fn beside_the_diff_a_symbol_moves_both_and_the_map_stays() {
+        let mut rt = opened(crate::fixture::linked, View::Both);
+        let c = card(&rt, "client.rs");
+        let map = rt.state.map.map.clone().expect("a map");
+        let i = map.cards[c].items.iter().position(|i| i.change.old_side).expect("a removal");
+        rt.state.map.graph.reveal_node(&c.to_string().into(), &mut Tx::default());
+        rt.invalidate();
+        settle(&mut rt);
+        click(&mut rt, &format!("map-item-{c}-{i}"));
+        assert_eq!(rt.state.view(), View::Both);
+        let (file, at) = rt.state.current_line().expect("on a line");
+        assert_eq!((file, at.line), (map.cards[c].items[i].patch, map.cards[c].items[i].change.line));
+        assert!(is_here(&map.cards[c].items[i], Some((file, Some(at)))), "marked on the Map");
+    }
+
+    #[test]
+    fn the_map_pans_when_you_go_somewhere_and_not_when_you_scroll() {
+        let mut rt = opened(crate::fixture::linked, View::Both);
+        let c = card(&rt, "budget.rs");
+        let patch = rt.state.map.map.as_ref().expect("a map").cards[c].patch;
+        rt.state.map.graph.reveal_node(&card(&rt, "orders.rs").to_string().into(), &mut Tx::default());
+        while rt.state.current_file() != patch {
+            press(&mut rt, text_key("j"));
+        }
+        let (head, map) = (rect(&rt, &format!("map-card-{c}")), rect(&rt, "map-canvas"));
+        assert!(head[0] >= map[0] && head[0] + head[2] <= map[0] + map[2] + 0.5, "{head:?} inside {map:?}");
+        let camera = rt.state.map.graph.world_to_screen([0.0, 0.0]);
+        let side = rect(&rt, "diff-side");
+        for dy in [100_000.0, -100_000.0] {
+            rt.wheel(side[0] + 200.0, side[1] + 200.0, dy);
+            settle(&mut rt);
+        }
+        assert_eq!(rt.state.map.graph.world_to_screen([0.0, 0.0]), camera);
+    }
+
+    #[test]
+    fn a_large_change_beside_the_diff_opens_the_file_you_pick_and_follows_you() {
+        let mut rt = opened(crate::fixture::linked_large, View::Both);
+        click(&mut rt, "map-line-2");
+        assert_eq!((rt.state.view(), rt.state.current_file()), (View::Both, 1));
+        assert!(rt.state.map.focus.as_deref().is_some_and(|p| p.ends_with("handler_01.rs")));
+        press(&mut rt, text_key("j"));
+        assert!(rt.state.map.focus.as_deref().is_some_and(|p| p.ends_with("handler_02.rs")), "{:?}", rt.state.map.focus);
+    }
+
+    #[test]
+    fn switching_views_keeps_your_place_in_the_diff() {
+        let mut rt = opened(crate::fixture::linked_large, View::Diff);
+        click(&mut rt, "file-9-src/service_01/handler_09.rs");
+        for _ in 0..3 {
+            click(&mut rt, "next-file");
+        }
+        let on_screen = |rt: &rune::Runtime<State>| -> std::collections::BTreeSet<usize> {
+            rt.state.diff.visible_rows().into_iter().filter_map(|r| rt.state.diff.row_meta(r)).map(|m| m.file).collect()
+        };
+        assert!(on_screen(&rt).contains(&12) && !on_screen(&rt).contains(&0));
+        for (key, view) in [("\\", View::Both), ("\\", View::Map), ("m", View::Diff), ("m", View::Map), ("\\", View::Both), ("m", View::Diff), ("m", View::Both)] {
+            press(&mut rt, text_key(key));
+            assert_eq!(rt.state.view(), view, "after {key}");
+            assert_eq!(rt.state.current_file(), 12, "after {key}");
+            if view != View::Map {
+                assert!(on_screen(&rt).contains(&12), "after {key}: {:?}", on_screen(&rt));
+            }
+        }
+        press(&mut rt, rune::Key::Escape);
+        assert_eq!(rt.state.view(), View::Diff);
+    }
+
+    #[test]
+    fn activity_details_take_the_diffs_half() {
+        let mut rt = opened(crate::fixture::linked, View::Both);
+        press(&mut rt, text_key("o"));
+        let (map, details) = (rect(&rt, "map"), rect(&rt, "activity-preview"));
+        assert!(map[0] + map[2] <= details[0] && details[2] >= size::DIFF_MIN_W, "{map:?} {details:?}");
+        press(&mut rt, rune::Key::Escape);
+        assert!(rt.state.view() == View::Both && rt.presented("activity-preview").is_none());
+        // Alone, the Map gives way to them.
+        press(&mut rt, text_key("\\"));
+        press(&mut rt, text_key("o"));
+        assert!(rt.presented("map").is_none_or(|p| p.0[2] == 0.0) || rt.find("map").is_none());
+    }
+
+    #[test]
+    fn opening_sessions_fits_the_cards_to_what_is_left() {
+        let mut rt = opened(crate::fixture::linked, View::Both);
+        click(&mut rt, "sidebar-toggle");
+        assert!(!rt.state.sidebar.hidden);
+        let (head, map) = (rect(&rt, &format!("map-card-{}", card(&rt, "orders.rs"))), rect(&rt, "map-canvas"));
+        assert!(head[0] >= map[0], "{head:?} inside {map:?}");
+    }
+
+    #[test]
+    fn the_separator_drags_and_stops_at_the_minimum() {
+        let mut rt = opened(crate::fixture::linked, View::Both);
+        let before = rect(&rt, "map")[2];
+        for (dx, want) in [(-60.0, before - 60.0), (-5_000.0, size::MAP_MIN_W)] {
+            let (x, y) = rt.find("map-resize").expect("the separator");
+            rt.pointer_down(x, y);
+            rt.pointer_move(x + dx / 2.0, y);
+            rt.pointer_move(x + dx, y);
+            rt.pointer_up(x + dx, y);
+            settle(&mut rt);
+            assert!((rect(&rt, "map")[2] - want).abs() <= 1.0, "{} for {want}", rect(&rt, "map")[2]);
+        }
+    }
+}

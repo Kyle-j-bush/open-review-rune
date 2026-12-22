@@ -9,10 +9,11 @@ use rune_theme_opencode::icons as ic;
 
 use crate::activity::{self, Activity, Kind, Phase, Step};
 use crate::model::{Change, Status};
-use crate::state::{ACTIVITY_ROWS, Conn, Context, Picker, Preview, Source, State};
+use crate::state::{ACTIVITY_ROWS, Conn, Context, Picker, Preview, Source, State, View};
 use crate::theme::{self, Tokens, size};
 use crate::update::RELEASE_PAGE;
 
+pub mod map;
 pub mod sidebar;
 mod symbols;
 
@@ -25,7 +26,9 @@ const KEYS: &[(&str, &str)] = &[
     ("n p", "Next / previous hunk"),
     ("v", "Mark viewed, go to next"),
     ("s", "Inline or side by side"),
-    ("m", "Changed symbols under each file"),
+    ("m", "Map: what changed and what uses it"),
+    ("\\", "Map beside the diff, or on its own"),
+    ("⇧ M", "Changed symbols under each file"),
     ("f", "Show the current file in full, or fold it back"),
     ("b", "Show or hide sessions"),
     ("d", "Compact or roomy sessions"),
@@ -64,11 +67,13 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         width - size::NAV_W - 1.0
     };
     let list_width = s.list_width(main_width);
-    let preview = activity_preview(s, &k, &t);
+    let mut preview = activity_preview(s, &k, &t);
+    let beside = if s.view() == View::Both { preview.take() } else { None };
     // Keep the diff mounted so returning restores the scroll position and folds.
     let mut work = row().key("work").w_full().grow(1.0).shrink()
         .child(list_pane(s, &k, &t, height, list_width))
-        .child(changes_resize(&t, main_width)).child(diff_pane(s, &k, &t).hidden(preview.is_some()));
+        .child(changes_resize(&t, main_width))
+        .child(diff_pane(s, cx, &k, &t, main_width - list_width - size::HANDLE, beside).hidden(preview.is_some()));
     if let Some(preview) = preview {
         work = work.child(preview);
     }
@@ -242,7 +247,7 @@ fn update_notice(s: &State, k: &Kit, t: &Tokens) -> Option<El> {
         })))
 }
 
-/// A button that stays on (Symbols, Whole file): accent outline and words while on.
+/// A button that stays on (Agent reply): accent outline and words while on.
 fn toggle_button(k: &Kit, t: &Tokens, key: &str, words: &str, on: bool) -> El {
     if !on {
         return button(k, t, key, words).checked(false);
@@ -310,20 +315,31 @@ fn not_connected(s: &State, k: &Kit, t: &Tokens) -> El {
 fn sidebar_button(_k: &Kit, t: &Tokens, hidden: bool) -> El {
     let tip = if hidden { "Show sessions  b" } else { "Hide sessions  b" };
     crumb_button(t, "sidebar-toggle", &ic::SIDEBAR, tip)
-        .on_press(|s: &mut State| s.sidebar.hidden = !s.sidebar.hidden)
+        .on_press(|s: &mut State, tx: &mut Tx| s.toggle_sidebar(tx))
 }
 
 // ---------- turns + files ----------
 
+/// A focusable separator to drag: a hairline with a grip, running across when `flat`.
+fn separator(t: &Tokens, key: &str, flat: bool, label: &str, help: &str) -> El {
+    let rule = el().fill(t.border);
+    let grip = el().radius(2.0).fill(t.text3);
+    let line = el().key(key.to_owned()).center()
+        .role("separator").label(label.to_owned()).help(help.to_owned())
+        .hover_fill(t.hover).focusable(true).focus_ring(2.0, -2.0, t.accent);
+    if flat {
+        line.w_full().h(size::HANDLE).cursor(Cursor::ResizeNs)
+            .child(rule.w_full().h(1.0))
+            .child(el().absolute(0.0, 5.0).w_full().h(3.0).center().child(grip.size(32.0, 3.0)))
+    } else {
+        line.w(size::HANDLE).h_full().orientation(Orientation::Vertical).cursor(Cursor::ResizeEw)
+            .child(rule.w(1.0).h_full())
+            .child(el().absolute(5.0, 0.0).w(3.0).h_full().center().child(grip.size(3.0, 32.0)))
+    }
+}
+
 fn changes_resize(t: &Tokens, main_width: f32) -> El {
-    el().key("changes-resize").w(size::HANDLE).h_full().center()
-        .role("separator").orientation(Orientation::Vertical).label("Resize Changes and diff")
-        .help("Drag to resize Changes and diff  , .  or ← → when focused")
-        .cursor(Cursor::ResizeEw).hover_fill(t.hover)
-        .focusable(true).focus_ring(2.0, -2.0, t.accent)
-        .child(el().w(1.0).h_full().fill(t.border))
-        .child(el().absolute(5.0, 0.0).w(3.0).h_full().center()
-            .child(el().size(3.0, 32.0).radius(2.0).fill(t.text3)))
+    separator(t, "changes-resize", false, "Resize Changes and diff", "Drag to resize Changes and diff  , .  or ← → when focused")
         .on_key(move |s: &mut State, ev, tx| {
             if ev.mods.cmd || ev.mods.ctrl || ev.mods.alt || !matches!(&ev.key, Key::Left | Key::Right) {
                 return false;
@@ -338,6 +354,7 @@ fn changes_resize(t: &Tokens, main_width: f32) -> El {
                 DragPhase::Up => {
                     let width = (!drag.cancelled() && drag.dx != 0.0).then_some(drag.data + drag.dx);
                     s.finish_list_drag(width, main_width);
+                    s.resized(tx);
                 }
             }
             tx.instant();
@@ -930,7 +947,6 @@ fn activity_section(s: &State, k: &Kit, t: &Tokens) -> El {
 
 fn files_section(s: &State, k: &Kit, t: &Tokens) -> El {
     let total = s.changes.len();
-    let viewed = s.viewed_count();
     let mut header = if s.edit_pick.is_some() {
         row().w_full().h(size::TOOLBAR_H).px(8.0).gap(8.0).items_center()
             .child(button(k, t, "all-changes", "All changes").help("Return to all changes  Esc").on_press(|s: &mut State| s.pick_edit(None)))
@@ -940,22 +956,21 @@ fn files_section(s: &State, k: &Kit, t: &Tokens) -> El {
         pane_header(k, t, "Changes")
     };
     if total > 0 {
-        // Files-viewed meter (flair ③), inline before its count.
-        let frac = viewed as f32 / total as f32;
         let (adds, dels) = s.changes.iter().fold((0u32, 0u32), |(a, d), c| (a.saturating_add(c.additions), d.saturating_add(c.deletions)));
-        let meter = el()
-            .key("viewed-meter")
-            .w(32.0)
-            .h(2.0)
-            .radius(1.0)
-            .fill(t.track)
-            .child(el().h_full().w_frac(frac).radius(1.0).fill(t.accent).motion(rune::tok::motion::SETTLE));
+        // One edit's patches are few, and the toolbar counts them.
+        if s.edit_pick.is_none() {
+            let words = match (s.using_history(), total) {
+                (true, n) => n.to_string(), // "Saved edits 53"
+                (false, 1) => "1 file".to_owned(),
+                (false, n) => format!("{n} files"),
+            };
+            header = header.child(tabular(text(words).font(k.ty.small).color(t.text3).max_lines(1)).key("file-count")
+                .help(format!("{} of {total} viewed", s.viewed_count())));
+        }
         header = header
             .child(counts(k, t, adds, dels).help("Total lines added and removed"))
             .child(spacer())
-            .child(meter)
-            .child(tabular(text(format!("{viewed}/{total}")).font(k.ty.mono).color(if viewed == total { t.accent } else { t.text3 })))
-            .help(if s.using_history() { "Recorded patches in edit order. Shell changes can be missing." } else { "Files viewed" });
+            .child(symbols_button(s, t));
     }
 
     let mut list = col().key(format!("file-list-{:?}", s.edit_pick)).w_full().grow(1.0).shrink().px(4.0).pb(8.0).scroll(ScrollSpec { stick_bottom: false });
@@ -1133,8 +1148,9 @@ fn gap_bar(s: &State, k: &Kit, t: &Tokens, meta: DiffRowMeta, plain: El) -> El {
 
 // ---------- diff ----------
 
-fn diff_pane(s: &State, k: &Kit, t: &Tokens) -> El {
-    let pane = col().key("diff-pane").grow(1.0).shrink().h_full().fill(t.diff).child(toolbar(s, k, t));
+/// The review area: the diff, the Map, or both. `details` takes the diff's place beside the Map.
+fn diff_pane(s: &State, cx: &mut Cx<State>, k: &Kit, t: &Tokens, width: f32, details: Option<El>) -> El {
+    let pane = col().key("diff-pane").grow(1.0).shrink().h_full().fill(t.diff).child(toolbar(s, k, t, width));
     if s.changes.is_empty() {
         // The files list already says why it's empty.
         return pane;
@@ -1154,7 +1170,26 @@ fn diff_pane(s: &State, k: &Kit, t: &Tokens) -> El {
         .decorate_row(move |s: &State, meta, row| gap_bar(s, &gap_k, &gap_t, meta, row))
         .on_visible_rows(|s: &mut State, _| s.on_visible_rows())
         .build(s, k);
-    pane.child(diff)
+    let view = s.view();
+    let height = cx.layout_size("diff-pane").map_or_else(|| cx.window_size().1 - size::HEADER_H - size::HINTS_H, |[_, h]| h);
+    let area = [width, height];
+    let split = map::split_now(s, area);
+    let stacked = view == View::Both && split.stacked;
+    let mut body = if stacked { col() } else { row() }.key("review").w_full().grow(1.0).shrink();
+    if view == View::Both {
+        let map = map::pane(s, area, k, t);
+        body = body.child(if stacked { map.w_full().h(split.map) } else { map.w(split.map).h_full() }).child(map::resize(t, &split));
+    } else if view == View::Map {
+        body = body.child(map::pane(s, area, k, t).grow(1.0).h_full());
+    }
+    // Keep the diff mounted so returning restores its scroll position and folds.
+    let file = col().key("diff-side").grow(1.0).shrink();
+    let file = if stacked { file.w_full() } else { file.h_full() };
+    body = body.child(file.child(diff).hidden(view == View::Map || details.is_some()));
+    if let Some(details) = details {
+        body = body.child(details);
+    }
+    pane.child(body)
 }
 
 /// The last `max` lines of `text`.
@@ -1291,10 +1326,12 @@ fn source_title(s: &State) -> String {
     }
 }
 
-fn toolbar(s: &State, k: &Kit, t: &Tokens) -> El {
+fn toolbar(s: &State, k: &Kit, t: &Tokens, width: f32) -> El {
     if s.changes.is_empty() {
         return el();
     }
+    const VIEWS: [View; 3] = [View::Diff, View::Map, View::Both];
+    let view = s.view();
     let current = s.current_file() + 1;
     let unit = if s.using_history() { "Patch" } else { "File" };
     let position = format!("{unit} {current} of {}", s.changes.len());
@@ -1312,23 +1349,32 @@ fn toolbar(s: &State, k: &Kit, t: &Tokens) -> El {
         .child(crumb_button(t, "next-file", &ic::CHEVRON_RIGHT, "Next file  j").disabled(current == s.changes.len())
             .on_press(|s: &mut State, tx: &mut Tx| s.step_file(true, tx)))
         .child(spacer())
-        .child(symbols_button(s, k, t))
-        .child(modes.build(k))
+        // At the smallest window with Sessions open only one control fits; `s` still works.
+        .child(if view == View::Map || width < size::DIFF_MIN_W { el() } else { modes.build(k) })
+        .child(SegmentedControl::new(&["Diff", "Map", "Both"], VIEWS.iter().position(|v| *v == view)).fit().label("View")
+            .help(0, "Read the changed lines  m").help(1, "See what changed and what uses it  m").help(2, "Show the Map beside the diff  \\")
+            .on_pick(|s: &mut State, i, tx: &mut Tx| s.show(VIEWS[i], tx)).build(k))
 }
 
-/// Lists each file's changed symbols under it in Changes, or hides them; says how many there are.
-fn symbols_button(s: &State, k: &Kit, t: &Tokens) -> El {
+/// Lists each file's changed symbols under it, or hides them. Icon only: the header is narrow, so
+/// the tooltip says how many there are.
+fn symbols_button(s: &State, t: &Tokens) -> El {
     let tally = crate::symbols::Tally::of(s.symbols.iter().flatten());
     let on = s.symbol_map;
-    let mut tip = String::from(if on { "Hide changed functions and types  m" } else { "Show changed functions and types in Changes  m" });
+    let verb = if on { "Hide" } else { "Show" };
+    let words = if tally.total() == 1 { "function or type" } else { "functions and types" };
+    let count = if tally.total() > 0 { format!("{} ", tally.total()) } else { String::new() };
+    let mut b = el().key("symbols").role("button").label("Symbols").checked(on).focusable(true)
+        .size(24.0, 24.0).center().radius(6.0)
+        .fill(if on { t.selected } else { Color::TRANSPARENT }).hover_fill(t.hover)
+        .border(1.0, if on { t.accent } else { Color::TRANSPARENT })
+        .child(icon(&ic::OUTLINE_CODE_BRACKETS, 14.0).color(if on { t.accent } else { t.text2 }))
+        .help(format!("{verb} {count}changed {words}  ⇧M"))
+        .on_press(|s: &mut State| s.symbol_map = !s.symbol_map);
     match tally.breaking {
         0 => {}
-        1 => tip.push_str("\n1 API risk"),
-        n => tip.push_str(&format!("\n{n} API risks")),
-    }
-    let mut b = toggle_button(k, t, "symbols", "Symbols", on).help(tip).on_press(|s: &mut State| s.symbol_map = !s.symbol_map);
-    if tally.total() > 0 {
-        b = b.gap(6.0).child(tabular(text(tally.total().to_string()).font(k.ty.small_medium).color(if on { t.accent } else { t.text2 })));
+        1 => b = b.help_row("1 API risk"),
+        n => b = b.help_row(format!("{n} API risks")),
     }
     b
 }
@@ -1380,12 +1426,21 @@ fn hint_bar(s: &State, k: &Kit, t: &Tokens) -> El {
             && s.current_activity().and_then(|a| a.steps.get(i)).is_some_and(|step| step.previews.len() > 1) {
             bar = bar.child(hint("j k", "Result"));
         }
+    } else if s.view() == View::Map {
+        bar = bar.child(hint("m", "Diff")).child(hint("\\", "Both")).child(hint("⇧ M", "Symbols"));
+        if s.map.focus.is_some() {
+            bar = bar.child(hint("Esc", "All files"));
+        }
     } else {
         bar = bar.child(hint("j k", "File"))
             .child(hint("n p", "Hunk"))
             .child(hint("v", "Mark viewed"))
             .child(hint("s", split_words))
-            .child(hint("m", "Symbols"))
+            .children(if s.view() == View::Both {
+                [hint("m", "Diff"), hint("\\", "Map only")]
+            } else {
+                [hint("m", "Map"), hint("⇧ M", "Symbols")]
+            })
             .child(hint("f", if s.context_action(s.current_file()) == Some(Context::ChangesOnly) { "Changes only" } else { "Full file" }));
     }
     if s.current_activity().and_then(Activity::last_run).is_some() {

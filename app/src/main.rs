@@ -9,6 +9,7 @@
 mod activity;
 mod client;
 mod fixture;
+mod map;
 mod model;
 mod symbols;
 mod state;
@@ -64,6 +65,8 @@ fn main() {
             ("failed", fixture::failed),
             ("done", fixture::done),
             ("git", fixture::git),
+            ("linked", fixture::linked),
+            ("linked-large", fixture::linked_large),
             ("read", |s| {
                 fixture::demo(s);
                 s.inspect(1);

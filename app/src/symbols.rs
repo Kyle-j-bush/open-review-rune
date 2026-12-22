@@ -446,9 +446,21 @@ struct Found {
     new: HashMap<String, Seen>,
     /// Bodies touched, with the new-side line of the first touch.
     touched: HashMap<String, (Kind, bool, u32)>,
+    /// Test functions, as far as the patch shows.
+    tests: std::collections::HashSet<String>,
+    /// Each symbol's lines on each side, kept only when [`patch_code`] asks.
+    code: Option<HashMap<String, [String; 2]>>,
 }
 
 impl Found {
+    fn keep(&mut self, key: &str, side: Side, line: &str) {
+        if let Some(code) = &mut self.code {
+            let text = &mut code.entry(key.to_owned()).or_default()[usize::from(side == Side::New)];
+            text.push_str(line);
+            text.push('\n');
+        }
+    }
+
     fn note(&mut self, key: &str) {
         if self.known.insert(key.to_owned()) {
             self.order.push(key.to_owned());
@@ -483,6 +495,7 @@ fn scan(lang: Lang, side: Side, stream: &[Line<'_>], context: Option<&str>, foun
     }
     let base = open.len();
     let mut doc_pending: Option<u32> = None;
+    let mut marked_test = false;
     for (i, line) in stream.iter().enumerate() {
         let code = line.code;
         if code.trim().is_empty() {
@@ -496,6 +509,7 @@ fn scan(lang: Lang, side: Side, stream: &[Line<'_>], context: Option<&str>, foun
             open.pop();
         }
         if is_note(lang, code) {
+            marked_test |= trimmed.starts_with("#[test") || trimmed.starts_with("#[cfg(test)");
             if line.changed {
                 doc_pending.get_or_insert(line.new);
             }
@@ -505,13 +519,22 @@ fn scan(lang: Lang, side: Side, stream: &[Line<'_>], context: Option<&str>, foun
         if let Some(d) = decl(lang, code) {
             // Inside a function, nested helpers and closures belong to it.
             let enclosing_fn = open.iter().rev().find(|o| o.indent < depth && o.kind == Kind::Function);
-            if enclosing_fn.is_some() && lang != Lang::Python {
+            if let Some(outer) = enclosing_fn.filter(|_| lang != Lang::Python) {
+                found.keep(&outer.key, side, code);
                 if line.changed {
                     touch(found, enclosing_fn.map(|o| (o.key.clone(), o.kind, o.public)), line.new);
                 }
                 continue;
             }
             let name = qualify(lang, container, d.name);
+            let test = std::mem::take(&mut marked_test)
+                || (d.kind == Kind::Module && matches!(d.name, "tests" | "test"))
+                || (lang == Lang::Python && d.name.starts_with("test_")) || (lang == Lang::Go && d.name.starts_with("Test"))
+                || open.iter().any(|o| o.indent < depth && found.tests.contains(&o.key));
+            if test {
+                found.tests.insert(name.clone());
+            }
+            found.keep(&name, side, code);
             // A member is public when it and its type are.
             let public = d.public && !d.private && container.is_none_or(|c| c.public || c.kind == Kind::Module || lang == Lang::Rust);
             if d.declares {
@@ -529,6 +552,9 @@ fn scan(lang: Lang, side: Side, stream: &[Line<'_>], context: Option<&str>, foun
             continue;
         }
         doc_pending = None;
+        if let Some(o) = open.last() {
+            found.keep(&o.key, side, code);
+        }
         if line.changed {
             let owner = open.last().map(|o| (o.key.clone(), o.kind, o.public));
             touch(found, owner, line.new);
@@ -542,11 +568,16 @@ fn touch(found: &mut Found, owner: Option<(String, Kind, bool)>, new_line: u32) 
     found.touched.entry(key).or_insert((kind, public, new_line));
 }
 
-/// The symbols `patch` (a unified diff of `file`) changed, most important first. Empty for
-/// languages it can't read.
-pub fn changed_symbols(file: &str, patch: &str) -> Vec<SymbolChange> {
-    let Some(lang) = lang_of(file) else { return Vec::new() };
-    let mut found = Found::default();
+/// Each symbol's lines in `patch`, before and after, and which symbols are tests. For patches that
+/// hold only part of a file.
+pub fn patch_code(file: &str, patch: &str) -> (HashMap<String, [String; 2]>, std::collections::HashSet<String>) {
+    let Some(lang) = lang_of(file) else { return Default::default() };
+    let found = read(lang, patch, true);
+    (found.code.unwrap_or_default(), found.tests)
+}
+
+fn read(lang: Lang, patch: &str, keep_code: bool) -> Found {
+    let mut found = Found { code: keep_code.then(HashMap::new), ..Found::default() };
     let mut hunk: Option<(Option<&str>, u32, u32)> = None;
     let mut old: Vec<Line<'_>> = Vec::new();
     let mut new: Vec<Line<'_>> = Vec::new();
@@ -588,7 +619,14 @@ pub fn changed_symbols(file: &str, patch: &str) -> Vec<SymbolChange> {
         }
     }
     flush(hunk, &mut old, &mut new, &mut found);
+    found
+}
 
+/// The symbols `patch` (a unified diff of `file`) changed, most important first. Empty for
+/// languages it can't read.
+pub fn changed_symbols(file: &str, patch: &str) -> Vec<SymbolChange> {
+    let Some(lang) = lang_of(file) else { return Vec::new() };
+    let found = read(lang, patch, false);
     let mut out = Vec::new();
     for key in &found.order {
         let (before, after) = (found.old.get(key), found.new.get(key));
