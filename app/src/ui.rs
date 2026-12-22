@@ -1428,7 +1428,9 @@ fn hint_bar(s: &State, k: &Kit, t: &Tokens) -> El {
         }
     } else if s.view() == View::Map {
         bar = bar.child(hint("m", "Diff")).child(hint("\\", "Both")).child(hint("⇧ M", "Symbols"));
-        if s.map.focus.is_some() {
+        if s.map.pick.is_some() {
+            bar = bar.child(hint("Esc", "Close details"));
+        } else if s.map.focus.is_some() {
             bar = bar.child(hint("Esc", "All files"));
         }
     } else {

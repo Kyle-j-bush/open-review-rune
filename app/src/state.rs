@@ -702,9 +702,43 @@ impl State {
 
     /// Scrolls the diff to `file`'s line `line` (on the old side when `old_side`).
     pub fn jump_to_symbol(&mut self, file: usize, line: u32, old_side: bool, tx: &mut Tx) {
+        self.go_to_line(file, line, old_side, tx);
+        self.show_on_map(file, self.map.item_at(file, line, old_side), tx);
+    }
+
+    fn go_to_line(&mut self, file: usize, line: u32, old_side: bool, tx: &mut Tx) {
         let side = if old_side { Side::Old } else { Side::New };
         self.go_to(file, Some(LineRef::new(side, line)), tx);
-        self.show_on_map(file, tx);
+    }
+
+    /// Shows a symbol's details under the Map. Beside the diff, the diff goes to `line` too.
+    pub fn explore(&mut self, at: crate::map::At, (file, line, old_side): (usize, u32, bool), tx: &mut Tx) {
+        if self.view() == View::Both {
+            self.go_to_line(file, line, old_side, tx);
+        }
+        self.map.set_pick(Some(at), tx);
+        self.show_pick(tx);
+    }
+
+    /// Opens a use that has no row on the Map: a test, or code that didn't change. Beside the diff
+    /// the details stay, so the next one is a click away.
+    pub fn open_use(&mut self, file: usize, line: u32, old_side: bool, tx: &mut Tx) {
+        self.go_to_line(file, line, old_side, tx);
+    }
+
+    pub fn close_details(&mut self, tx: &mut Tx) {
+        self.map.set_pick(None, tx);
+    }
+
+    /// Pans the Map to the picked symbol's card, in the room its details leave.
+    fn show_pick(&mut self, tx: &mut Tx) {
+        let Some(path) = self.map.picked_path() else { return };
+        tx.read_layout("diff-pane", move |s: &mut State, rect, tx| {
+            if let Some([_, _, w, h]) = rect {
+                s.map.measure([w, h]);
+            }
+            s.map.reveal(&path, tx);
+        });
     }
 
     // ---- where the reader is ----
@@ -730,13 +764,20 @@ impl State {
     /// Scrolls `file`'s header to the top and makes it the current file.
     pub fn go_to_file(&mut self, file: usize, tx: &mut Tx) {
         self.go_to(file, None, tx);
-        self.show_on_map(file, tx);
+        self.show_on_map(file, None, tx);
     }
 
-    /// Brings `file` into view on the Map beside the diff. Only for places you go yourself:
-    /// scrolling and live refreshes leave the Map where it is.
-    fn show_on_map(&mut self, file: usize, tx: &mut Tx) {
-        if self.view() == View::Both && let Some(c) = self.changes.get(file) {
+    /// Brings `file` into view on the Map beside the diff, with the details of the symbol you went
+    /// to, if any. Only for places you go yourself: scrolling and live refreshes leave the Map
+    /// where it is.
+    fn show_on_map(&mut self, file: usize, symbol: Option<crate::map::At>, tx: &mut Tx) {
+        if self.view() != View::Both {
+            return;
+        }
+        self.map.set_pick(symbol, tx);
+        if symbol.is_some() {
+            self.show_pick(tx);
+        } else if let Some(c) = self.changes.get(file) {
             self.map.reveal(&c.file, tx);
         }
     }
@@ -778,7 +819,7 @@ impl State {
         if self.diff.next_hunk(forward, tx) {
             let file = self.diff.visible_file();
             self.target = Some(Target { file, line: None, seen: false });
-            self.show_on_map(file, tx);
+            self.show_on_map(file, None, tx);
         }
     }
 
@@ -1263,6 +1304,7 @@ impl State {
                 self.picker = None;
             }
             Key::Escape if self.preview.is_some() => self.preview = None,
+            Key::Escape if self.view() != View::Diff && self.map.pick.is_some() => self.close_details(tx),
             Key::Escape if self.map.open && self.map.focus.is_some() => self.map.set_focus(None, tx),
             Key::Escape if self.view() != View::Diff => self.show(View::Diff, tx),
             Key::Escape if self.edit_pick.is_some() => self.pick_edit(None),

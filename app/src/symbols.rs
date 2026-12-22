@@ -564,8 +564,9 @@ fn scan(lang: Lang, side: Side, stream: &[Line<'_>], context: Option<&str>, foun
         while open.len() > base && open.last().is_some_and(|o| depth < o.indent || (depth == o.indent && !closer)) {
             open.pop();
         }
+        let noted = line.code.trim_start();
+        marked_test |= noted.starts_with("#[test") || noted.starts_with("#[cfg(test)");
         if is_note(lang, code) {
-            marked_test |= trimmed.starts_with("#[test") || trimmed.starts_with("#[cfg(test)");
             if line.changed {
                 doc_pending.get_or_insert(line.new);
             }

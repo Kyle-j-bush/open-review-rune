@@ -1,7 +1,8 @@
 //! The Map (`m`): changed files as cards, with lines from each symbol to what it uses. A large
 //! change opens as a list instead, and draws only the file you pick with the files it links to.
 //! Beside the diff (`\`) the two follow each other: the file and symbol you're reading are marked
-//! here, and picking one here scrolls the diff to it.
+//! here, and picking one here scrolls the diff to it. A picked symbol's details show underneath:
+//! what it's for, what uses it, what it uses and its tests.
 
 use std::collections::BTreeMap;
 use std::rc::Rc;
@@ -13,7 +14,7 @@ use rune_kit::node_graph::{EdgeStroke, GraphEdge, GraphNode, GridStyle, NodeGrap
 use rune_theme_opencode::icons as ic;
 
 use super::{button, counts, spacer, split_path, status_glyph, symbols, tabular};
-use crate::map::{Card, Item, Link, Map};
+use crate::map::{At, Card, Item, Link, Map, Ref};
 use crate::model::Change;
 use crate::state::{State, View};
 use crate::symbols::{Delta, SymbolChange};
@@ -34,6 +35,8 @@ const CARD_LIMIT: usize = 12;
 const LINK_LIMIT: usize = 24;
 /// Rows a card shows before the rest fold into "N more".
 const ROW_LIMIT: usize = 6;
+/// Rows each list in the details shows before "N more".
+const REF_LIMIT: usize = 30;
 const MIN_SCALE: f32 = 0.4;
 const MAX_SCALE: f32 = 1.5;
 /// Beside the diff, fitting stops here so names stay readable: two columns of cards fit, and the
@@ -50,6 +53,8 @@ pub struct MapView {
     share: f32,
     /// The file drawn on its own with the files it links to.
     pub focus: Option<String>,
+    /// The symbol whose details show.
+    pub pick: Option<At>,
     pub map: Option<Rc<Map>>,
     /// The cards on the canvas; empty while the list shows.
     shown: Vec<usize>,
@@ -66,6 +71,7 @@ impl Default for MapView {
             beside: false,
             share: 0.6,
             focus: None,
+            pick: None,
             map: None,
             shown: Vec::new(),
             graph: NodeGraphState::default(),
@@ -84,6 +90,7 @@ impl MapView {
         self.job.cancel();
         self.map = None;
         self.focus = None;
+        self.pick = None;
         self.shown.clear();
     }
 
@@ -94,6 +101,12 @@ impl MapView {
     /// Takes a finished map. Returns whether one arrived.
     pub fn poll(&mut self, tx: &mut Tx) -> bool {
         let Some(map) = self.job.take() else { return false };
+        // A live refresh keeps the details open, by name: rows move.
+        let was = self.pick.and_then(|at| Some((self.picked_path()?, self.map.as_ref()?.item(at)?.change.name.clone())));
+        self.pick = was.and_then(|(path, name)| {
+            let c = map.cards.iter().position(|c| c.path == path)?;
+            Some((c, map.cards[c].items.iter().position(|i| i.change.name == name)?))
+        });
         self.map = Some(Rc::new(map));
         self.draw(tx);
         true
@@ -101,6 +114,27 @@ impl MapView {
 
     pub fn needs_fit(&self) -> bool {
         self.unfitted
+    }
+
+    pub fn item_at(&self, patch: usize, line: u32, old_side: bool) -> Option<At> {
+        self.map.as_ref()?.item_at(patch, line, old_side)
+    }
+
+    pub fn picked_path(&self) -> Option<String> {
+        Some(self.map.as_ref()?.cards.get(self.pick?.0)?.path.clone())
+    }
+
+    /// Shows a symbol's details and its links, or none.
+    pub fn set_pick(&mut self, pick: Option<At>, tx: &mut Tx) {
+        if self.pick != pick {
+            self.pick = pick;
+            self.draw(tx);
+        }
+    }
+
+    /// Tells the graph how much room the review area, `area` with its toolbar, leaves it.
+    pub fn measure(&self, area: [f32; 2]) {
+        self.graph.measure_viewport(canvas_size(area, self), FIT_PAD, MIN_SCALE, MAX_SCALE);
     }
 
     pub fn set_focus(&mut self, path: Option<String>, tx: &mut Tx) {
@@ -158,7 +192,7 @@ impl MapView {
             None => Vec::new(),
         };
         let camera = self.graph.viewport_snapshot();
-        self.graph = graph(&map, &self.shown, focus);
+        self.graph = graph(&map, &self.shown, focus, self.pick);
         if self.shown.is_empty() {
             return;
         }
@@ -189,21 +223,33 @@ pub fn split([w, h]: [f32; 2], share: f32) -> Split {
     Split { stacked, map: min + (travel * share).round(), travel }
 }
 
-/// The canvas inside a review area of `[w, h]`, toolbar included.
-fn canvas_size([w, h]: [f32; 2], view: &MapView) -> [f32; 2] {
+/// The Map's pane inside a review area of `[w, h]`, toolbar included.
+fn pane_size([w, h]: [f32; 2], view: &MapView) -> [f32; 2] {
     let h = h - size::TOOLBAR_H;
-    let [w, h] = match split([w, h], view.share) {
+    match split([w, h], view.share) {
         _ if !view.beside => [w, h],
         s if s.stacked => [w, s.map],
         s => [s.map, h],
-    };
-    [w.max(1.0), (h - FOOT_H).max(1.0)]
+    }
+}
+
+/// The details take at most half the pane.
+fn details_h(pane_h: f32) -> f32 {
+    size::DETAILS_H.min((pane_h / 2.0).floor())
+}
+
+/// The canvas in that pane, over the details and the footer.
+fn canvas_size(area: [f32; 2], view: &MapView) -> [f32; 2] {
+    let [w, h] = pane_size(area, view);
+    let details = if view.pick.is_some() { details_h(h) } else { 0.0 };
+    [w.max(1.0), (h - FOOT_H - details).max(1.0)]
 }
 
 // ---------- layout ----------
 
-/// The rows a card shows, most important first, and how many it folds away. `all` shows each one.
-fn shown_rows(card: &Card, all: bool) -> (Vec<usize>, usize) {
+/// The rows a card shows, most important first, and how many it folds away. `all` shows each one,
+/// and `pick` always shows.
+fn shown_rows(card: &Card, all: bool, pick: Option<usize>) -> (Vec<usize>, usize) {
     let mut order: Vec<usize> = (0..card.items.len()).collect();
     if all || order.len() <= ROW_LIMIT {
         return (order, 0);
@@ -216,6 +262,9 @@ fn shown_rows(card: &Card, all: bool) -> (Vec<usize>, usize) {
     });
     let more = order.len() - ROW_LIMIT;
     order.truncate(ROW_LIMIT);
+    if let Some(pick) = pick.filter(|p| !order.contains(p)) {
+        order[ROW_LIMIT - 1] = pick;
+    }
     (order, more)
 }
 
@@ -230,8 +279,8 @@ fn item_h(item: &Item) -> f32 {
     if signatures(&item.change).is_some() { ROW_H + 2.0 * SIG_H + 4.0 } else { ROW_H }
 }
 
-fn card_h(card: &Card, all: bool) -> f32 {
-    let (rows, more) = shown_rows(card, all);
+fn card_h(card: &Card, all: bool, pick: Option<usize>) -> f32 {
+    let (rows, more) = shown_rows(card, all, pick);
     let extra = usize::from(more > 0) + usize::from(card.tests > 0);
     HEAD_H + rows.iter().map(|&i| item_h(&card.items[i])).sum::<f32>() + extra as f32 * ROW_H + CARD_PAD
 }
@@ -297,14 +346,19 @@ fn place(heights: &[f32], links: &[(usize, usize)]) -> Vec<[f32; 2]> {
     at
 }
 
-fn graph(map: &Map, shown: &[usize], focus: Option<usize>) -> NodeGraphState {
+/// The part of `pick` on card `c`.
+fn pick_on(pick: Option<At>, c: usize) -> Option<usize> {
+    pick.filter(|p| p.0 == c).map(|p| p.1)
+}
+
+fn graph(map: &Map, shown: &[usize], focus: Option<usize>, pick: Option<At>) -> NodeGraphState {
     let slot: BTreeMap<usize, usize> = shown.iter().enumerate().map(|(i, &c)| (c, i)).collect();
     // On a focused canvas, only the picked file's links.
     let edges: Vec<_> = map.edges.iter()
         .filter(|e| e.from.0 != e.to.0 && slot.contains_key(&e.from.0) && slot.contains_key(&e.to.0))
         .filter(|e| focus.is_none_or(|f| e.from.0 == f || e.to.0 == f))
         .collect();
-    let heights: Vec<f32> = shown.iter().map(|&c| card_h(&map.cards[c], focus == Some(c))).collect();
+    let heights: Vec<f32> = shown.iter().map(|&c| card_h(&map.cards[c], focus == Some(c), pick_on(pick, c))).collect();
     let mut pairs: Vec<_> = edges.iter().map(|e| (slot[&e.from.0], slot[&e.to.0])).collect();
     pairs.sort_unstable();
     pairs.dedup();
@@ -315,7 +369,7 @@ fn graph(map: &Map, shown: &[usize], focus: Option<usize>) -> NodeGraphState {
         let mut node = GraphNode::new(c.to_string(), card.path.clone(), at).size(CARD_W, h).draggable(false).selectable(false);
         let mut ports = vec![(String::new(), HEAD_H / 2.0)];
         let mut y = HEAD_H;
-        for i in shown_rows(card, focus == Some(c)).0 {
+        for i in shown_rows(card, focus == Some(c), pick_on(pick, c)).0 {
             ports.push((i.to_string(), y + ROW_H / 2.0));
             y += item_h(&card.items[i]);
         }
@@ -327,25 +381,28 @@ fn graph(map: &Map, shown: &[usize], focus: Option<usize>) -> NodeGraphState {
         }
         g.add_node(node);
     }
-    // A folded row's lines, and every line past the limit, join the cards' headers.
+    // A folded row's lines, and every line past the limit, join the cards' headers. The picked
+    // symbol's own lines always show which rows they join.
     let whole = edges.len() > LINK_LIMIT;
-    let end = |(c, i): (usize, usize)| {
-        let row = !whole && shown_rows(&map.cards[c], focus == Some(c)).0.contains(&i);
+    let end = |(c, i): At, own: bool| {
+        let row = (own || !whole) && shown_rows(&map.cards[c], focus == Some(c), pick_on(pick, c)).0.contains(&i);
         (c, if row { i.to_string() } else { String::new() })
     };
     let mut lines = BTreeMap::new();
     for e in edges {
-        lines.entry((end(e.from), end(e.to))).and_modify(|x| if *x != e.link { *x = Link::Same }).or_insert(e.link);
+        let own = pick.is_some_and(|p| e.from == p || e.to == p);
+        lines.entry((own, end(e.from, own), end(e.to, own))).and_modify(|x| if *x != e.link { *x = Link::Same }).or_insert(e.link);
     }
-    for (n, (((a, from), (b, to)), link)) in lines.into_iter().enumerate() {
+    for (n, ((own, (a, from), (b, to)), link)) in lines.into_iter().enumerate() {
         let mut edge = GraphEdge::new(n.to_string(), PortEndpoint::new(a.to_string(), format!("out{from}")), PortEndpoint::new(b.to_string(), format!("in{to}")));
         edge.selectable = false;
         // Tones, not colors, so the lines follow a theme change.
         let (tone, stroke) = match link {
-            Link::Same => (PortTone::Neutral, EdgeStroke::new().with_opacity(0.45).with_width(1.0)),
+            Link::Same => (PortTone::Neutral, EdgeStroke::new().with_opacity(if own { 1.0 } else { 0.45 }).with_width(1.0)),
             Link::Added => (PortTone::Success, EdgeStroke::new().with_width(1.5)),
             Link::Removed => (PortTone::Danger, EdgeStroke::new().with_width(1.5).with_dash([4.0, 4.0])),
         };
+        let stroke = if pick.is_some() && !own { stroke.with_opacity(0.15) } else { stroke };
         g.add_edge_with_stroke(edge.tone(tone), stroke);
     }
     g
@@ -416,19 +473,27 @@ fn item_row(k: &Kit, t: &Tokens, c: usize, i: usize, path: &str, item: &Item, on
     if on {
         out = out.child(rail(t, ROW_H));
     }
-    let (patch, line, old_side) = (item.patch, change.line, change.old_side);
-    out.on_press(move |s: &mut State, tx: &mut Tx| s.jump_to_symbol(patch, line, old_side, tx))
+    let to = (item.patch, change.line, change.old_side);
+    out.on_press(move |s: &mut State, tx: &mut Tx| {
+        // In the Map alone the first press shows the details, the next one opens the diff.
+        if s.view() == View::Map && s.map.pick == Some((c, i)) {
+            s.jump_to_symbol(to.0, to.1, to.2, tx);
+        } else {
+            s.explore((c, i), to, tx);
+        }
+    })
 }
 
 fn quiet_row(k: &Kit, t: &Tokens, words: String) -> El {
     row().w_full().h(ROW_H).pl(30.0).pr(10.0).items_center().child(text(words).font(k.ty.small_medium).color(t.text3))
 }
 
-fn card_el(k: &Kit, t: &Tokens, c: usize, card: &Card, all: bool, current: bool, here: Option<Here>) -> El {
+#[allow(clippy::too_many_arguments)]
+fn card_el(k: &Kit, t: &Tokens, c: usize, card: &Card, all: bool, current: bool, here: Option<Here>, pick: Option<usize>) -> El {
     let patch = card.patch;
-    let (rows, more) = shown_rows(card, all);
+    let (rows, more) = shown_rows(card, all, pick);
     // One selection: a symbol takes it from its file, as in Changes.
-    let picked = rows.iter().copied().find(|&i| current && is_here(&card.items[i], here));
+    let picked = pick.or_else(|| rows.iter().copied().find(|&i| current && is_here(&card.items[i], here)));
     let on = current && picked.is_none();
     let (dir, name) = split_path(&card.path);
     let head = row().key(format!("map-card-{c}")).w_full().h(HEAD_H).px(10.0).gap(8.0).items_center()
@@ -536,6 +601,82 @@ fn list(k: &Kit, t: &Tokens, map: Rc<Map>, current: Option<String>, narrow: bool
     col().key("map-list").w_full().grow(1.0).shrink().px(4.0).py(4.0).scroll(ScrollSpec { stick_bottom: false }).child(rows)
 }
 
+// ---------- the picked symbol ----------
+
+/// One end of a link in the details: a press goes to it, and shows its own details when it has a
+/// row on the Map.
+fn ref_row(k: &Kit, t: &Tokens, key: String, r: &Ref) -> El {
+    let slot = el().size(12.0, 16.0).center();
+    let (glyph, what) = match r.link {
+        Some(Link::Added) => (slot.child(text("+").font(k.ty.ui_medium).color(t.added)), "New use"),
+        Some(Link::Removed) => (slot.child(text("−").font(k.ty.ui_medium).color(t.deleted)), "Dropped use"),
+        Some(Link::Same) => (slot, "Used before too"),
+        None => (slot, "Not changed"),
+    };
+    let file = split_path(&r.path).1.to_owned();
+    let mut out = row().key(key).w_full().h(ROW_H).px(12.0).gap(8.0).items_center()
+        .role("button").focusable(true).press_on_return().label(format!("{}, {}, {what}", r.name, r.path))
+        .help(what).help_row(format!("{}{}:{}", if r.old_side { "old " } else { "" }, r.path, r.line))
+        .hover_fill(t.hover).focus_ring(2.0, -2.0, t.accent)
+        .child(glyph)
+        .child(text(r.name.clone()).font(k.ty.mono).color(if r.link == Some(Link::Removed) { t.text3 } else { t.text }).max_lines(1).shrink().elide_middle())
+        .child(text(file).font(k.ty.small).color(t.text3).max_lines(1).shrink())
+        .child(spacer());
+    if r.link.is_none() {
+        out = out.child(text("Not changed").font(k.ty.small).color(t.text3).max_lines(1));
+    }
+    let (at, to) = (r.at, (r.patch, r.line, r.old_side));
+    out.on_press(move |s: &mut State, tx: &mut Tx| match at {
+        Some(at) => s.explore(at, to, tx),
+        None => s.open_use(to.0, to.1, to.2, tx),
+    })
+}
+
+fn ref_list(k: &Kit, t: &Tokens, title: &str, refs: &[Ref]) -> El {
+    let count = if refs.is_empty() { text("None in the changed files") } else { tabular(text(refs.len().to_string())) };
+    let mut out = col().w_full().child(row().w_full().h(ROW_H).px(12.0).gap(8.0).items_center()
+        .child(super::label(k, t, title)).child(count.font(k.ty.small).color(t.text3)));
+    for (i, r) in refs.iter().take(REF_LIMIT).enumerate() {
+        out = out.child(ref_row(k, t, format!("map-ref-{title}-{i}"), r));
+    }
+    if refs.len() > REF_LIMIT {
+        out = out.child(quiet_row(k, t, format!("{} more", refs.len() - REF_LIMIT)));
+    }
+    out
+}
+
+/// What the picked symbol is for and what it connects to.
+fn details(s: &State, k: &Kit, t: &Tokens, map: &Map, at: At, wide: bool) -> Option<El> {
+    let item = map.item(at)?;
+    let change = &item.change;
+    let about = map.about(at);
+    let mut head = row().w_full().h(size::TOOLBAR_H).pl(12.0).pr(8.0).gap(8.0).items_center()
+        .child(text(change.name.clone()).font(k.ty.mono).color(t.text).max_lines(1).shrink().elide_middle())
+        .child(text(symbols::change_words(change.delta)).font(k.ty.small).color(t.text2).max_lines(1));
+    if change.breaking() {
+        head = head.child(symbols::risk_tag(k, t, "Callers of this public API may break".to_owned()));
+    }
+    head = head.child(spacer());
+    if s.view() == View::Map {
+        let to = (item.patch, change.line, change.old_side);
+        head = head.child(button(k, t, "map-details-open", "Show in diff").on_press(move |s: &mut State, tx: &mut Tx| s.jump_to_symbol(to.0, to.1, to.2, tx)));
+    }
+    head = head.child(super::crumb_button(t, "map-details-close", &ic::CLOSE, "Close details  Esc").on_press(|s: &mut State, tx: &mut Tx| s.close_details(tx)));
+    // A new symbol to read starts at the top.
+    let mut body = col().key(format!("map-details-{}-{}", at.0, at.1)).w_full().grow(1.0).shrink().pb(8.0).scroll(ScrollSpec { stick_bottom: false });
+    let mut intro = col().w_full().px(12.0).pb(4.0).gap(4.0);
+    if let Some(doc) = &item.doc {
+        intro = intro.child(text(doc.clone()).font(k.ty.ui).color(t.text2).wrap().selectable(true));
+    }
+    if let Some(sig) = change.new.as_ref().or(change.old.as_ref()) {
+        intro = intro.child(text(sig.clone()).font(k.ty.mono).color(t.text3).wrap().selectable(true));
+    }
+    let lists = [("Used by", &about.used_by), ("Uses", &about.uses), ("Tests", &about.tests)].map(|(title, refs)| ref_list(k, t, title, refs));
+    // Side by side when there's room, so all three show at once.
+    body = body.child(intro).child(if wide { row().w_full().items_start().children(lists.map(|l| l.w(0.0).grow(1.0))) } else { col().w_full().children(lists) });
+    Some(col().key("map-details").w_full().fill(t.list).border_sides([1.0, 0.0, 0.0, 0.0], t.border).child(head).child(body))
+}
+
 // ---------- the pane ----------
 
 fn footer(k: &Kit, t: &Tokens, map: &Map, focused: bool) -> El {
@@ -620,7 +761,9 @@ pub fn pane(s: &State, area: [f32; 2], k: &Kit, t: &Tokens) -> El {
         let narrow = canvas_size(area, &s.map)[0] < size::LIST_WIDE_W;
         return out.child(list(k, t, map, current, narrow)).child(foot);
     }
-    let focus = s.map.focus.clone();
+    let (focus, pick) = (s.map.focus.clone(), s.map.pick);
+    let [w, h] = pane_size(area, &s.map);
+    let about = pick.and_then(|at| details(s, k, t, &map, at, w >= size::LIST_WIDE_W)).map(|d| d.h(details_h(h)));
     let (kit, tok) = (k.clone(), *t);
     let canvas = NodeGraph::new(|s: &mut State| &mut s.map.graph)
         .key("map-graph").label("Changed code").read_only(true).grid(GridStyle::None).edge_width(1.5)
@@ -634,11 +777,11 @@ pub fn pane(s: &State, area: [f32; 2], k: &Kit, t: &Tokens) -> El {
         .node_view(move |node, _, _| {
             let c = node.id.as_str().parse::<usize>().unwrap_or(usize::MAX);
             map.cards.get(c).map_or_else(el, |card| {
-                card_el(&kit, &tok, c, card, focus.as_ref() == Some(&card.path), current.as_ref() == Some(&card.path), here)
+                card_el(&kit, &tok, c, card, focus.as_ref() == Some(&card.path), current.as_ref() == Some(&card.path), here, pick_on(pick, c))
             })
         })
         .build(&s.map.graph, canvas_size(area, &s.map), k);
-    out.child(col().key("map-canvas").w_full().grow(1.0).shrink().child(canvas)).child(foot)
+    out.child(col().key("map-canvas").w_full().grow(1.0).shrink().child(canvas)).children(about).child(foot)
 }
 
 #[cfg(test)]
@@ -710,9 +853,64 @@ mod tests {
         let i = map.cards[c].items.iter().position(|i| i.change.old_side).expect("a removal");
         let item = map.cards[c].items[i].clone();
         click(&mut rt, &format!("map-item-{c}-{i}"));
+        assert!(rt.state.view() == View::Map && rt.find("map-details").is_some(), "its details first");
+        click(&mut rt, "map-details-open");
         assert!(!rt.state.map.open, "going somewhere leaves the Map");
         let (file, at) = rt.state.current_line().expect("on a line");
         assert_eq!((file, at.line, at.side), (item.patch, item.change.line, rune_kit::diff::Side::Old));
+    }
+
+    fn at(rt: &rune::Runtime<State>, file: &str, name: &str) -> At {
+        let c = card(rt, file);
+        let map = rt.state.map.map.as_ref().expect("a map");
+        (c, map.cards[c].items.iter().position(|i| i.change.name == name).expect(name))
+    }
+
+    #[test]
+    fn details_walk_from_symbol_to_symbol() {
+        let mut rt = opened(crate::fixture::linked, View::Map);
+        let (send, deliver) = (at(&rt, "client.rs", "Client::send_with_retry"), at(&rt, "webhooks.rs", "deliver"));
+        click(&mut rt, &format!("map-item-{}-{}", send.0, send.1));
+        let map = rt.state.map.map.clone().expect("a map");
+        assert!(map.item(send).and_then(|i| i.doc.as_deref()).is_some_and(|d| d.starts_with("Sends `request`")));
+        let i = map.about(send).used_by.iter().position(|r| r.at == Some(deliver)).expect("deliver uses it");
+        click(&mut rt, &format!("map-ref-Used by-{i}"));
+        assert_eq!((rt.state.map.pick, rt.state.view()), (Some(deliver), View::Map));
+        let (canvas, details, head) = (rect(&rt, "map-canvas"), rect(&rt, "map-details"), rect(&rt, &format!("map-card-{}", deliver.0)));
+        assert!(canvas[1] + canvas[3] <= details[1] + 0.5 && head[1] + head[3] <= details[1], "{canvas:?} {details:?} {head:?}");
+        press(&mut rt, rune::Key::Escape);
+        assert!(rt.state.map.pick.is_none() && rt.state.map.open, "Esc closes the details first");
+    }
+
+    #[test]
+    fn beside_the_diff_a_use_goes_to_the_line_of_the_call() {
+        let mut rt = opened(crate::fixture::linked, View::Both);
+        let (send, deliver) = (at(&rt, "client.rs", "Client::send_with_retry"), at(&rt, "webhooks.rs", "deliver"));
+        rt.state.explore(send, (6, 14, false), &mut Tx::default());
+        rt.invalidate();
+        settle(&mut rt);
+        let map = rt.state.map.map.clone().expect("a map");
+        let i = map.about(send).used_by.iter().position(|r| r.at == Some(deliver)).expect("deliver uses it");
+        click(&mut rt, &format!("map-ref-Used by-{i}"));
+        let (file, at) = rt.state.current_line().expect("on a line");
+        assert_eq!((rt.state.changes[file].file.as_str(), at.line), ("src/api/webhooks.rs", 4), "the call, not the declaration");
+        // Unchanged code has no row: the diff goes there and the details stay.
+        let i = map.about(deliver).used_by.iter().position(|r| r.name == "deliver_all").expect("deliver_all");
+        click(&mut rt, &format!("map-ref-Used by-{i}"));
+        assert_eq!((rt.state.current_line().map(|(_, at)| at.line), rt.state.map.pick), (Some(10), Some(deliver)));
+        press(&mut rt, text_key("j"));
+        assert!(rt.state.map.pick.is_none(), "another file, other details");
+    }
+
+    #[test]
+    fn a_picked_symbol_shows_even_when_its_card_folds_it() {
+        let changes = [Change { file: "a.rs".into(), patch: format!("@@ -0,0 +1,9 @@\n{}", (0..9).map(|i| format!("+pub fn f_{i}() {{}}\n")).collect::<String>()).into(),
+            additions: 9, deletions: 0, status: crate::model::Status::Added, truncated: false }];
+        let map = crate::map::build(&changes, &[crate::symbols::changed_symbols("a.rs", &changes[0].patch)]);
+        let folded = shown_rows(&map.cards[0], false, None).0;
+        let hidden = (0..9).find(|i| !folded.contains(i)).expect("one is folded");
+        let (rows, more) = shown_rows(&map.cards[0], false, Some(hidden));
+        assert!(rows.contains(&hidden) && rows.len() == ROW_LIMIT && more == 3);
     }
 
     #[test]
