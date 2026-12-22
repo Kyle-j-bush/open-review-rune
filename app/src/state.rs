@@ -32,6 +32,9 @@ const EVENT_KINDS: &[&str] = &[
 
 /// Wakes `poll` so the elapsed clock and "4m ago" times move on their own.
 const CLOCK_WAKE: WakeKey = WakeKey::new(1);
+const JUMP_WAKE: WakeKey = WakeKey::new(2);
+/// How long a jump's highlight takes to fade, in seconds.
+pub const JUMP_FADE: f64 = 0.65;
 
 /// Unchanged lines kept around each change; the rest fold into an expandable row.
 const CONTEXT_LINES: u32 = 3;
@@ -108,10 +111,15 @@ pub struct Target {
     pub seen: bool,
 }
 
-pub struct HeaderFade {
+/// The one pulse that shows where a deliberate jump landed.
+pub struct Jump {
     pub id: u64,
+    /// A symbol's last line, on the side of [`Target::line`]; `None` marks the whole file.
+    pub end: Option<u32>,
+    /// Full until the fade. Not a `Live::pulse`: rows built after one starts would miss it.
     pub opacity: rune::Live<f32>,
-    pub started: bool,
+    /// When it fades, on Rune's clock; set once the place is on screen.
+    pub fade_at: Option<f64>,
 }
 
 /// Which timeline a request is for: user message `from` up to `until` (the next turn's prompt).
@@ -193,8 +201,8 @@ pub struct State {
     pub map: crate::ui::map::MapView,
     /// Where navigation last put the reader; see [`State::current_file`].
     pub target: Option<Target>,
-    /// Only a deliberate jump to a file header gets a fresh render-time fade.
-    pub header_fade: Option<HeaderFade>,
+    /// Only a deliberate jump to a file or symbol gets one.
+    pub jump: Option<Jump>,
     /// Paths shown in full from their file headers (or `f`); kept across live refreshes.
     full_files: HashSet<String>,
     /// Unchanged lines each file folded away when it loaded; 0 means nothing to show or fold.
@@ -254,7 +262,7 @@ impl State {
             symbol_map: false,
             map: Default::default(),
             target: None,
-            header_fade: None,
+            jump: None,
             full_files: HashSet::new(),
             folded_at_load: Vec::new(),
             changes_for: None,
@@ -711,9 +719,10 @@ impl State {
 
     /// Scrolls the diff to `file`'s line `line` (on the old side when `old_side`).
     pub fn jump_to_symbol(&mut self, file: usize, line: u32, old_side: bool, tx: &mut Tx) {
-        self.header_fade = None;
         let side = if old_side { Side::Old } else { Side::New };
         self.go_to(file, Some(LineRef::new(side, line)), tx);
+        let end = self.changes.get(file).and_then(|c| crate::map::last_line(c, line, old_side)).unwrap_or(line);
+        self.jump = Some(Jump { id: tx.frame_id(), end: Some(end), opacity: rune::Live::new(1.0), fade_at: None });
         self.show_on_map(file, tx);
     }
 
@@ -740,7 +749,7 @@ impl State {
     /// Scrolls `file`'s header to the top and makes it the current file.
     pub fn go_to_file(&mut self, file: usize, tx: &mut Tx) {
         self.go_to(file, None, tx);
-        self.header_fade = Some(HeaderFade { id: tx.frame_id(), opacity: rune::Live::new(0.0), started: false });
+        self.jump = Some(Jump { id: tx.frame_id(), end: None, opacity: rune::Live::new(1.0), fade_at: None });
         self.show_on_map(file, tx);
     }
 
@@ -750,6 +759,18 @@ impl State {
         if self.view() == View::Both && let Some(c) = self.changes.get(file) {
             self.map.reveal(&c.file, tx);
         }
+    }
+
+    /// The diff rows of the symbol a jump just landed on, removed lines and folds inside it too.
+    pub fn jump_rows(&self) -> Option<std::ops::RangeInclusive<usize>> {
+        let (file, at) = self.current_line()?;
+        let end = self.jump.as_ref()?.end?;
+        let first = self.diff.row_of_line(file, at.side, at.line)?;
+        let last = (at.line..=end).rev().find_map(|line| {
+            // Its end can be folded away: then the fold's own row is the last.
+            self.diff.row_of_line(file, at.side, line).map(|row| row + usize::from(line < end))
+        })?;
+        Some(first..=last)
     }
 
     fn go_to(&mut self, file: usize, line: Option<LineRef>, tx: &mut Tx) {
@@ -788,7 +809,7 @@ impl State {
     fn step_hunk(&mut self, forward: bool, tx: &mut Tx) {
         if self.diff.next_hunk(forward, tx) {
             let file = self.diff.visible_file();
-            self.header_fade = None;
+            self.jump = None;
             self.target = Some(Target { file, line: None, seen: false });
             self.show_on_map(file, tx);
         }
@@ -833,7 +854,7 @@ impl State {
 
     /// Switches the review area (the toolbar, `m`, `\`). Links are read each time the Map opens.
     pub fn show(&mut self, view: View, tx: &mut Tx) {
-        self.header_fade = None;
+        self.jump = None;
         let was = self.view();
         self.map.open = view != View::Diff && !self.changes.is_empty();
         if self.map.open {
@@ -980,9 +1001,32 @@ impl State {
 
     // ---- per frame ----
 
+    /// The place jump `id` went to is on screen: its highlight stays full for `hold` seconds.
+    pub fn hold_jump(&mut self, id: u64, hold: f64, tx: &mut Tx) {
+        if let Some(jump) = self.jump.as_mut().filter(|j| j.id == id && j.fade_at.is_none()) {
+            let at = tx.clock() + hold;
+            jump.fade_at = Some(at);
+            tx.wake_at_key(JUMP_WAKE, at);
+        }
+    }
+
+    /// Fades the highlight, then drops it. Returns whether it's gone.
+    fn fade_jump(&mut self, tx: &mut Tx) -> bool {
+        let Some((jump, at)) = self.jump.as_ref().and_then(|j| Some((j, j.fade_at?))) else { return false };
+        if tx.clock() >= at + JUMP_FADE {
+            self.jump = None;
+            return true;
+        }
+        if tx.clock() >= at {
+            jump.opacity.set(0.0);
+            tx.wake_at_key(JUMP_WAKE, at + JUMP_FADE);
+        }
+        false
+    }
+
     /// Applies whatever arrived since the last frame. Returns whether anything changed.
     pub fn poll(&mut self, tx: &mut Tx) -> bool {
-        let mut changed = self.drain_live();
+        let mut changed = self.drain_live() | self.fade_jump(tx);
         if let Some(Some(update)) = self.update_job.take() {
             self.update = Some(update);
             changed = true;
@@ -1242,7 +1286,7 @@ impl State {
         }
         let current = self.changes.get(self.current_file()).cloned();
         self.target = None; // file indexes change with the new list
-        self.header_fade = None;
+        self.jump = None;
         if range.len() == loaded.files.len() {
             self.diff.set_shared_files(loaded.files.clone());
         } else {
@@ -1841,7 +1885,7 @@ mod tests {
         let mut more = vec![whole_change("0.rs")];
         more.extend(names.map(whole_change));
         s.apply_diff(key, Ok(prepare("ses_1", more)), Some(&mut tx));
-        assert!(s.header_fade.is_none());
+        assert!(s.jump.is_none());
         assert_eq!(s.changes[s.current_file()].file, "c.rs");
         assert_eq!((0..5).map(|i| s.diff.collapsed(i)).collect::<Vec<_>>(), [false, true, false, false, true]);
         assert_eq!((s.diff.only(), s.hidden_lines(2)), (None, 0));

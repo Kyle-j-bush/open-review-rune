@@ -119,6 +119,19 @@ fn source(first: &Change, last: &Change) -> Option<Source> {
     Some(Source { lang, old, new, was, now })
 }
 
+/// The last line of the symbol declared on `line`, when the patch holds the whole file.
+pub fn last_line(change: &Change, line: u32, old_side: bool) -> Option<u32> {
+    let (lang, name) = supported(&change.file)?;
+    let (old, new, whole) = sides(&change.patch);
+    if !whole || change.truncated {
+        return None;
+    }
+    let side = side(name, if old_side { old } else { new })?;
+    let symbol = symbols(&side, lang).into_iter().find(|s| s.line == line)?;
+    let above = side.text.get(..symbol.text.end)?.trim_end().bytes().filter(|b| *b == b'\n').count();
+    Some(line.max(u32::try_from(above).ok()? + 1))
+}
+
 /// What linking needs to know about an item.
 struct Node {
     lang: Lang,
@@ -762,6 +775,17 @@ mod tests {
     fn declarations(file: &str, text: &str) -> Vec<(String, u32)> {
         let (lang, name) = supported(file).unwrap();
         symbols(&side(name, text.into()).unwrap(), lang).into_iter().map(|x| (x.name, x.line)).collect()
+    }
+
+    #[test]
+    fn a_symbol_ends_where_its_body_does() {
+        let patch = "@@ -1,4 +1,7 @@\n pub fn a() {\n-    old(\"}\");\n+    // }\n+    if x {\n+        new();\n+    }\n }\n fn b() {}\n";
+        let c = change("a.rs", patch);
+        assert_eq!((last_line(&c, 1, false), last_line(&c, 1, true), last_line(&c, 7, false)), (Some(6), Some(3), Some(7)));
+        assert_eq!(last_line(&c, 3, false), None, "nothing is declared there");
+        assert_eq!(last_line(&change("a.rs", &patch.replace("-1,4 +1,7", "-9,4 +9,7")), 9, false), None, "part of a file");
+        let py = change("a.py", "@@ -0,0 +1,5 @@\n+def a():\n+    pass\n+\n+def b():\n+    pass\n");
+        assert_eq!(last_line(&py, 1, false), Some(2), "without the blank line after it");
     }
 
     #[test]
