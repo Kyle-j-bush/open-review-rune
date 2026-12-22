@@ -9,10 +9,11 @@ use rune_theme_opencode::icons as ic;
 
 use crate::activity::{self, Activity, Kind, Phase, Step};
 use crate::model::{Change, Status};
-use crate::state::{ACTIVITY_ROWS, Conn, Context, Picker, Preview, Source, State};
+use crate::state::{ACTIVITY_ROWS, Conn, Context, JUMP_FADE, Jump, Picker, Preview, Source, State, View};
 use crate::theme::{self, Tokens, size};
 use crate::update::RELEASE_PAGE;
 
+pub mod map;
 pub mod sidebar;
 mod symbols;
 
@@ -25,7 +26,9 @@ const KEYS: &[(&str, &str)] = &[
     ("n p", "Next / previous hunk"),
     ("v", "Mark viewed, go to next"),
     ("s", "Inline or side by side"),
-    ("m", "Changed symbols under each file"),
+    ("m", "Map: what changed and what uses it"),
+    ("\\", "Map beside the diff, or on its own"),
+    ("⇧ M", "Changed symbols under each file"),
     ("f", "Show the current file in full, or fold it back"),
     ("b", "Show or hide sessions"),
     ("d", "Compact or roomy sessions"),
@@ -43,9 +46,8 @@ const KEYS: &[(&str, &str)] = &[
 ];
 
 pub fn view(s: &State, cx: &mut Cx<State>) -> El {
-    let dark = cx.system_dark();
-    let k = theme::kit(dark);
-    let t = theme::tokens(dark);
+    let k = theme::kit();
+    let t = theme::tokens();
     let mut root = col().w_full().h_full().fill(t.diff);
     if s.sessions.is_empty() && !matches!(s.conn, Conn::Live(_) | Conn::Demo) {
         root = root.child(not_connected(s, &k, &t));
@@ -64,11 +66,13 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         width - size::NAV_W - 1.0
     };
     let list_width = s.list_width(main_width);
-    let preview = activity_preview(s, &k, &t);
+    let mut preview = activity_preview(s, &k, &t);
+    let beside = if s.view() == View::Both { preview.take() } else { None };
     // Keep the diff mounted so returning restores the scroll position and folds.
     let mut work = row().key("work").w_full().grow(1.0).shrink()
         .child(list_pane(s, &k, &t, height, list_width))
-        .child(changes_resize(&t, main_width)).child(diff_pane(s, &k, &t).hidden(preview.is_some()));
+        .child(changes_resize(&t, main_width))
+        .child(diff_pane(s, cx, &k, &t, main_width - list_width - size::HANDLE, beside).hidden(preview.is_some()));
     if let Some(preview) = preview {
         work = work.child(preview);
     }
@@ -242,7 +246,7 @@ fn update_notice(s: &State, k: &Kit, t: &Tokens) -> Option<El> {
         })))
 }
 
-/// A button that stays on (Symbols, Whole file): accent outline and words while on.
+/// A button that stays on (Agent reply): accent outline and words while on.
 fn toggle_button(k: &Kit, t: &Tokens, key: &str, words: &str, on: bool) -> El {
     if !on {
         return button(k, t, key, words).checked(false);
@@ -310,20 +314,31 @@ fn not_connected(s: &State, k: &Kit, t: &Tokens) -> El {
 fn sidebar_button(_k: &Kit, t: &Tokens, hidden: bool) -> El {
     let tip = if hidden { "Show sessions  b" } else { "Hide sessions  b" };
     crumb_button(t, "sidebar-toggle", &ic::SIDEBAR, tip)
-        .on_press(|s: &mut State| s.sidebar.hidden = !s.sidebar.hidden)
+        .on_press(|s: &mut State, tx: &mut Tx| s.toggle_sidebar(tx))
 }
 
 // ---------- turns + files ----------
 
+/// A focusable separator to drag: a hairline with a grip, running across when `flat`.
+fn separator(t: &Tokens, key: &str, flat: bool, label: &str, help: &str) -> El {
+    let rule = el().fill(t.border);
+    let grip = el().radius(2.0).fill(t.text3);
+    let line = el().key(key.to_owned()).center()
+        .role("separator").label(label.to_owned()).help(help.to_owned())
+        .hover_fill(t.hover).focusable(true).focus_ring(2.0, -2.0, t.accent);
+    if flat {
+        line.w_full().h(size::HANDLE).cursor(Cursor::ResizeNs)
+            .child(rule.w_full().h(1.0))
+            .child(el().absolute(0.0, 5.0).w_full().h(3.0).center().child(grip.size(32.0, 3.0)))
+    } else {
+        line.w(size::HANDLE).h_full().orientation(Orientation::Vertical).cursor(Cursor::ResizeEw)
+            .child(rule.w(1.0).h_full())
+            .child(el().absolute(5.0, 0.0).w(3.0).h_full().center().child(grip.size(3.0, 32.0)))
+    }
+}
+
 fn changes_resize(t: &Tokens, main_width: f32) -> El {
-    el().key("changes-resize").w(size::HANDLE).h_full().center()
-        .role("separator").orientation(Orientation::Vertical).label("Resize Changes and diff")
-        .help("Drag to resize Changes and diff  , .  or ← → when focused")
-        .cursor(Cursor::ResizeEw).hover_fill(t.hover)
-        .focusable(true).focus_ring(2.0, -2.0, t.accent)
-        .child(el().w(1.0).h_full().fill(t.border))
-        .child(el().absolute(5.0, 0.0).w(3.0).h_full().center()
-            .child(el().size(3.0, 32.0).radius(2.0).fill(t.text3)))
+    separator(t, "changes-resize", false, "Resize Changes and diff", "Drag to resize Changes and diff  , .  or ← → when focused")
         .on_key(move |s: &mut State, ev, tx| {
             if ev.mods.cmd || ev.mods.ctrl || ev.mods.alt || !matches!(&ev.key, Key::Left | Key::Right) {
                 return false;
@@ -338,6 +353,7 @@ fn changes_resize(t: &Tokens, main_width: f32) -> El {
                 DragPhase::Up => {
                     let width = (!drag.cancelled() && drag.dx != 0.0).then_some(drag.data + drag.dx);
                     s.finish_list_drag(width, main_width);
+                    s.resized(tx);
                 }
             }
             tx.instant();
@@ -930,7 +946,6 @@ fn activity_section(s: &State, k: &Kit, t: &Tokens) -> El {
 
 fn files_section(s: &State, k: &Kit, t: &Tokens) -> El {
     let total = s.changes.len();
-    let viewed = s.viewed_count();
     let mut header = if s.edit_pick.is_some() {
         row().w_full().h(size::TOOLBAR_H).px(8.0).gap(8.0).items_center()
             .child(button(k, t, "all-changes", "All changes").help("Return to all changes  Esc").on_press(|s: &mut State| s.pick_edit(None)))
@@ -940,22 +955,21 @@ fn files_section(s: &State, k: &Kit, t: &Tokens) -> El {
         pane_header(k, t, "Changes")
     };
     if total > 0 {
-        // Files-viewed meter (flair ③), inline before its count.
-        let frac = viewed as f32 / total as f32;
         let (adds, dels) = s.changes.iter().fold((0u32, 0u32), |(a, d), c| (a.saturating_add(c.additions), d.saturating_add(c.deletions)));
-        let meter = el()
-            .key("viewed-meter")
-            .w(32.0)
-            .h(2.0)
-            .radius(1.0)
-            .fill(t.track)
-            .child(el().h_full().w_frac(frac).radius(1.0).fill(t.accent).motion(rune::tok::motion::SETTLE));
+        // One edit's patches are few, and the toolbar counts them.
+        if s.edit_pick.is_none() {
+            let words = match (s.using_history(), total) {
+                (true, n) => n.to_string(), // "Saved edits 53"
+                (false, 1) => "1 file".to_owned(),
+                (false, n) => format!("{n} files"),
+            };
+            header = header.child(tabular(text(words).font(k.ty.small).color(t.text3).max_lines(1)).key("file-count")
+                .help(format!("{} of {total} viewed", s.viewed_count())));
+        }
         header = header
             .child(counts(k, t, adds, dels).help("Total lines added and removed"))
             .child(spacer())
-            .child(meter)
-            .child(tabular(text(format!("{viewed}/{total}")).font(k.ty.mono).color(if viewed == total { t.accent } else { t.text3 })))
-            .help(if s.using_history() { "Recorded patches in edit order. Shell changes can be missing." } else { "Files viewed" });
+            .child(symbols_button(s, t));
     }
 
     let mut list = col().key(format!("file-list-{:?}", s.edit_pick)).w_full().grow(1.0).shrink().px(4.0).pb(8.0).scroll(ScrollSpec { stick_bottom: false });
@@ -1133,8 +1147,9 @@ fn gap_bar(s: &State, k: &Kit, t: &Tokens, meta: DiffRowMeta, plain: El) -> El {
 
 // ---------- diff ----------
 
-fn diff_pane(s: &State, k: &Kit, t: &Tokens) -> El {
-    let pane = col().key("diff-pane").grow(1.0).shrink().h_full().fill(t.diff).child(toolbar(s, k, t));
+/// The review area: the diff, the Map, or both. `details` takes the diff's place beside the Map.
+fn diff_pane(s: &State, cx: &mut Cx<State>, k: &Kit, t: &Tokens, width: f32, details: Option<El>) -> El {
+    let pane = col().key("diff-pane").grow(1.0).shrink().h_full().fill(t.diff).child(toolbar(s, k, t, width));
     if s.changes.is_empty() {
         // The files list already says why it's empty.
         return pane;
@@ -1144,17 +1159,58 @@ fn diff_pane(s: &State, k: &Kit, t: &Tokens) -> El {
     let (gap_k, gap_t) = (k.clone(), *t);
     // The line a symbol jump landed on keeps a mark until you scroll away from it.
     let at = s.current_line();
+    let fade = !cx.is_reduced_motion();
+    let rows = s.jump_rows();
+    let pane_w = cx.layout_size("diff-side").map_or(width, |[w, _]| w);
     let diff = DiffView::new(|s: &State| &s.diff, |s: &mut State| &mut s.diff)
         .marked_line(move |_: &State, file, side, line| at.is_some_and(|(f, at)| f == file && at.side == side && at.line == line))
         .key(s.edit_pick.map_or_else(|| "diff".to_owned(), |i| format!("edit-diff-{i}")))
         .look(theme::diff_look(k))
         .fold_row(FoldRow::Summary)
         .header_height(28.0)
-        .file_header(move |s: &State, file, collapsed| file_header(s, &header_k, &header_t, file, collapsed))
-        .decorate_row(move |s: &State, meta, row| gap_bar(s, &gap_k, &gap_t, meta, row))
+        .file_header(move |s: &State, file, collapsed| file_header(s, &header_k, &header_t, file, collapsed, fade))
+        .decorate_row(move |s: &State, meta, row| {
+            let row = gap_bar(s, &gap_k, &gap_t, meta, row);
+            if meta.kind == DiffRowKind::FileHeader { return row }
+            let Some(jump) = jump_for(s, meta.file) else { return row };
+            if jump.end.is_some() {
+                let Some(rows) = rows.as_ref().filter(|r| r.contains(&meta.index)) else { return row };
+                let (first, last) = (meta.index == *rows.start(), meta.index == *rows.end());
+                let edge = |on: bool| if on { 3.0 } else { 0.0 };
+                // One frame around the symbol, drawn a row at a time, and a band on its first line.
+                let mut frame = el().grow(1.0).h_full().border_sides([edge(first), 3.0, edge(last), 6.0], gap_t.accent);
+                if first { frame = frame.fill(gap_t.accent.alpha(0.35)) }
+                let frame = rune::row().w_full().h_full().pl(3.0).child(frame);
+                let mark = if first { jump_start(jump, fade, frame) } else { jump_layer(jump, fade).key("jump-frame").w_full().h_full().child(frame) };
+                return el().w_full().h_full().child(row.key("jump-content")).child(pinned(mark, pane_w));
+            }
+            // Leave the 3 px addition/deletion bar exposed.
+            let rail = rune::row().w_full().h_full().pl(3.0).child(el().w(5.0).h_full().fill(gap_t.accent));
+            el().w_full().h_full().child(row.key("jump-content"))
+                .child(pinned(jump_layer(jump, fade).key("jump-rail").w_full().h_full().child(rail), pane_w))
+        })
         .on_visible_rows(|s: &mut State, _| s.on_visible_rows())
         .build(s, k);
-    pane.child(diff)
+    let view = s.view();
+    let height = cx.layout_size("diff-pane").map_or_else(|| cx.window_size().1 - size::HEADER_H - size::HINTS_H, |[_, h]| h);
+    let area = [width, height];
+    let split = map::split_now(s, area);
+    let stacked = view == View::Both && split.stacked;
+    let mut body = if stacked { col() } else { row() }.key("review").w_full().grow(1.0).shrink();
+    if view == View::Both {
+        let map = map::pane(s, area, k, t);
+        body = body.child(if stacked { map.w_full().h(split.map) } else { map.w(split.map).h_full() }).child(map::resize(t, &split));
+    } else if view == View::Map {
+        body = body.child(map::pane(s, area, k, t).grow(1.0).h_full());
+    }
+    // Keep the diff mounted so returning restores its scroll position and folds.
+    let file = col().key("diff-side").grow(1.0).shrink();
+    let file = if stacked { file.w_full() } else { file.h_full() };
+    body = body.child(file.child(diff).hidden(view == View::Map || details.is_some()));
+    if let Some(details) = details {
+        body = body.child(details);
+    }
+    pane.child(body)
 }
 
 /// The last `max` lines of `text`.
@@ -1291,10 +1347,12 @@ fn source_title(s: &State) -> String {
     }
 }
 
-fn toolbar(s: &State, k: &Kit, t: &Tokens) -> El {
+fn toolbar(s: &State, k: &Kit, t: &Tokens, width: f32) -> El {
     if s.changes.is_empty() {
         return el();
     }
+    const VIEWS: [View; 3] = [View::Diff, View::Map, View::Both];
+    let view = s.view();
     let current = s.current_file() + 1;
     let unit = if s.using_history() { "Patch" } else { "File" };
     let position = format!("{unit} {current} of {}", s.changes.len());
@@ -1312,28 +1370,65 @@ fn toolbar(s: &State, k: &Kit, t: &Tokens) -> El {
         .child(crumb_button(t, "next-file", &ic::CHEVRON_RIGHT, "Next file  j").disabled(current == s.changes.len())
             .on_press(|s: &mut State, tx: &mut Tx| s.step_file(true, tx)))
         .child(spacer())
-        .child(symbols_button(s, k, t))
-        .child(modes.build(k))
+        // At the smallest window with Sessions open only one control fits; `s` still works.
+        .child(if view == View::Map || width < size::DIFF_MIN_W { el() } else { modes.build(k) })
+        .child(SegmentedControl::new(&["Diff", "Map", "Both"], VIEWS.iter().position(|v| *v == view)).fit().label("View")
+            .help(0, "Read the changed lines  m").help(1, "See what changed and what uses it  m").help(2, "Show the Map beside the diff  \\")
+            .on_pick(|s: &mut State, i, tx: &mut Tx| s.show(VIEWS[i], tx)).build(k))
 }
 
-/// Lists each file's changed symbols under it in Changes, or hides them; says how many there are.
-fn symbols_button(s: &State, k: &Kit, t: &Tokens) -> El {
+/// Lists each file's changed symbols under it, or hides them. Icon only: the header is narrow, so
+/// the tooltip says how many there are.
+fn symbols_button(s: &State, t: &Tokens) -> El {
     let tally = crate::symbols::Tally::of(s.symbols.iter().flatten());
     let on = s.symbol_map;
-    let mut tip = String::from(if on { "Hide changed functions and types  m" } else { "Show changed functions and types in Changes  m" });
+    let verb = if on { "Hide" } else { "Show" };
+    let words = if tally.total() == 1 { "function or type" } else { "functions and types" };
+    let count = if tally.total() > 0 { format!("{} ", tally.total()) } else { String::new() };
+    let mut b = el().key("symbols").role("button").label("Symbols").checked(on).focusable(true)
+        .size(24.0, 24.0).center().radius(6.0)
+        .fill(if on { t.selected } else { Color::TRANSPARENT }).hover_fill(t.hover)
+        .border(1.0, if on { t.accent } else { Color::TRANSPARENT })
+        .child(icon(&ic::OUTLINE_CODE_BRACKETS, 14.0).color(if on { t.accent } else { t.text2 }))
+        .help(format!("{verb} {count}changed {words}  ⇧M"))
+        .on_press(|s: &mut State| s.symbol_map = !s.symbol_map);
     match tally.breaking {
         0 => {}
-        1 => tip.push_str("\n1 API risk"),
-        n => tip.push_str(&format!("\n{n} API risks")),
-    }
-    let mut b = toggle_button(k, t, "symbols", "Symbols", on).help(tip).on_press(|s: &mut State| s.symbol_map = !s.symbol_map);
-    if tally.total() > 0 {
-        b = b.gap(6.0).child(tabular(text(tally.total().to_string()).font(k.ty.small_medium).color(if on { t.accent } else { t.text2 })));
+        1 => b = b.help_row("1 API risk"),
+        n => b = b.help_row(format!("{n} API risks")),
     }
     b
 }
 
-fn file_header(s: &State, k: &Kit, t: &Tokens, file: usize, collapsed: bool) -> El {
+fn jump_for(s: &State, file: usize) -> Option<&Jump> {
+    s.jump.as_ref().filter(|_| s.target.is_some_and(|at| at.file == file))
+}
+
+fn jump_layer(jump: &Jump, fade: bool) -> El {
+    let exit = if fade { rune::Curve::tween(JUMP_FADE as f32, rune::Easing::EASE_OUT).into() } else { rune::Anim::INSTANT };
+    el().live_opacity(jump.opacity.smooth_with(exit))
+}
+
+/// `mark` over a diff row, across the pane however far the code is scrolled sideways. It needs
+/// the paint order: Side by side rows are sticky, so they'd cover it.
+fn pinned(mark: El, width: f32) -> El {
+    el().absolute(0.0, 0.0).w_full().h_full().paint_order(1).child(el().w(width).h_full().sticky_left(0.0).child(mark))
+}
+
+/// `mark` over the row a jump lands on. Its hold starts when that row is on screen.
+fn jump_start(jump: &Jump, fade: bool, mark: El) -> El {
+    // Virtual rows mount before they're visible. A fresh key also fires on a repeat click.
+    let id = jump.id;
+    jump_layer(jump, fade).key("jump-mark").w_full().h_full().child(mark.key(format!("jump-{id}"))
+        .on_visible(move |s: &mut State, on, tx| {
+            if on {
+                s.hold_jump(id, if fade { 0.5 } else { 1.15 }, tx);
+            }
+            tx.live_only();
+        }))
+}
+
+fn file_header(s: &State, k: &Kit, t: &Tokens, file: usize, collapsed: bool, fade: bool) -> El {
     let Some(change) = s.changes.get(file) else { return row() };
     let viewed = s.is_viewed(file);
     let mut header = row()
@@ -1342,10 +1437,18 @@ fn file_header(s: &State, k: &Kit, t: &Tokens, file: usize, collapsed: bool) -> 
         .px(12.0)
         .gap(8.0)
         .items_center()
-        .fill(t.raised)
+        .fill(t.raised);
+    let note = if let Some(jump) = jump_for(s, file).filter(|j| j.end.is_none()) {
+        let frame = el().w_full().h_full().border_sides([4.0, 4.0, 4.0, 8.0], t.accent);
+        header = header.child(jump_start(jump, fade, frame).absolute(0.0, 0.0));
+        jump_layer(jump, fade).grow(1.0).h(28.0).fill(t.accent)
+    } else {
+        symbol_note(s, k, t, file)
+    };
+    header = header
         .child(text(if collapsed { "▸" } else { "▾" }).font(k.ty.small).color(t.text3).w(8.0))
         .child(status_glyph(k, t, change.status))
-        .child(path_label(k, t, &change.file, true, viewed, false).child(symbol_note(s, k, t, file)))
+        .child(path_label(k, t, &change.file, true, viewed, false).child(note))
         .child(counts(k, t, change.additions, change.deletions));
     if change.truncated {
         header = header.child(text("Truncated").font(k.ty.small_medium).color(t.text2).px(4.0).radius(4.0).border(1.0, t.border).help("OpenCode sent part of this file"));
@@ -1380,12 +1483,21 @@ fn hint_bar(s: &State, k: &Kit, t: &Tokens) -> El {
             && s.current_activity().and_then(|a| a.steps.get(i)).is_some_and(|step| step.previews.len() > 1) {
             bar = bar.child(hint("j k", "Result"));
         }
+    } else if s.view() == View::Map {
+        bar = bar.child(hint("m", "Diff")).child(hint("\\", "Both")).child(hint("⇧ M", "Symbols"));
+        if s.map.focus.is_some() {
+            bar = bar.child(hint("Esc", "All files"));
+        }
     } else {
         bar = bar.child(hint("j k", "File"))
             .child(hint("n p", "Hunk"))
             .child(hint("v", "Mark viewed"))
             .child(hint("s", split_words))
-            .child(hint("m", "Symbols"))
+            .children(if s.view() == View::Both {
+                [hint("m", "Diff"), hint("\\", "Map only")]
+            } else {
+                [hint("m", "Map"), hint("⇧ M", "Symbols")]
+            })
             .child(hint("f", if s.context_action(s.current_file()) == Some(Context::ChangesOnly) { "Changes only" } else { "Full file" }));
     }
     if s.current_activity().and_then(Activity::last_run).is_some() {
@@ -1485,7 +1597,7 @@ mod tests {
         s.show_changes(s.diff_key().expect("the demo has a turn"), changes);
         s.show_activity(timeline(steps));
         s.symbol_map = outline;
-        let mut rt = rune::Runtime::new(s, view, (1360.0, 860.0), rune::Env { system_dark: true, scale: 1.0 });
+        let mut rt = rune::Runtime::new(s, view, (1360.0, 860.0), rune::Env { system_dark: false, scale: 1.0 });
         settle(&mut rt);
         rt
     }
@@ -1519,6 +1631,42 @@ mod tests {
     }
 
     #[test]
+    fn clicking_the_same_file_restarts_the_jump() {
+        let mut s = State::new(crate::viewed::Viewed::in_memory());
+        crate::fixture::linked(&mut s);
+        let mut rt = rune::Runtime::new(s, view, (1360.0, 860.0), rune::Env { system_dark: false, scale: 1.0 });
+        rt.poll = Some(|s, _, tx| s.poll(tx));
+        settle(&mut rt);
+        let opacity = |rt: &rune::Runtime<State>| rt.presented("jump-mark").map_or(0.0, |(_, opacity)| opacity);
+        assert_eq!(opacity(&rt), 0.0);
+        for _ in 0..2 {
+            let (x, y) = rt.find("file-2-src/api/orders.rs").unwrap();
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+            for _ in 0..3 { rt.frame(FRAME); }
+            assert_eq!(opacity(&rt), 1.0);
+            for _ in 0..24 { rt.frame(FRAME); }
+            assert_eq!(opacity(&rt), 1.0);
+            for _ in 0..18 { rt.frame(FRAME); }
+            assert!((0.1..0.9).contains(&opacity(&rt)));
+        }
+        for _ in 0..2 { settle(&mut rt); }
+        assert_eq!(opacity(&rt), 0.0);
+        assert!(rt.state.jump.is_none());
+        assert!(!rt.animating());
+        rt.set_system_reduced_motion(true);
+        click(&mut rt, "file-1-docs/retry.md");
+        assert_eq!(opacity(&rt), 1.0);
+        settle(&mut rt);
+        assert_eq!(opacity(&rt), 1.0);
+        for _ in 0..15 { rt.frame(FRAME); }
+        assert_eq!(opacity(&rt), 0.0);
+        for _ in 0..2 { settle(&mut rt); } // The invisible overlay and rail go too.
+        assert!(rt.state.jump.is_none());
+        assert!(!rt.animating());
+    }
+
+    #[test]
     fn a_long_change_list_builds_a_window_and_its_last_row_works() {
         for outline in [false, true] {
             let mut rt = long_lists(300, 1, outline);
@@ -1531,6 +1679,7 @@ mod tests {
             assert!(end.last() == Some(&299) && end.len() < 100, "outline {outline}: built {} rows", end.len());
             click(&mut rt, &file_key(298));
             assert_eq!(rt.state.current_file(), 298);
+            assert_eq!(rt.presented("jump-mark").unwrap().1, 1.0);
             if outline {
                 click(&mut rt, "symbol-299-0");
                 assert_eq!(rt.state.current_line().map(|(file, _)| file), Some(299));

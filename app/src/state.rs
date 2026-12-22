@@ -32,6 +32,9 @@ const EVENT_KINDS: &[&str] = &[
 
 /// Wakes `poll` so the elapsed clock and "4m ago" times move on their own.
 const CLOCK_WAKE: WakeKey = WakeKey::new(1);
+const JUMP_WAKE: WakeKey = WakeKey::new(2);
+/// How long a jump's highlight takes to fade, in seconds.
+pub const JUMP_FADE: f64 = 0.65;
 
 /// Unchanged lines kept around each change; the rest fold into an expandable row.
 const CONTEXT_LINES: u32 = 3;
@@ -82,6 +85,15 @@ pub enum DiffKey {
     Turns { session: String, from: String, to: String },
 }
 
+/// What fills the review area (the toolbar's Diff / Map / Both).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum View {
+    Diff,
+    Map,
+    /// The Map beside the file view, each following the other.
+    Both,
+}
+
 /// What a file header's context button does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Context {
@@ -97,6 +109,17 @@ pub struct Target {
     pub file: usize,
     pub line: Option<LineRef>,
     pub seen: bool,
+}
+
+/// The one pulse that shows where a deliberate jump landed.
+pub struct Jump {
+    pub id: u64,
+    /// A symbol's last line, on the side of [`Target::line`]; `None` marks the whole file.
+    pub end: Option<u32>,
+    /// Full until the fade. Not a `Live::pulse`: rows built after one starts would miss it.
+    pub opacity: rune::Live<f32>,
+    /// When it fades, on Rune's clock; set once the place is on screen.
+    pub fade_at: Option<f64>,
 }
 
 /// Which timeline a request is for: user message `from` up to `until` (the next turn's prompt).
@@ -172,10 +195,14 @@ pub struct State {
     marks: Vec<String>,
     /// Each change's changed symbols, parallel to `changes`.
     pub symbols: Vec<Vec<SymbolChange>>,
-    /// Changes lists each file's changed symbols under it, as an outline (`m`).
+    /// Changes lists each file's changed symbols under it, as an outline (`⇧ M`).
     pub symbol_map: bool,
+    /// The Map view of the same changes (`m`).
+    pub map: crate::ui::map::MapView,
     /// Where navigation last put the reader; see [`State::current_file`].
     pub target: Option<Target>,
+    /// Only a deliberate jump to a file or symbol gets one.
+    pub jump: Option<Jump>,
     /// Paths shown in full from their file headers (or `f`); kept across live refreshes.
     full_files: HashSet<String>,
     /// Unchanged lines each file folded away when it loaded; 0 means nothing to show or fold.
@@ -233,7 +260,9 @@ impl State {
             marks: Vec::new(),
             symbols: Vec::new(),
             symbol_map: false,
+            map: Default::default(),
             target: None,
+            jump: None,
             full_files: HashSet::new(),
             folded_at_load: Vec::new(),
             changes_for: None,
@@ -318,6 +347,7 @@ impl State {
         if self.list_width_preview.is_none() {
             let step = if wider { 24.0 } else { -24.0 };
             self.set_list_width(self.list_width(main_width) + step, main_width);
+            self.resized(tx);
             tx.instant();
         }
     }
@@ -328,6 +358,7 @@ impl State {
         self.turns_job.set_waker(waker.clone());
         self.diff_job.set_waker(waker.clone());
         self.activity_job.set_waker(waker.clone());
+        self.map.set_waker(waker.clone());
         let (tx, rx) = channel();
         self.live = Some(rx);
         spawn_watcher(tx, waker);
@@ -653,6 +684,7 @@ impl State {
         self.changes.clear();
         self.marks.clear();
         self.symbols.clear();
+        self.map.clear();
         self.changes_for = None;
         self.diff_error = None;
         self.diff_loading = false;
@@ -689,6 +721,9 @@ impl State {
     pub fn jump_to_symbol(&mut self, file: usize, line: u32, old_side: bool, tx: &mut Tx) {
         let side = if old_side { Side::Old } else { Side::New };
         self.go_to(file, Some(LineRef::new(side, line)), tx);
+        let end = self.changes.get(file).and_then(|c| crate::map::last_line(c, line, old_side)).unwrap_or(line);
+        self.jump = Some(Jump { id: tx.frame_id(), end: Some(end), opacity: rune::Live::new(1.0), fade_at: None });
+        self.show_on_map(file, tx);
     }
 
     // ---- where the reader is ----
@@ -714,14 +749,40 @@ impl State {
     /// Scrolls `file`'s header to the top and makes it the current file.
     pub fn go_to_file(&mut self, file: usize, tx: &mut Tx) {
         self.go_to(file, None, tx);
+        self.jump = Some(Jump { id: tx.frame_id(), end: None, opacity: rune::Live::new(1.0), fade_at: None });
+        self.show_on_map(file, tx);
+    }
+
+    /// Brings `file` into view on the Map beside the diff. Only for places you go yourself:
+    /// scrolling and live refreshes leave the Map where it is.
+    fn show_on_map(&mut self, file: usize, tx: &mut Tx) {
+        if self.view() == View::Both && let Some(c) = self.changes.get(file) {
+            self.map.reveal(&c.file, tx);
+        }
+    }
+
+    /// The diff rows of the symbol a jump just landed on, removed lines and folds inside it too.
+    pub fn jump_rows(&self) -> Option<std::ops::RangeInclusive<usize>> {
+        let (file, at) = self.current_line()?;
+        let end = self.jump.as_ref()?.end?;
+        let first = self.diff.row_of_line(file, at.side, at.line)?;
+        let last = (at.line..=end).rev().find_map(|line| {
+            // Its end can be folded away: then the fold's own row is the last.
+            self.diff.row_of_line(file, at.side, line).map(|row| row + usize::from(line < end))
+        })?;
+        Some(first..=last)
     }
 
     fn go_to(&mut self, file: usize, line: Option<LineRef>, tx: &mut Tx) {
         self.target = Some(Target { file, line, seen: false });
-        if self.preview.take().is_some() {
+        // Going anywhere from the Map alone leaves it: it's for finding a place, the diff is for
+        // reading it. Beside the diff it stays.
+        let map_only = self.view() == View::Map;
+        self.map.open &= !map_only;
+        if self.preview.take().is_some() | map_only {
             // Rune can only reveal virtual rows once the diff is visible again.
             tx.after_presented(move |s: &mut State, _, tx| {
-                if s.preview.is_none() && s.target.is_some_and(|t| t.file == file && t.line == line) {
+                if s.diff_shown() && s.target.is_some_and(|t| t.file == file && t.line == line) {
                     s.go_to(file, line, tx);
                 }
             });
@@ -747,7 +808,10 @@ impl State {
     /// Next or previous change (`n`/`p`); the file it lands in becomes current.
     fn step_hunk(&mut self, forward: bool, tx: &mut Tx) {
         if self.diff.next_hunk(forward, tx) {
-            self.target = Some(Target { file: self.diff.visible_file(), line: None, seen: false });
+            let file = self.diff.visible_file();
+            self.jump = None;
+            self.target = Some(Target { file, line: None, seen: false });
+            self.show_on_map(file, tx);
         }
     }
 
@@ -773,6 +837,67 @@ impl State {
             Some(at) => self.diff.row_of_line(t.file, at.side, at.line).is_some_and(|r| rows.contains(&r)),
             None => rows.into_iter().any(|r| self.diff.row_meta(r).is_some_and(|m| m.file == t.file)),
         }
+    }
+
+    pub fn view(&self) -> View {
+        match (self.map.open && !self.changes.is_empty(), self.map.beside) {
+            (false, _) => View::Diff,
+            (true, false) => View::Map,
+            (true, true) => View::Both,
+        }
+    }
+
+    /// The diff is on screen, not behind activity details or the Map.
+    fn diff_shown(&self) -> bool {
+        self.preview.is_none() && self.view() != View::Map
+    }
+
+    /// Switches the review area (the toolbar, `m`, `\`). Links are read each time the Map opens.
+    pub fn show(&mut self, view: View, tx: &mut Tx) {
+        self.jump = None;
+        let was = self.view();
+        self.map.open = view != View::Diff && !self.changes.is_empty();
+        if self.map.open {
+            self.map.beside = view == View::Both;
+            if view == View::Map {
+                self.preview = None;
+            }
+            if was == View::Diff {
+                self.map.request(&self.changes, &self.symbols);
+            }
+            // Its canvas is a different size now.
+            if was != view {
+                self.fit_map(tx);
+            }
+        }
+        tx.instant();
+    }
+
+    /// `m`: the Map as you last had it, or back to the diff alone.
+    fn toggle_map(&mut self, tx: &mut Tx) {
+        let covered = self.preview.is_some() && self.view() == View::Map;
+        self.show(match self.view() {
+            View::Map | View::Both if !covered => View::Diff,
+            _ if self.map.beside => View::Both,
+            _ => View::Map,
+        }, tx);
+    }
+
+    /// The panes around the Map changed size: fit its cards to the new room once it's laid out.
+    pub fn resized(&mut self, tx: &mut Tx) {
+        if self.view() == View::Both {
+            tx.after_presented(|s: &mut State, _, tx| s.fit_map(tx));
+        }
+    }
+
+    pub fn toggle_sidebar(&mut self, tx: &mut Tx) {
+        self.sidebar.hidden = !self.sidebar.hidden;
+        self.resized(tx);
+    }
+
+    fn fit_map(&mut self, tx: &mut Tx) {
+        let current = self.changes.get(self.current_file()).map(|c| c.file.clone());
+        self.map.fit(current, tx);
     }
 
     pub fn set_split(&mut self, split: bool) {
@@ -876,9 +1001,32 @@ impl State {
 
     // ---- per frame ----
 
+    /// The place jump `id` went to is on screen: its highlight stays full for `hold` seconds.
+    pub fn hold_jump(&mut self, id: u64, hold: f64, tx: &mut Tx) {
+        if let Some(jump) = self.jump.as_mut().filter(|j| j.id == id && j.fade_at.is_none()) {
+            let at = tx.clock() + hold;
+            jump.fade_at = Some(at);
+            tx.wake_at_key(JUMP_WAKE, at);
+        }
+    }
+
+    /// Fades the highlight, then drops it. Returns whether it's gone.
+    fn fade_jump(&mut self, tx: &mut Tx) -> bool {
+        let Some((jump, at)) = self.jump.as_ref().and_then(|j| Some((j, j.fade_at?))) else { return false };
+        if tx.clock() >= at + JUMP_FADE {
+            self.jump = None;
+            return true;
+        }
+        if tx.clock() >= at {
+            jump.opacity.set(0.0);
+            tx.wake_at_key(JUMP_WAKE, at + JUMP_FADE);
+        }
+        false
+    }
+
     /// Applies whatever arrived since the last frame. Returns whether anything changed.
     pub fn poll(&mut self, tx: &mut Tx) -> bool {
-        let mut changed = self.drain_live();
+        let mut changed = self.drain_live() | self.fade_jump(tx);
         if let Some(Some(update)) = self.update_job.take() {
             self.update = Some(update);
             changed = true;
@@ -906,6 +1054,12 @@ impl State {
         if let Some((key, answer)) = self.activity_job.take() {
             changed = true;
             self.apply_activity(key, answer, Some(tx));
+        }
+        if self.map.poll(tx) {
+            changed = true;
+            if self.map.needs_fit() {
+                self.fit_map(tx);
+            }
         }
         self.pump();
         changed
@@ -1132,6 +1286,7 @@ impl State {
         }
         let current = self.changes.get(self.current_file()).cloned();
         self.target = None; // file indexes change with the new list
+        self.jump = None;
         if range.len() == loaded.files.len() {
             self.diff.set_shared_files(loaded.files.clone());
         } else {
@@ -1140,12 +1295,15 @@ impl State {
         self.changes = loaded.changes[range.clone()].to_vec();
         self.marks = loaded.marks[range.clone()].to_vec();
         self.symbols = loaded.symbols[range].to_vec();
+        if self.map.open {
+            self.map.request(&self.changes, &self.symbols);
+        }
         self.fold_loaded_files();
         // A live refresh keeps you on the file you were reading.
-        if self.preview.is_none() && let (Some(file), Some(tx)) = (current, tx)
+        if self.diff_shown() && let (Some(file), Some(tx)) = (current, tx)
             && let Some(i) = self.changes.iter().position(|c| c == &file).or_else(|| self.changes.iter().position(|c| c.file == file.file))
         {
-            self.go_to_file(i, tx);
+            self.go_to(i, None, tx);
         }
     }
 
@@ -1153,7 +1311,7 @@ impl State {
 
     pub fn on_key(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
         if ev.mods.cmd || ev.mods.ctrl || ev.mods.alt {
-            return self.preview.is_none() && self.diff.key(ev, tx);
+            return self.diff_shown() && self.diff.key(ev, tx);
         }
         match &ev.key {
             Key::Up => self.step_turn(true, ev.mods.shift),
@@ -1163,10 +1321,13 @@ impl State {
                 self.picker = None;
             }
             Key::Escape if self.preview.is_some() => self.preview = None,
+            Key::Escape if self.map.open && self.map.focus.is_some() => self.map.set_focus(None, tx),
+            Key::Escape if self.view() != View::Diff => self.show(View::Diff, tx),
             Key::Escape if self.edit_pick.is_some() => self.pick_edit(None),
             Key::Text(t) => match t.as_str() {
                 "j" | "k" if self.preview.is_some() => self.step_result(t == "j"),
                 "v" | "s" | "f" | "n" | "p" | "[" | "]" if self.preview.is_some() => return false,
+                "v" | "s" | "f" if self.view() == View::Map => return false,
                 "j" => self.step_file(true, tx),
                 "k" => self.step_file(false, tx),
                 "n" | "]" => self.step_hunk(true, tx),
@@ -1176,14 +1337,16 @@ impl State {
                     self.toggle_viewed(file, tx);
                 }
                 "s" => self.set_split(self.diff.mode() != DiffMode::Split),
-                "m" => self.symbol_map = !self.symbol_map,
+                "m" => self.toggle_map(tx),
+                "\\" => self.show(if self.view() == View::Both { View::Map } else { View::Both }, tx),
+                "M" => self.symbol_map = !self.symbol_map,
                 "f" => self.toggle_context(self.current_file(), tx),
                 "u" if self.working_available() => self.select_source(Source::Working),
                 "a" => self.select_all_turns(),
                 "r" => self.reload(),
                 "o" => self.toggle_output(),
                 "t" if self.session.is_some() => self.picker = (self.picker != Some(Picker::Turn)).then_some(Picker::Turn),
-                "b" => self.sidebar.hidden = !self.sidebar.hidden,
+                "b" => self.toggle_sidebar(tx),
                 "d" => self.sidebar.compact = !self.sidebar.compact,
                 "-" => self.activity_share = (self.activity_share - 0.1).max(0.0),
                 "=" => self.activity_share = (self.activity_share + 0.1).min(1.0),
@@ -1196,9 +1359,9 @@ impl State {
                     });
                 }
                 "?" => self.keys_open = !self.keys_open,
-                _ => return self.preview.is_none() && self.diff.key(ev, tx),
+                _ => return self.diff_shown() && self.diff.key(ev, tx),
             },
-            _ => return self.preview.is_none() && self.diff.key(ev, tx),
+            _ => return self.diff_shown() && self.diff.key(ev, tx),
         }
         true
     }
@@ -1722,6 +1885,7 @@ mod tests {
         let mut more = vec![whole_change("0.rs")];
         more.extend(names.map(whole_change));
         s.apply_diff(key, Ok(prepare("ses_1", more)), Some(&mut tx));
+        assert!(s.jump.is_none());
         assert_eq!(s.changes[s.current_file()].file, "c.rs");
         assert_eq!((0..5).map(|i| s.diff.collapsed(i)).collect::<Vec<_>>(), [false, true, false, false, true]);
         assert_eq!((s.diff.only(), s.hidden_lines(2)), (None, 0));

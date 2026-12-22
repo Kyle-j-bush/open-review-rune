@@ -1,7 +1,8 @@
 name: CI
 
-# Quick checks for every pull request and push to main, on free GitHub-hosted runners. Full
-# macOS, Linux and Windows builds run only on `v*` tags or by hand (release.yml).
+# Quick checks on free GitHub-hosted runners: Linux only for pull requests, so they never wait
+# for a macOS runner, and Clippy on all three systems once merged to main. Full macOS, Linux and
+# Windows builds run only on `v*` tags or by hand (release.yml).
 on:
   push:
     branches: [main]
@@ -56,7 +57,7 @@ jobs:
           persist-credentials: false
       - run: sh check-public.sh
 
-  # The HTTPS client builds native TLS code, so check each target on its own OS.
+  # The HTTPS client builds native TLS code, so main checks each target on its own OS.
   clippy-native:
     name: Clippy (${{ matrix.os }})
     needs: changes
@@ -64,7 +65,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+        os: ${{ fromJSON(github.event_name == 'pull_request' && '["ubuntu-latest"]' || '["ubuntu-latest", "windows-latest", "macos-latest"]') }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     steps:
