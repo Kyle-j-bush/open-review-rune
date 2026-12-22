@@ -713,7 +713,7 @@ mod tests {
             rt.core_mut().answer_after_presented(id, rune::PresentedOutcome::Presented(None));
         }
         settle(&mut rt);
-        assert!(rt.presented("file-jump").is_some_and(|(_, opacity)| opacity > 0.0));
+        assert_eq!(rt.presented("file-jump").unwrap().1, 1.0);
     }
 
     #[test]
@@ -828,6 +828,7 @@ mod tests {
         let mut rt = opened(crate::fixture::linked_large, View::Both);
         click(&mut rt, "map-line-2");
         assert_eq!((rt.state.view(), rt.state.current_file()), (View::Both, 1));
+        assert_eq!(rt.presented("file-jump").unwrap().1, 1.0);
         assert!(rt.state.map.focus.as_deref().is_some_and(|p| p.ends_with("handler_01.rs")));
         press(&mut rt, text_key("j"));
         assert!(rt.state.map.focus.as_deref().is_some_and(|p| p.ends_with("handler_02.rs")), "{:?}", rt.state.map.focus);
@@ -847,6 +848,7 @@ mod tests {
         for (key, view) in [("\\", View::Both), ("\\", View::Map), ("m", View::Diff), ("m", View::Map), ("\\", View::Both), ("m", View::Diff), ("m", View::Both)] {
             press(&mut rt, text_key(key));
             assert_eq!(rt.state.view(), view, "after {key}");
+            assert!(rt.presented("file-jump").is_none());
             assert_eq!(rt.state.current_file(), 12, "after {key}");
             if view != View::Map {
                 assert!(on_screen(&rt).contains(&12), "after {key}: {:?}", on_screen(&rt));

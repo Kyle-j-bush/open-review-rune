@@ -108,6 +108,12 @@ pub struct Target {
     pub seen: bool,
 }
 
+pub struct HeaderFade {
+    pub id: u64,
+    pub opacity: rune::Live<f32>,
+    pub started: bool,
+}
+
 /// Which timeline a request is for: user message `from` up to `until` (the next turn's prompt).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ActKey {
@@ -188,7 +194,7 @@ pub struct State {
     /// Where navigation last put the reader; see [`State::current_file`].
     pub target: Option<Target>,
     /// Only a deliberate jump to a file header gets a fresh render-time fade.
-    pub header_fade: Option<rune::Tween<f32>>,
+    pub header_fade: Option<HeaderFade>,
     /// Paths shown in full from their file headers (or `f`); kept across live refreshes.
     full_files: HashSet<String>,
     /// Unchanged lines each file folded away when it loaded; 0 means nothing to show or fold.
@@ -734,7 +740,7 @@ impl State {
     /// Scrolls `file`'s header to the top and makes it the current file.
     pub fn go_to_file(&mut self, file: usize, tx: &mut Tx) {
         self.go_to(file, None, tx);
-        self.header_fade = Some(rune::Tween::linear(1.0, 0.0, Duration::from_millis(600)));
+        self.header_fade = Some(HeaderFade { id: tx.frame_id(), opacity: rune::Live::new(0.0), started: false });
         self.show_on_map(file, tx);
     }
 

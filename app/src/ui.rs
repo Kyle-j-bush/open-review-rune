@@ -9,7 +9,7 @@ use rune_theme_opencode::icons as ic;
 
 use crate::activity::{self, Activity, Kind, Phase, Step};
 use crate::model::{Change, Status};
-use crate::state::{ACTIVITY_ROWS, Conn, Context, Picker, Preview, Source, State, View};
+use crate::state::{ACTIVITY_ROWS, Conn, Context, HeaderFade, Picker, Preview, Source, State, View};
 use crate::theme::{self, Tokens, size};
 use crate::update::RELEASE_PAGE;
 
@@ -1168,7 +1168,14 @@ fn diff_pane(s: &State, cx: &mut Cx<State>, k: &Kit, t: &Tokens, width: f32, det
         .fold_row(FoldRow::Summary)
         .header_height(28.0)
         .file_header(move |s: &State, file, collapsed| file_header(s, &header_k, &header_t, file, collapsed, fade))
-        .decorate_row(move |s: &State, meta, row| gap_bar(s, &gap_k, &gap_t, meta, row))
+        .decorate_row(move |s: &State, meta, row| {
+            let row = gap_bar(s, &gap_k, &gap_t, meta, row);
+            if meta.kind == DiffRowKind::FileHeader { return row }
+            let Some(jump) = jump_for(s, meta.file) else { return row };
+            // Leave the 3 px addition/deletion bar exposed.
+            el().w_full().h_full().child(row.key("jump-content"))
+                .child(jump_layer(jump, fade).key("jump-rail").absolute(3.0, 0.0).w(5.0).h_full().fill(gap_t.accent))
+        })
         .on_visible_rows(|s: &mut State, _| s.on_visible_rows())
         .build(s, k);
     let view = s.view();
@@ -1380,6 +1387,15 @@ fn symbols_button(s: &State, t: &Tokens) -> El {
     b
 }
 
+fn jump_for(s: &State, file: usize) -> Option<&HeaderFade> {
+    s.header_fade.as_ref().filter(|_| s.target.is_some_and(|at| at.file == file))
+}
+
+fn jump_layer(jump: &HeaderFade, fade: bool) -> El {
+    let exit = if fade { rune::Curve::tween(0.65, rune::Easing::EASE_OUT).into() } else { rune::Anim::INSTANT };
+    el().live_opacity(jump.opacity.smooth_with(rune::Anim::INSTANT).rest_with(exit))
+}
+
 fn file_header(s: &State, k: &Kit, t: &Tokens, file: usize, collapsed: bool, fade: bool) -> El {
     let Some(change) = s.changes.get(file) else { return row() };
     let viewed = s.is_viewed(file);
@@ -1390,18 +1406,35 @@ fn file_header(s: &State, k: &Kit, t: &Tokens, file: usize, collapsed: bool, fad
         .gap(8.0)
         .items_center()
         .fill(t.raised);
-    // Virtual rows can be built off screen. The tween starts on first attachment.
-    if fade && let Some(opacity) = &s.header_fade
-        && s.target.is_some_and(|at| at.file == file)
-        && s.diff.visible_rows().any(|r| s.diff.row_meta(r).is_some_and(|m| m.file == file && m.kind == DiffRowKind::FileHeader))
-    {
-        header = header.child(el().key("file-jump").absolute(0.0, 0.0).w_full().h_full().fill(t.selected).live_opacity(opacity)
-            .child(el().absolute(0.0, 6.0).size(2.0, 16.0).fill(t.accent)));
-    }
+    let note = if let Some(jump) = jump_for(s, file) {
+        // Virtual rows mount before they're visible. A fresh key also fires on a repeat click.
+        let id = jump.id;
+        header = header.child(el().key(format!("jump-{id}")).absolute(0.0, 0.0).w_full().h_full()
+            .on_visible(move |s: &mut State, on, tx| {
+                if on && let Some(jump) = &mut s.header_fade && jump.id == id && !jump.started {
+                    jump.started = true;
+                    jump.opacity.pulse(1.0, 0.0, std::time::Duration::from_millis(if fade { 500 } else { 1150 }));
+                }
+                tx.live_only();
+            })
+            .child(jump_layer(jump, fade).key("file-jump").w_full().h_full()
+                .on_visible(move |s: &mut State, on, tx| {
+                    if !on && s.header_fade.as_ref().is_some_and(|jump| jump.id == id) {
+                        s.header_fade = None;
+                        tx.instant();
+                    } else {
+                        tx.live_only();
+                    }
+                })
+                .border_sides([4.0, 4.0, 4.0, 8.0], t.accent)));
+        jump_layer(jump, fade).grow(1.0).h(28.0).fill(t.accent)
+    } else {
+        symbol_note(s, k, t, file)
+    };
     header = header
         .child(text(if collapsed { "▸" } else { "▾" }).font(k.ty.small).color(t.text3).w(8.0))
         .child(status_glyph(k, t, change.status))
-        .child(path_label(k, t, &change.file, true, viewed, false).child(symbol_note(s, k, t, file)))
+        .child(path_label(k, t, &change.file, true, viewed, false).child(note))
         .child(counts(k, t, change.additions, change.deletions));
     if change.truncated {
         header = header.child(text("Truncated").font(k.ty.small_medium).color(t.text2).px(4.0).radius(4.0).border(1.0, t.border).help("OpenCode sent part of this file"));
@@ -1595,17 +1628,27 @@ mod tests {
             let (x, y) = rt.find("file-2-src/api/orders.rs").unwrap();
             rt.pointer_down(x, y);
             rt.pointer_up(x, y);
-            rt.frame(FRAME);
-            assert!(opacity(&rt) > 0.9);
-            settle(&mut rt);
-            assert!((0.1..0.3).contains(&opacity(&rt)));
+            for _ in 0..3 { rt.frame(FRAME); }
+            assert_eq!(opacity(&rt), 1.0);
+            for _ in 0..24 { rt.frame(FRAME); }
+            assert_eq!(opacity(&rt), 1.0);
+            for _ in 0..18 { rt.frame(FRAME); }
+            assert!((0.1..0.9).contains(&opacity(&rt)));
         }
         settle(&mut rt);
         assert_eq!(opacity(&rt), 0.0);
+        assert!(rt.state.header_fade.is_none());
         assert!(!rt.animating());
         rt.set_system_reduced_motion(true);
         click(&mut rt, "file-1-docs/retry.md");
-        assert!(rt.presented("file-jump").is_none());
+        assert_eq!(opacity(&rt), 1.0);
+        settle(&mut rt);
+        assert_eq!(opacity(&rt), 1.0);
+        for _ in 0..10 { rt.frame(FRAME); }
+        assert_eq!(opacity(&rt), 0.0);
+        rt.frame(FRAME); // Remove the invisible overlay and rail.
+        assert!(rt.state.header_fade.is_none());
+        assert!(!rt.animating());
     }
 
     #[test]
@@ -1621,6 +1664,7 @@ mod tests {
             assert!(end.last() == Some(&299) && end.len() < 100, "outline {outline}: built {} rows", end.len());
             click(&mut rt, &file_key(298));
             assert_eq!(rt.state.current_file(), 298);
+            assert_eq!(rt.presented("file-jump").unwrap().1, 1.0);
             if outline {
                 click(&mut rt, "symbol-299-0");
                 assert_eq!(rt.state.current_line().map(|(file, _)| file), Some(299));
