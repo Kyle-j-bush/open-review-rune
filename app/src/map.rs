@@ -4,11 +4,14 @@
 //! links. Most patches carry the whole file, so both versions are here without another request:
 //! Rune's lexer marks comments and strings, and a small scanner finds each declaration's body and
 //! the names it uses. Saved edits hold only the changed parts, so there the lines in the patch
-//! speak for themselves. Links are matched by name inside the changed files only, and an unclear
+//! speak for themselves. Links are matched by name, and an unclear
 //! match is left out: a missing link costs less than a wrong one.
 //!
 //! A whole file also shows its unchanged functions and its tests, so those that use a changed
-//! symbol are kept too, as [`User`]s for the symbol details.
+//! symbol are kept too, as [`User`]s for the symbol details. Checkout matches stay separate:
+//! their lines belong to today's files, never to a historical diff.
+
+mod checkout;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ops::Range;
@@ -52,6 +55,35 @@ impl Card {
     }
 }
 
+/// A changed file, on a card or not (docs, config, binaries), its patches added up.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FileChange {
+    /// Its latest patch.
+    pub patch: usize,
+    pub path: String,
+    pub status: Status,
+    pub additions: u32,
+    pub deletions: u32,
+    pub card: Option<usize>,
+    /// OpenCode sent only part of it.
+    pub partial: bool,
+}
+
+impl FileChange {
+    pub fn lines(&self) -> u32 {
+        self.additions.saturating_add(self.deletions)
+    }
+}
+
+/// A folder's own changed files: a range of [`Map::files`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct Folder {
+    pub dir: String,
+    pub files: Range<usize>,
+    pub additions: u32,
+    pub deletions: u32,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Link {
     /// Used before and after.
@@ -88,8 +120,12 @@ pub struct User {
 #[derive(Clone, Debug, Default)]
 pub struct Map {
     pub cards: Vec<Card>,
+    /// Every changed file, by folder: the most changed folder first, then its most changed file.
+    pub files: Vec<FileChange>,
+    pub folders: Vec<Folder>,
     pub edges: Vec<Edge>,
     pub users: Vec<User>,
+    pub(crate) checkout: HashMap<At, About>,
     /// Changed files with no symbols to show: docs, config, other languages.
     pub other: Vec<String>,
 }
@@ -114,9 +150,15 @@ pub struct Ref {
     pub link: Option<Link>,
     /// Its row on the Map, when it has one.
     pub at: Option<At>,
-    pub patch: usize,
+    pub target: Target,
     pub line: u32,
     pub old_side: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Target {
+    Patch(usize),
+    Checkout(String),
 }
 
 /// What a symbol connects to.
@@ -125,6 +167,7 @@ pub struct About {
     pub used_by: Vec<Ref>,
     pub uses: Vec<Ref>,
     pub tests: Vec<Ref>,
+    pub uncertain_uses: bool,
 }
 
 impl Map {
@@ -140,16 +183,22 @@ impl Map {
         })
     }
 
+    /// Where `end` uses the other side of a link: patch, line, and whether that's the old side.
+    pub fn use_at(&self, end: At, link: Link, line: Option<u32>) -> Option<(usize, u32, bool)> {
+        let item = self.item(end)?;
+        // Without the line of the use, its declaration is the closest place.
+        let (line, old_side) = line.map_or((item.change.line, item.change.old_side), |l| (l, link == Link::Removed));
+        // A use's line is in the file as its last patch leaves it, or as its first found it.
+        let card = &self.cards[end.0];
+        let patch = if (line, old_side) == (item.change.line, item.change.old_side) { item.patch } else if old_side { card.first } else { card.patch };
+        Some((patch, line, old_side))
+    }
+
     /// Everything known about `at`: changed code first (new uses, then dropped, then kept).
     pub fn about(&self, at: At) -> About {
         let link_of = |end: At, link: Link, line: Option<u32>| {
-            let item = self.item(end)?;
-            // Without the line of the use, its declaration is the closest place.
-            let (line, old_side) = line.map_or((item.change.line, item.change.old_side), |l| (l, link == Link::Removed));
-            // A use's line is in the file as its last patch leaves it, or as its first found it.
-            let card = &self.cards[end.0];
-            let patch = if (line, old_side) == (item.change.line, item.change.old_side) { item.patch } else if old_side { card.first } else { card.patch };
-            Some(Ref { name: item.change.name.clone(), path: card.path.clone(), link: Some(link), at: Some(end), patch, line, old_side })
+            let (item, (patch, line, old_side)) = (self.item(end)?, self.use_at(end, link, line)?);
+            Some(Ref { name: item.change.name.clone(), path: self.cards[end.0].path.clone(), link: Some(link), at: Some(end), target: Target::Patch(patch), line, old_side })
         };
         let mut used_by: Vec<Ref> = self.edges.iter().filter(|e| e.to == at).filter_map(|e| link_of(e.from, e.link, e.line)).collect();
         let mut uses: Vec<Ref> = self.edges.iter().filter(|e| e.from == at).filter_map(|e| link_of(e.to, e.link, None)).collect();
@@ -157,10 +206,38 @@ impl Map {
         used_by.sort_by_key(rank);
         uses.sort_by_key(rank);
         let (tests, others): (Vec<&User>, Vec<&User>) = self.users.iter().filter(|u| u.to == at).partition(|u| u.test);
-        let user = |u: &User| Ref { name: u.name.clone(), path: u.path.clone(), link: None, at: None, patch: u.patch, line: u.line, old_side: false };
+        let user = |u: &User| Ref { name: u.name.clone(), path: u.path.clone(), link: None, at: None, target: Target::Patch(u.patch), line: u.line, old_side: false };
         used_by.extend(others.into_iter().map(user));
-        About { used_by, uses, tests: tests.into_iter().map(user).collect() }
+        let mut about = About { used_by, uses, tests: tests.into_iter().map(user).collect(), ..About::default() };
+        if let Some(extra) = self.checkout.get(&at) {
+            about.used_by.extend_from_slice(&extra.used_by);
+            about.tests.extend_from_slice(&extra.tests);
+            about.uses.extend_from_slice(&extra.uses);
+            about.uncertain_uses = extra.uncertain_uses;
+        }
+        about
     }
+}
+
+/// Groups `files` by folder, the most changed first, so the bulk of a large change is on top.
+fn by_folder(files: Vec<FileChange>) -> (Vec<FileChange>, Vec<Folder>) {
+    let mut groups: BTreeMap<String, Vec<FileChange>> = BTreeMap::new();
+    for f in files {
+        let dir = f.path.rfind(['/', '\\']).map_or("", |i| &f.path[..=i]);
+        groups.entry(dir.to_owned()).or_default().push(f);
+    }
+    let sum = |files: &[FileChange], f: fn(&FileChange) -> u32| files.iter().map(f).fold(0, u32::saturating_add);
+    let mut groups: Vec<_> = groups.into_iter().collect();
+    // Stable, so equal ones stay in path order.
+    groups.sort_by_key(|(_, files)| std::cmp::Reverse(sum(files, FileChange::lines)));
+    let (mut out, mut folders) = (Vec::new(), Vec::new());
+    for (dir, mut files) in groups {
+        files.sort_by(|a, b| b.lines().cmp(&a.lines()).then_with(|| a.path.cmp(&b.path)));
+        let (additions, deletions) = (sum(&files, |f| f.additions), sum(&files, |f| f.deletions));
+        folders.push(Folder { dir, files: out.len()..out.len() + files.len(), additions, deletions });
+        out.append(&mut files);
+    }
+    (out, folders)
 }
 
 /// Several patches' changes to one symbol, oldest first, as one change. Points at the latest.
@@ -349,14 +426,20 @@ fn nodes_from_parts<'a>(patches: impl Iterator<Item = &'a Change>, items: &[Item
     }).collect())
 }
 
-/// Everything the Map shows. `symbols` runs parallel to `changes`. Pure; runs on a worker.
+#[cfg(test)]
 pub fn build(changes: &[Change], symbols: &[Vec<SymbolChange>]) -> Map {
+    build_in(changes, symbols, None)
+}
+
+/// Everything the Map shows. `symbols` runs parallel to `changes`. Runs on a worker.
+pub fn build_in(changes: &[Change], symbols: &[Vec<SymbolChange>], root: Option<&std::path::Path>) -> Map {
     let mut order: Vec<&str> = Vec::new();
     let mut patches: HashMap<&str, Vec<usize>> = HashMap::new();
     for (i, c) in changes.iter().enumerate() {
         patches.entry(&c.file).or_insert_with(|| { order.push(&c.file); Vec::new() }).push(i);
     }
     let mut map = Map::default();
+    let mut files = Vec::new();
     let mut nodes: Vec<Vec<Option<Node>>> = Vec::new();
     let mut others: Vec<Other> = Vec::new();
     let mut imported: HashMap<&str, HashSet<String>> = HashMap::new();
@@ -364,6 +447,13 @@ pub fn build(changes: &[Change], symbols: &[Vec<SymbolChange>]) -> Map {
     for path in order {
         let at = &patches[path];
         let (first, last) = (at[0], at[at.len() - 1]);
+        let status = match (changes[first].status, changes[last].status) {
+            (Status::Added, x) if x != Status::Deleted => Status::Added,
+            (_, x) => x,
+        };
+        let sum = |f: fn(&Change) -> u32| at.iter().map(|&i| f(&changes[i])).fold(0, u32::saturating_add);
+        let (additions, deletions) = (sum(|c| c.additions), sum(|c| c.deletions));
+        files.push(FileChange { patch: last, path: path.to_owned(), status, additions, deletions, card: None, partial: at.iter().any(|&i| changes[i].truncated) });
         let mut names: Vec<&str> = Vec::new();
         let mut seen: HashMap<&str, (&SymbolChange, Item)> = HashMap::new();
         for (patch, c) in at.iter().flat_map(|&i| symbols.get(i).into_iter().flatten().map(move |c| (i, c))) {
@@ -415,18 +505,20 @@ pub fn build(changes: &[Change], symbols: &[Vec<SymbolChange>]) -> Map {
         for (item, n) in items.iter_mut().zip(&mut found) {
             item.doc = n.as_mut().and_then(|n| n.doc.take());
         }
-        let status = match (changes[first].status, changes[last].status) {
-            (Status::Added, x) if x != Status::Deleted => Status::Added,
-            (_, x) => x,
-        };
-        let sum = |f: fn(&Change) -> u32| at.iter().map(|&i| f(&changes[i])).fold(0, u32::saturating_add);
-        map.cards.push(Card { patch: last, first, path: path.to_owned(), status, additions: sum(|c| c.additions), deletions: sum(|c| c.deletions), items, tests });
+        if let Some(f) = files.last_mut() {
+            f.card = Some(map.cards.len());
+        }
+        map.cards.push(Card { patch: last, first, path: path.to_owned(), status, additions, deletions, items, tests });
         nodes.push(found);
     }
+    (map.files, map.folders) = by_folder(files);
     let unclear;
     (map.edges, map.users, unclear) = links(changes, &map.cards, &nodes, &others, &imported, &passed);
     for (c, i) in unclear {
         map.cards[c].items[i].unclear = true;
+    }
+    if let Some(root) = root {
+        checkout::extend(&mut map, root, changes, &nodes, &passed);
     }
     map
 }
@@ -1343,6 +1435,50 @@ mod tests {
     }
 
     #[test]
+    fn checkout_supplements_the_patch_without_redirecting_diff_jumps() -> std::io::Result<()> {
+        use std::{fs, process::Command};
+        let root = std::env::current_dir()?.join("target").join(format!("map-test-{}", std::process::id()));
+        fs::create_dir_all(&root)?;
+        let git = |args: &[&str]| Command::new("git").current_dir(&root).args(args).status();
+        assert!(git(&["init", "-q"])?.success());
+        fs::write(root.join("api.rs"), "pub fn retry() { util::delay(); }\nfn near() { retry(); }\n")?;
+        fs::write(root.join("util.rs"), "pub fn delay() {}\n")?;
+        fs::write(root.join("user.rs"), "use crate::api::retry;\nfn far() {\n    retry();\n}\n#[test] fn works() { retry(); }\n")?;
+        fs::write(root.join("other.rs"), "fn retry() {}\nfn local() { retry(); }\nfn noise() { \"api::retry()\"; /* api::retry() */ }\n")?;
+        fs::write(root.join("uncertain.rs"), "fn maybe() { retry(); }\n")?;
+        fs::write(root.join("extra.rs"), "pub fn delay() {}\n")?;
+        fs::create_dir(root.join("other"))?;
+        fs::write(root.join("other/extra.rs"), "pub fn delay() {}\n")?;
+        fs::write(root.join("partial.rs"), "fn unchanged() { private_fn(); }\nfn private_fn() {}\n")?;
+        fs::write(root.join("billing.test.ts"), "import { charge } from './billing';\ntest('cost', () => {\n  charge();\n});\n")?;
+        assert!(git(&["add", "."])?.success());
+        fs::write(root.join("untracked.rs"), "fn another() { api::retry(); }\n")?;
+        let changes = [
+            change("api.rs", "@@ -1,2 +1,2 @@\n-pub fn retry() {}\n+pub fn retry() { util::delay(); }\n fn near() { retry(); }\n"),
+            change("billing.ts", "@@ -0,0 +1 @@\n+export function charge() {}\n"),
+            change("partial.rs", "@@ -50 +50 @@\n-fn private_fn() {}\n+fn private_fn() { extra::delay(); }\n"),
+        ];
+        let symbols: Vec<_> = changes.iter().map(|c| crate::symbols::changed_symbols(&c.file, &c.patch)).collect();
+        let map = build_in(&changes, &symbols, Some(&root));
+        fs::remove_dir_all(root)?;
+        let about = map.about((0, 0));
+        assert_eq!(about.used_by.iter().map(|r| r.name.as_str()).collect::<Vec<_>>(), ["near", "far"]);
+        assert_eq!(about.used_by[0].target, Target::Patch(0));
+        assert_eq!(about.used_by[1].target, Target::Checkout("retry();".into()));
+        assert_eq!(about.used_by[1].line, 3);
+        assert_eq!(about.tests[0].name, "works");
+        assert_eq!(about.uses[0].name, "delay");
+        assert!(map.cards[0].items[0].unclear);
+        assert_eq!(map.about((1, 0)).tests[0].line, 3);
+        let partial = map.about((2, 0));
+        assert_eq!(partial.used_by[0].name, "unchanged");
+        assert!(partial.uncertain_uses && partial.uses.is_empty());
+        assert_eq!(map.cards.len(), 3);
+        assert!(map.edges.is_empty());
+        Ok(())
+    }
+
+    #[test]
     fn details_say_who_uses_it_what_it_uses_and_where() {
         let map = mapped(&[
             change("a.rs", "@@ -1,3 +1,3 @@\n-pub fn wait() {}\n+pub fn wait(n: u8) { spread(n) }\n-fn spread() {}\n+fn spread(n: u8) {}\n #[test] fn it_waits() { wait(1); }\n"),
@@ -1351,7 +1487,10 @@ mod tests {
         ]);
         let at = map.item_at(0, 1, false).expect("wait");
         let about = map.about(at);
-        let ends = |refs: &[Ref]| refs.iter().map(|r| (r.name.clone(), r.link, r.patch, r.line, r.old_side)).collect::<Vec<_>>();
+        let ends = |refs: &[Ref]| refs.iter().map(|r| {
+            let Target::Patch(patch) = r.target else { panic!("expected a diff jump") };
+            (r.name.clone(), r.link, patch, r.line, r.old_side)
+        }).collect::<Vec<_>>();
         assert_eq!(ends(&about.used_by), [("joiner".into(), Some(Link::Added), 2, 3, false), ("leaver".into(), Some(Link::Removed), 1, 2, true), ("idle".into(), None, 2, 1, false)]);
         assert_eq!(ends(&about.uses), [("spread".into(), Some(Link::Added), 0, 2, false)]);
         assert_eq!(ends(&about.tests), [("it_waits".into(), None, 0, 3, false)]);
@@ -1453,13 +1592,26 @@ mod tests {
     }
 
     #[test]
+    fn files_add_up_their_edits_and_go_by_folder_most_changed_first() {
+        let edit = |file: &str, additions, deletions, truncated| Change { additions, deletions, truncated, ..change(file, "") };
+        let map = mapped(&[edit("docs/a.md", 3, 0, false), edit("src/b.rs", 1, 1, false), edit("src/c.rs", 9, 0, false), edit("src/b.rs", 8, 2, true)]);
+        let files: Vec<_> = map.files.iter().map(|f| (f.path.as_str(), f.patch, f.additions, f.deletions, f.partial)).collect();
+        assert_eq!(files, [("src/b.rs", 3, 9, 3, true), ("src/c.rs", 2, 9, 0, false), ("docs/a.md", 0, 3, 0, false)]);
+        assert_eq!(map.folders, [
+            Folder { dir: "src/".into(), files: 0..2, additions: 18, deletions: 3 },
+            Folder { dir: "docs/".into(), files: 2..3, additions: 3, deletions: 0 },
+        ]);
+    }
+
+    #[test]
     fn tests_are_counted_and_other_files_listed() {
         let map = mapped(&[
             change("a.rs", "@@ -0,0 +1,5 @@\n+pub fn run_it() {}\n+#[cfg(test)]\n+mod tests {\n+    #[test]\n+    fn it_runs() { run_it(); }\n+}\n"),
             change("README.md", "@@ -0,0 +1 @@\n+Hello\n"),
         ]);
         let names: Vec<_> = map.cards[0].items.iter().map(|i| i.change.name.as_str()).collect();
-        assert_eq!((names, map.cards[0].tests > 0, map.other), (vec!["run_it"], true, vec!["README.md".to_owned()]));
+        assert_eq!((names, map.cards[0].tests > 0, &map.other), (vec!["run_it"], true, &vec!["README.md".to_owned()]));
+        assert_eq!(map.files.iter().map(|f| (f.path.as_str(), f.card)).collect::<Vec<_>>(), [("README.md", None), ("a.rs", Some(0))]);
     }
 
     /// Changes from `git diff -U1000000` output: `MAP_PATCH=x.patch cargo test --release -- --ignored --nocapture map_timing`.

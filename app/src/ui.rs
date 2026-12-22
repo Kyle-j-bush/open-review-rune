@@ -1,5 +1,7 @@
-//! Sessions on the left; on the right, what the agent is doing now over its timeline, the changed
-//! files and the diff. Layout follows `docs/design-system.md`.
+//! Project, session and turn pickers above the Activity and Changes sidebar and the review area.
+//! Layout follows `docs/design-system.md`.
+
+use std::collections::HashSet;
 
 use rune::{Align, Color, Cursor, Cx, Cycle, El, GrowthSpec, Icon, Key, Orientation, Phase as DragPhase, ScrollSpec, Side, Tx, col, el, icon, row, text};
 use rune_kit::diff::{DiffMode, DiffRowKind, DiffRowMeta, DiffView, Expand, FoldRow};
@@ -14,7 +16,6 @@ use crate::theme::{self, Tokens, size};
 use crate::update::RELEASE_PAGE;
 
 pub mod map;
-pub mod sidebar;
 mod symbols;
 
 /// The running-session pulse: the only looping motion in the app (flair ①).
@@ -28,10 +29,10 @@ const KEYS: &[(&str, &str)] = &[
     ("s", "Inline or side by side"),
     ("m", "Map: what changed and what uses it"),
     ("\\", "Map beside the diff, or on its own"),
+    ("⇧ A", "API review: public signatures changed or removed"),
     ("⇧ M", "Changed symbols under each file"),
     ("f", "Show the current file in full, or fold it back"),
-    ("b", "Show or hide sessions"),
-    ("d", "Compact or roomy sessions"),
+    ("b", "Show or hide Activity and Changes"),
     ("− =", "Less / more Activity space"),
     (", .", "Narrower / wider Changes (← / → on divider)"),
     ("↑ ↓", "Newer / older turn"),
@@ -58,27 +59,20 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     }
     let (width, height) = cx.window_size();
     let inset = cx.titlebar_inset();
-    let mut panes = row().key("panes").w_full().grow(1.0).shrink();
-    let main_width = if s.sidebar.hidden {
-        width
-    } else {
-        panes = panes.child(sidebar::sessions_pane(s, &k, &t, inset > 0.0)).child(divider(&t));
-        width - size::NAV_W - 1.0
-    };
-    let list_width = s.list_width(main_width);
+    let list_width = s.list_width(width);
+    let review_width = if s.sidebar_hidden { width } else { width - list_width - size::HANDLE };
     let mut preview = activity_preview(s, &k, &t);
     let beside = if s.view() == View::Both { preview.take() } else { None };
     // Keep the diff mounted so returning restores the scroll position and folds.
     let mut work = row().key("work").w_full().grow(1.0).shrink()
-        .child(list_pane(s, &k, &t, height, list_width))
-        .child(changes_resize(&t, main_width))
-        .child(diff_pane(s, cx, &k, &t, main_width - list_width - size::HANDLE, beside).hidden(preview.is_some()));
+        .child(list_pane(s, &k, &t, height, list_width).hidden(s.sidebar_hidden))
+        .child(changes_resize(&t, width).hidden(s.sidebar_hidden))
+        .child(diff_pane(s, cx, &k, &t, review_width, beside).hidden(preview.is_some()));
     if let Some(preview) = preview {
         work = work.child(preview);
     }
-    let main = col().key("main").grow(1.0).shrink().h_full().fill(t.diff)
-        .child(now_header(s, &k, &t, main_width, inset)).child(work);
-    root = root.child(panes.child(main));
+    root = root.child(col().key("main").w_full().grow(1.0).shrink().fill(t.diff)
+        .child(now_header(s, &k, &t, width, inset)).child(work));
     if let Some(notice) = update_notice(s, &k, &t) {
         root = root.child(notice);
     }
@@ -93,10 +87,6 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
 }
 
 // ---------- shared pieces ----------
-
-fn divider(t: &Tokens) -> El {
-    el().w(1.0).h_full().fill(t.border)
-}
 
 fn label(k: &Kit, t: &Tokens, words: &str) -> El {
     text(words.to_owned()).font(k.ty.small_medium).color(t.text3)
@@ -309,14 +299,6 @@ fn not_connected(s: &State, k: &Kit, t: &Tokens) -> El {
         .child(text(detail).font(k.ty.mono).color(t.text3))
 }
 
-// ---------- sessions ----------
-
-fn sidebar_button(_k: &Kit, t: &Tokens, hidden: bool) -> El {
-    let tip = if hidden { "Show sessions  b" } else { "Hide sessions  b" };
-    crumb_button(t, "sidebar-toggle", &ic::SIDEBAR, tip)
-        .on_press(|s: &mut State, tx: &mut Tx| s.toggle_sidebar(tx))
-}
-
 // ---------- turns + files ----------
 
 /// A focusable separator to drag: a hairline with a grip, running across when `flat`.
@@ -471,15 +453,16 @@ fn picker_menu(s: &State, k: &Kit, t: &Tokens, picker: Picker) -> El {
     if picker == Picker::Turn {
         list = turn_list(s, k, t);
     } else if let Some(selected) = s.selected() {
+        if let Some(error) = &s.sessions_error {
+            list = list.child(error_note(k, t, "Couldn't load sessions", error));
+        }
         let project = picker == Picker::Project;
-        let entries = if project {
-            s.sidebar.folders(&s.sessions).into_iter().filter_map(|dir| {
-                if dir == selected.directory { Some(selected) } else { s.sessions.iter().find(|item| item.directory == dir) }
-            }).collect()
-        } else {
-            s.sidebar.in_folder(&s.sessions, &selected.directory)
-        };
-        for item in entries {
+        // Keep OpenCode's order, using the first session to represent each other project.
+        let mut folders = HashSet::new();
+        for item in s.sessions.iter().filter(|item| {
+            if project { folders.insert(item.directory.as_str()) } else { item.directory == selected.directory }
+        }) {
+            let item = if project && item.directory == selected.directory { selected } else { item };
             let id = item.id.clone();
             let name = if project { folder_name(&item.directory) } else { &item.title };
             let detail = if project { &item.directory } else { &item.title };
@@ -663,10 +646,10 @@ fn crumb_button(t: &Tokens, key: &str, glyph: &'static Icon, tip: &str) -> El {
 }
 
 fn breadcrumb(s: &State, k: &Kit, t: &Tokens, inset: f32) -> El {
-    let mut crumb = row().key("breadcrumb").window_drag().w_full().h(size::TOOLBAR_H).gap(4.0).items_center();
-    if s.sidebar.hidden {
-        crumb = crumb.pl(inset).child(sidebar_button(k, t, true));
-    }
+    let tip = if s.sidebar_hidden { "Show Activity and Changes  b" } else { "Hide Activity and Changes  b" };
+    let mut crumb = row().key("breadcrumb").window_drag().w_full().h(size::TOOLBAR_H).gap(4.0).items_center().pl(inset)
+        .child(crumb_button(t, "sidebar-toggle", &ic::SIDEBAR, tip).press_on_return()
+            .on_press(|s: &mut State, tx: &mut Tx| s.toggle_sidebar(tx)));
     let Some(session) = s.selected() else { return crumb };
     let menu = |kind: Picker, name: &str, tip: &str| {
         let mut item = row().key(kind.key()).role("button").focusable(true).no_window_drag()
@@ -980,18 +963,8 @@ fn files_section(s: &State, k: &Kit, t: &Tokens) -> El {
                     .child(path_label(k, t, file, false, false, true)).child(label(k, t, "No saved diff")));
             }
         }
-    } else if let Some(error) = &s.diff_error {
-        list = list.child(error_note(k, t, "Couldn't load changes", error));
-    } else if total == 0 {
-        let waiting = matches!(s.source, Source::Turns(..)) && s.current_activity().is_none() && s.activity_error.is_none();
-        let words = match (s.diff_loading || waiting || (s.session.is_some() && s.changes_for.is_none()), s.source) {
-            _ if s.session.is_none() => "Select a session",
-            (true, _) => "Loading changes",
-            (false, Source::Working) => "No uncommitted changes",
-            (false, Source::Turns(a, b)) if a == b => "No recorded changes in this turn",
-            (false, Source::Turns(..)) => "No recorded changes in these turns",
-        };
-        list = list.child(note(k, t, words));
+    } else if total == 0 || s.diff_error.is_some() {
+        list = list.child(changes_status(s, k, t));
     }
     if s.symbol_map && total > 0 && s.symbols.iter().all(Vec::is_empty) {
         list = list.child(symbols::none_found(k, t));
@@ -1017,6 +990,21 @@ fn files_section(s: &State, k: &Kit, t: &Tokens) -> El {
         pane = pane.child(text(format!("Git · {}", folder_name(repo))).font(k.ty.small_medium).color(t.text2).px(12.0).max_lines(1).help(repo.to_owned()));
     }
     pane.child(list)
+}
+
+fn changes_status(s: &State, k: &Kit, t: &Tokens) -> El {
+    if let Some(error) = &s.diff_error {
+        return error_note(k, t, "Couldn't load changes", error);
+    }
+    let waiting = matches!(s.source, Source::Turns(..)) && s.current_activity().is_none() && s.activity_error.is_none();
+    let words = match (s.diff_loading || waiting || s.changes_for.is_none(), s.source) {
+        _ if s.session.is_none() => "Select a session",
+        (true, _) => "Loading changes",
+        (false, Source::Working) => "No uncommitted changes",
+        (false, Source::Turns(a, b)) if a == b => "No recorded changes in this turn",
+        (false, Source::Turns(..)) => "No recorded changes in these turns",
+    };
+    note(k, t, words)
 }
 
 /// A file in Changes, with its symbols under it while the outline is on.
@@ -1151,8 +1139,16 @@ fn gap_bar(s: &State, k: &Kit, t: &Tokens, meta: DiffRowMeta, plain: El) -> El {
 fn diff_pane(s: &State, cx: &mut Cx<State>, k: &Kit, t: &Tokens, width: f32, details: Option<El>) -> El {
     let pane = col().key("diff-pane").grow(1.0).shrink().h_full().fill(t.diff).child(toolbar(s, k, t, width));
     if s.changes.is_empty() {
-        // The files list already says why it's empty.
-        return pane;
+        return if s.sessions.is_empty() {
+            pane.child(match &s.sessions_error {
+                Some(error) => error_note(k, t, "Couldn't load sessions", error),
+                None => note(k, t, "No sessions yet"),
+            })
+        } else if s.sidebar_hidden {
+            pane.child(changes_status(s, k, t))
+        } else {
+            pane
+        };
     }
     let header_k = k.clone();
     let header_t = *t;
@@ -1363,17 +1359,23 @@ fn toolbar(s: &State, k: &Kit, t: &Tokens, width: f32) -> El {
             tx.motion(rune::tok::motion::SNAP);
             s.set_split(i == 1);
         });
+    let back = s.map.back && view == View::Diff;
+    let back = back.then(|| button(k, t, "map-back", if s.map.is_api() { "Back to API review" } else { "Back to Map" }).help("Return to where you were  Esc")
+        .press_on_return().on_press(|s: &mut State, tx: &mut Tx| s.back_to_map(tx)));
+    // On a narrow toolbar only one control fits; `s` still works.
+    let modes_fit = width >= if back.is_some() { size::DIFF_MIN_W + 140.0 } else { size::DIFF_MIN_W };
     row().key("toolbar").w_full().h(size::TOOLBAR_H).px(8.0).gap(4.0).items_center().border_sides([0.0, 0.0, 1.0, 0.0], t.border)
+        .children(back)
         .child(crumb_button(t, "prev-file", &ic::CHEVRON_LEFT, "Previous file  k").disabled(current == 1)
             .on_press(|s: &mut State, tx: &mut Tx| s.step_file(false, tx)))
         .child(tabular(text(position).font(k.ty.small_medium).color(t.text2)))
         .child(crumb_button(t, "next-file", &ic::CHEVRON_RIGHT, "Next file  j").disabled(current == s.changes.len())
             .on_press(|s: &mut State, tx: &mut Tx| s.step_file(true, tx)))
         .child(spacer())
-        // At the smallest window with Sessions open only one control fits; `s` still works.
-        .child(if view == View::Map || width < size::DIFF_MIN_W { el() } else { modes.build(k) })
+        .child(if view == View::Map || !modes_fit { el() } else { modes.build(k) })
         .child(SegmentedControl::new(&["Diff", "Map", "Both"], VIEWS.iter().position(|v| *v == view)).fit().label("View")
-            .help(0, "Read the changed lines  m").help(1, "See what changed and what uses it  m").help(2, "Show the Map beside the diff  \\")
+            .segment_key(0, "view-diff").segment_key(1, "view-map")
+            .help(0, "Read the changed lines with Activity and Changes  m").help(1, "See what changed and what uses it  m").help(2, "Show the Map beside the diff  \\")
             .on_pick(|s: &mut State, i, tx: &mut Tx| s.show(VIEWS[i], tx)).build(k))
 }
 
@@ -1484,7 +1486,7 @@ fn hint_bar(s: &State, k: &Kit, t: &Tokens) -> El {
             bar = bar.child(hint("j k", "Result"));
         }
     } else if s.view() == View::Map {
-        bar = bar.child(hint("m", "Diff")).child(hint("\\", "Both")).child(hint("⇧ M", "Symbols"));
+        bar = bar.child(hint("m", "Diff")).child(hint("\\", "Both")).child(hint("⇧ A", "API review")).child(hint("⇧ M", "Symbols"));
         if s.map.pick.is_some() {
             bar = bar.child(hint("Esc", "Close details"));
         } else if s.map.focus.is_some() {
@@ -1505,9 +1507,11 @@ fn hint_bar(s: &State, k: &Kit, t: &Tokens) -> El {
     if s.current_activity().and_then(Activity::last_run).is_some() {
         bar = bar.child(hint("o", "Output"));
     }
-    bar.child(hint("t", "Turns"))
-        .child(hint(", .", "Width"))
-        .child(spacer())
+    bar = bar.child(hint("t", "Turns"));
+    if !s.sidebar_hidden {
+        bar = bar.child(hint(", .", "Width"));
+    }
+    bar.child(spacer())
         .child(hint("?", if s.keys_open { "Hide keys" } else { "All keys" }))
 }
 

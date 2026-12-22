@@ -422,6 +422,30 @@ pub fn linked_large(s: &mut State) {
     show(s, changes);
 }
 
+/// A large change of every kind: code of all sizes, a lockfile, docs, an image, a removed file and
+/// one OpenCode cut short, for the Map's overview.
+pub fn mixed_large(s: &mut State) {
+    linked(s);
+    let mut changes = s.changes.clone();
+    let body = |sign: char, n: usize| (0..n).map(|i| format!("{sign}    let step_{i} = {i};\n")).collect::<String>();
+    for (i, name) in ["login", "logout", "session", "token", "invoice", "refund", "ledger", "tax", "search", "index", "rank", "query"].iter().enumerate() {
+        let path = format!("src/{}/{name}.rs", ["auth", "billing", "search"][i / 4]);
+        let (add, del) = (body('+', (i * 37 + 5) % 160), body('-', (i * 23 + 2) % 50));
+        let patch = format!("--- a/{path}\n+++ b/{path}\n@@ -1,{} +1,{} @@\n pub fn run_{name}(id: u32) {{\n{del}{add} }}\n", 2 + (i * 23 + 2) % 50, 2 + (i * 37 + 5) % 160);
+        changes.push(change(&path, Status::Modified, patch));
+    }
+    let lock: String = (0..900).map(|i| format!("+checksum = \"{i:08}\"\n")).collect();
+    changes.push(change("Cargo.lock", Status::Modified, format!("--- a/Cargo.lock\n+++ b/Cargo.lock\n@@ -1 +1,901 @@\n version = 4\n{lock}")));
+    for name in ["install", "upgrade", "billing", "search"] {
+        changes.push(change(&format!("docs/{name}.md"), Status::Added, format!("--- /dev/null\n+++ b/docs/{name}.md\n@@ -0,0 +1 @@\n+# How to {name}\n")));
+    }
+    changes.push(change("docs/overview.png", Status::Modified, String::new()));
+    if let Some(cut) = changes.iter_mut().find(|c| c.file.ends_with("ledger.rs")) {
+        cut.truncated = true;
+    }
+    show(s, changes);
+}
+
 fn show(s: &mut State, changes: Vec<Change>) {
     if let Some(key) = s.diff_key() {
         s.show_changes(key, changes);

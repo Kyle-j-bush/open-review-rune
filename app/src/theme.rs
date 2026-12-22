@@ -37,6 +37,9 @@ pub struct Tokens {
     /// Row tints for a passing and a failing check in the timeline.
     pub added_bg: Color,
     pub deleted_bg: Color,
+    /// The words that changed, on top of those (matches `diff_look`'s words).
+    pub added_word: Color,
+    pub deleted_word: Color,
 }
 
 pub fn tokens() -> Tokens {
@@ -60,6 +63,8 @@ pub fn tokens() -> Tokens {
         danger: rgb(0xF17471),
         added_bg: rgb(0x16261C),
         deleted_bg: rgb(0x2F1C1C),
+        added_word: rgb(0x29643C),
+        deleted_word: rgb(0x6A292C),
     }
 }
 
@@ -100,7 +105,6 @@ pub fn diff_look(k: &Kit) -> DiffLook {
 
 /// Sizes (design-system §5).
 pub mod size {
-    pub const NAV_W: f32 = 240.0;
     pub const LIST_W: f32 = 300.0;
     pub const LIST_MIN_W: f32 = 240.0;
     pub const DIFF_MIN_W: f32 = 480.0;
@@ -111,12 +115,10 @@ pub mod size {
     pub const STACK_MIN_H: f32 = 160.0;
     /// The symbol details under the Map's cards, when there's room.
     pub const DETAILS_H: f32 = 248.0;
-    pub const TITLEBAR_H: f32 = 28.0;
     pub const HEADER_H: f32 = 72.0;
     pub const HANDLE: f32 = 12.0;
     pub const TOOLBAR_H: f32 = 36.0;
     pub const HINTS_H: f32 = 24.0;
     pub const ROW_H: f32 = 28.0;
     pub const FILE_ROW_H: f32 = 26.0;
-    pub const GROUP_H: f32 = 24.0;
 }

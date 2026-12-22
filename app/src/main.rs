@@ -67,6 +67,7 @@ fn main() {
             ("git", fixture::git),
             ("linked", fixture::linked),
             ("linked-large", fixture::linked_large),
+            ("mixed-large", fixture::mixed_large),
             ("read", |s| {
                 fixture::demo(s);
                 s.inspect(1);

@@ -20,11 +20,12 @@ The builds are unsigned. On macOS, right-click → **Open** the first time. On W
 
 ## What you see
 
-- **Sessions** grouped by project, hidden at first (`b` or the sidebar button shows them). Same order as OpenCode; click a project to fold it. The newest session opens on its own.
+- **Projects and sessions** are picked from the top bar, in OpenCode's order. The newest session opens on its own.
 - **Activity**: what the agent read, edited and ran, live.
 - **Changes**: the bar under each file’s `+`/`−` counts shows how many lines changed relative to the largest edit. Press `v` to mark the file you're reading viewed; it dims and folds away. The total beside the title says how many files changed; hover it to see how many you've viewed.
 - **Diff**: inline or side by side, with word-level highlights. Each change shows 3 lines around it; click a **Show N unchanged lines** bar to open that range, or **Show full file** in a file's header (`f` for the file you're on) to open them all. **Changes only** folds them again.
-- **Map** (`m`, or **Diff | Map | Both** above the diff): shows which changed functions and types use each other, across files. Green lines are new uses, dashed red ones were dropped, grey ones were there before. Above 12 files it starts as a list; pick a file to see what it links to. Press `\` (**Both**) to keep the diff open beside it: pick a function on the Map and the diff goes there, or move through the diff and the Map shows where you are. Drag the line between them to resize. Pick a symbol to see what it’s for (its doc comment), what uses it, what it uses and its tests; click any of them to go to the call. Unchanged functions show too when their file changed. No model is involved. Links are matched by name inside the changed files, so callers in files that didn't change aren't shown.
+- **Map** (`m`, or **Diff | Map | Both** above the diff): shows which changed functions and types use each other, across files. Green lines are new uses, dashed red ones were dropped, grey ones were there before. Each card says what happened to its file and names the links it gained or lost. When more than 12 files have changed symbols, Map starts with an **Overview** of every changed file, docs and lockfiles too: larger tiles have more changed lines. Pick one to see its links, or its diff if it has no symbols. **Folders** lists the files with changed symbols instead. Press `\` (**Both**) to keep the diff open beside it: pick a function on the Map and the diff goes there, or move through the diff and the Map shows where you are. Drag the line between them to resize. Pick a symbol to see its doc comment, what uses it, what it uses and its tests. Click a patch reference to jump to the diff. **Local** rows preview the path and line from the current checkout, even when reviewing an older turn. Map checks tracked Rust, JavaScript, TypeScript, Python and Go files when Git is available locally. The search is bounded and matches names and imports, so large projects and ambiguous calls can have missing links. No model is involved.
+- **API review** (`⇧ A`, or the tab above the Map): every public function or type that was removed or got a new signature, old above new with the changed words marked. Click one to go to that line in the diff; **Back to API review** or `Esc` returns to the list. It reads declarations only and doesn't check callers, so treat it as a list of places to look.
 
 ![The Map beside the diff: a function picked on the Map, with what uses it and what it uses underneath, and its call marked in the diff](docs/open-review-both.png)
 
@@ -42,7 +43,7 @@ Use the arrows or `j` and `k` to move through grouped reads and searches. A read
 
 Click a command to see its full, selectable shell input and recent output. Press `o` to toggle command output. The viewer renders terminal colors and highlights plain Git patches.
 
-Drag the divider between Activity and Changes to resize them vertically, or the divider beside the diff to resize the whole left column. Open Review remembers the column width between launches.
+Use the sidebar button or `b` to hide or show **Activity and Changes**. Switching to **Diff** shows them again. Drag the divider between Activity and Changes to resize them vertically, or the divider beside the diff to resize the whole sidebar. Open Review remembers the sidebar width between launches.
 
 | Click an edit to see just its files | A range of turns |
 | --- | --- |
@@ -60,11 +61,12 @@ Drag the divider between Activity and Changes to resize them vertically, or the 
 | `f` | Current file: full ↔ changes only |
 | `m` | Diff or Map |
 | `\` | Map beside the diff, or on its own |
+| `⇧ A` | API review: public signatures changed or removed |
 | `⇧ M` | Changed functions and types under each file in Changes |
 | `↑` `↓` | Newer / older turn (`⇧` extends the range) |
 | `t` · `o` | Turn picker · command output |
 | `u` · `a` · `r` | Uncommitted · all turns · reload |
-| `b` · `d` · `-` `=` | Sidebar · compact rows · Activity size |
+| `b` · `-` `=` | Show/hide Activity and Changes · Activity size |
 | `,` `.` · `←` `→` on the divider | Narrower / wider Changes |
 | `Esc` while dragging a divider | Cancel resize |
 | `?` | Show or hide keys |
@@ -73,7 +75,7 @@ Drag the divider between Activity and Changes to resize them vertically, or the 
 
 | Task | Command |
 | --- | --- |
-| Run with made-up data | `sh review.sh --scene demo` (also `symbols`, `new-file`, `linked`, `linked-large`, `range`, `failed`, `done`, `offline`) |
+| Run with made-up data | `sh review.sh --scene demo` (also `symbols`, `new-file`, `linked`, `linked-large`, `mixed-large`, `range`, `failed`, `done`, `offline`) |
 | Test | `cd app && cargo test` |
 | Test against your running OpenCode | `cd app && cargo test -- --ignored live` |
 | Package for this OS | `sh package.sh` → `dist/` |
