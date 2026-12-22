@@ -292,7 +292,7 @@ pub fn linked(s: &mut State) {
 "##.into()),
         change("src/api/webhooks.rs", Status::Modified, r##"--- a/src/api/webhooks.rs
 +++ b/src/api/webhooks.rs
-@@ -1,8 +1,6 @@
+@@ -1,14 +1,12 @@
  use crate::net::client::Client;
  
  pub async fn deliver(client: &Client, hook: &Webhook) -> Result<(), ApiError> {
@@ -301,6 +301,12 @@ pub fn linked(s: &mut State) {
 -    }
 +    client.send_with_retry(hook.request(), Retry::Safe).await?;
      Ok(())
+ }
+ 
+ pub async fn deliver_all(client: &Client, hooks: &[Webhook]) {
+     for hook in hooks {
+         deliver(client, hook).await.log_error();
+     }
  }
 "##.into()),
         change("src/net/backoff.rs", Status::Modified, r##"--- a/src/net/backoff.rs
@@ -340,10 +346,10 @@ pub fn linked(s: &mut State) {
 +    use super::*;
 +
 +    #[test]
-+    fn doubles() { assert!(true); }
++    fn doubles() { assert_eq!(spread(SECOND * 2, 0.0, 0.5), SECOND * 2); }
 +
 +    #[test]
-+    fn stays_under_the_cap() { assert!(true); }
++    fn stays_under_the_cap() { assert!(capped().wait_time(1.0) <= CAP); }
 +}
 "##.into()),
         change("src/net/budget.rs", Status::Added, r##"--- /dev/null
@@ -364,7 +370,7 @@ pub fn linked(s: &mut State) {
 "##.into()),
         change("src/net/client.rs", Status::Modified, r##"--- a/src/net/client.rs
 +++ b/src/net/client.rs
-@@ -1,11 +1,22 @@
+@@ -1,11 +1,24 @@
  use super::backoff::Backoff;
 +use super::budget::RetryBudget;
  
@@ -380,6 +386,8 @@ pub fn linked(s: &mut State) {
 -    pub async fn send_once(&self, request: Request) -> Result<Reply, NetError> {
 -        self.http.call(request).await
 -    }
++    /// Sends `request`, and tries again after temporary errors while the budget lasts.
++    /// Pass `Retry::Never` when sending twice would do harm.
 +    pub async fn send_with_retry(&mut self, request: Request, retry: Retry) -> Result<Reply, NetError> {
 +        let mut backoff = Backoff::default();
 +        loop {

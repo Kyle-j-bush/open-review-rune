@@ -6,8 +6,11 @@
 //! the names it uses. Saved edits hold only the changed parts, so there the lines in the patch
 //! speak for themselves. Links are matched by name inside the changed files only, and an unclear
 //! match is left out: a missing link costs less than a wrong one.
+//!
+//! A whole file also shows its unchanged functions and its tests, so those that use a changed
+//! symbol are kept too, as [`User`]s for the symbol details.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ops::Range;
 
 use rune_kit::syntax::{Highlighter, Paint, Syntax, lang_for_path};
@@ -20,6 +23,11 @@ use crate::symbols::{Delta, Kind, SymbolChange};
 pub struct Item {
     pub patch: usize,
     pub change: SymbolChange,
+    /// Its doc comment's first paragraph, when the patch holds the whole file.
+    pub doc: Option<String>,
+    /// Some code mentions its name but may mean something else, or it couldn't be read: links may
+    /// be missing.
+    pub unclear: bool,
 }
 
 /// One changed file. Saved edits can hold several patches for a file; they share its card.
@@ -27,6 +35,8 @@ pub struct Item {
 pub struct Card {
     /// The file's latest patch.
     pub patch: usize,
+    /// Its first one, where dropped uses are.
+    first: usize,
     pub path: String,
     pub status: Status,
     pub additions: u32,
@@ -51,7 +61,7 @@ pub enum Link {
 }
 
 /// `(card, item)`.
-type At = (usize, usize);
+pub type At = (usize, usize);
 
 /// `from` uses `to`.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -59,12 +69,27 @@ pub struct Edge {
     pub from: At,
     pub to: At,
     pub link: Link,
+    /// The line of `from`'s first use, on the old side of a dropped link. `None` from a partial patch.
+    pub line: Option<u32>,
+}
+
+/// Something that isn't on a card but uses `to`: a test, or an unchanged function in a changed file.
+#[derive(Clone, Debug, PartialEq)]
+pub struct User {
+    pub patch: usize,
+    pub path: String,
+    pub name: String,
+    pub test: bool,
+    pub to: At,
+    /// The line of its first use on the new side, or of its declaration from a partial patch.
+    pub line: u32,
 }
 
 #[derive(Clone, Debug, Default)]
 pub struct Map {
     pub cards: Vec<Card>,
     pub edges: Vec<Edge>,
+    pub users: Vec<User>,
     /// Changed files with no symbols to show: docs, config, other languages.
     pub other: Vec<String>,
 }
@@ -77,6 +102,64 @@ impl Map {
             (_, true) => Some(e.from.0),
             _ => None,
         }).collect()
+    }
+}
+
+/// A symbol at the other end of a link, and where to go to see the use.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Ref {
+    pub name: String,
+    pub path: String,
+    /// `None` for code that didn't change.
+    pub link: Option<Link>,
+    /// Its row on the Map, when it has one.
+    pub at: Option<At>,
+    pub patch: usize,
+    pub line: u32,
+    pub old_side: bool,
+}
+
+/// What a symbol connects to.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct About {
+    pub used_by: Vec<Ref>,
+    pub uses: Vec<Ref>,
+    pub tests: Vec<Ref>,
+}
+
+impl Map {
+    pub fn item(&self, (card, item): At) -> Option<&Item> {
+        self.cards.get(card)?.items.get(item)
+    }
+
+    /// The item a jump to `line` of `patch` lands on.
+    pub fn item_at(&self, patch: usize, line: u32, old_side: bool) -> Option<At> {
+        self.cards.iter().enumerate().find_map(|(c, card)| {
+            let i = card.items.iter().position(|i| i.patch == patch && i.change.line == line && i.change.old_side == old_side)?;
+            Some((c, i))
+        })
+    }
+
+    /// Everything known about `at`: changed code first (new uses, then dropped, then kept).
+    pub fn about(&self, at: At) -> About {
+        let link_of = |end: At, link: Link, line: Option<u32>| {
+            let item = self.item(end)?;
+            // Without the line of the use, its declaration is the closest place.
+            let (line, old_side) = line.map_or((item.change.line, item.change.old_side), |l| (l, link == Link::Removed));
+            // A use's line is in the file as its last patch leaves it, or as its first found it.
+            let card = &self.cards[end.0];
+            let patch = if (line, old_side) == (item.change.line, item.change.old_side) { item.patch } else if old_side { card.first } else { card.patch };
+            Some(Ref { name: item.change.name.clone(), path: card.path.clone(), link: Some(link), at: Some(end), patch, line, old_side })
+        };
+        let mut used_by: Vec<Ref> = self.edges.iter().filter(|e| e.to == at).filter_map(|e| link_of(e.from, e.link, e.line)).collect();
+        let mut uses: Vec<Ref> = self.edges.iter().filter(|e| e.from == at).filter_map(|e| link_of(e.to, e.link, None)).collect();
+        let rank = |r: &Ref| match r.link { Some(Link::Added) => 0, Some(Link::Removed) => 1, _ => 2 };
+        used_by.sort_by_key(rank);
+        uses.sort_by_key(rank);
+        let (tests, others): (Vec<&User>, Vec<&User>) = self.users.iter().filter(|u| u.to == at).partition(|u| u.test);
+        let user = |u: &User| Ref { name: u.name.clone(), path: u.path.clone(), link: None, at: None, patch: u.patch, line: u.line, old_side: false };
+        used_by.extend(others.into_iter().map(user));
+        About { used_by, uses, tests: tests.into_iter().map(user).collect() }
     }
 }
 
@@ -137,11 +220,40 @@ struct Node {
     lang: Lang,
     /// Its full name, `Owner::name` in every language.
     name: String,
+    /// What the scan of the whole file calls it.
+    scanned: String,
     /// Before and after: whether other files can use it (Rust's `pub`), `None` when it isn't there.
     open: [Option<bool>; 2],
-    /// Names it uses, before and after.
-    uses: [HashSet<String>; 2],
+    uses: [Uses; 2],
     test: bool,
+    doc: Option<String>,
+}
+
+impl Node {
+    /// Whether it belongs to a type. Rust's `size::WIDE` belongs to a module.
+    fn method(&self) -> bool {
+        self.name.rsplit("::").nth(1).is_some_and(|owner| self.lang != Lang::Rust || owner.starts_with(|c: char| c.is_ascii_uppercase()))
+    }
+}
+
+/// The names a symbol uses, before or after, each with the line of its first use (0 when a
+/// partial patch can't say).
+type Uses = HashMap<String, u32>;
+
+/// The names `x` uses, by line of its file.
+fn uses_of(x: &Symbol, side: &Side, lang: Lang) -> Uses {
+    let start = side.code[..x.text.start].iter().filter(|b| **b == b'\n').count() as u32 + 1;
+    let code = &side.code[x.text.clone()];
+    let mut ends = code.iter().enumerate().filter(|(_, b)| **b == b'\n').map(|(i, _)| i).peekable();
+    let mut line = start;
+    let mut found: Vec<(String, usize)> = refs(code, lang).into_iter().collect();
+    found.sort_unstable_by_key(|x| x.1);
+    found.into_iter().map(|(name, at)| {
+        while ends.next_if(|end| *end < at).is_some() {
+            line += 1;
+        }
+        (name, line)
+    }).collect()
 }
 
 /// `item` as its whole file shows it.
@@ -164,8 +276,38 @@ fn node(s: &Source, item: &Item, last: usize) -> Option<Node> {
     }.map(|i| &s.was[i]);
     let known = now.or(was)?;
     let open = |x: Option<&Symbol>| x.map(|x| x.sig.starts_with("pub"));
-    let uses = |x: Option<&Symbol>, side: &Side| x.map(|x| refs(&side.code[x.text.clone()], s.lang)).unwrap_or_default();
-    Some(Node { lang: s.lang, name: known.name.clone(), open: [open(was), open(now)], uses: [uses(was, &s.old), uses(now, &s.new)], test: known.test })
+    let uses = |x: Option<&Symbol>, side: &Side| x.map(|x| uses_of(x, side, s.lang)).unwrap_or_default();
+    let doc = doc(known, if now.is_some() { &s.new } else { &s.old }, s.lang);
+    // The outline names a Rust symbol's module too, and the scan a Go method's receiver.
+    let name = if wanted.ends_with(&format!("::{}", known.name)) { wanted } else { known.name.clone() };
+    Some(Node { lang: s.lang, name, scanned: known.name.clone(), open: [open(was), open(now)], uses: [uses(was, &s.old), uses(now, &s.new)], test: known.test, doc })
+}
+
+/// The first paragraph of the comment above `x`, or of a Python docstring.
+fn doc(x: &Symbol, side: &Side, lang: Lang) -> Option<String> {
+    const LIMIT: usize = 400;
+    let mut words: Vec<&str> = Vec::new();
+    if lang == Lang::Python {
+        let body = side.text.get(x.head..x.text.end)?.trim_start_matches(':').trim_start();
+        let quote = ["\"\"\"", "\'\'\'"].into_iter().find(|q| body.starts_with(q))?;
+        let body = body[quote.len()..].split(quote).next()?;
+        words.extend(body.trim().lines().map(str::trim).take_while(|l| !l.is_empty()));
+    } else {
+        let above = side.text.lines().take((x.line as usize).saturating_sub(1)).collect::<Vec<_>>();
+        let notes = above.iter().rev().map(|l| l.trim())
+            .skip_while(|l| l.starts_with("#[") || l.starts_with('@'))
+            // Banners (`// ---- keys ----`) and other tools' notes aren't about the code below.
+            .take_while(|l| (l.starts_with("//") || l.starts_with("/*") || l.starts_with('*') || l.ends_with("*/")) && !l.contains("---") && !l.contains("==="));
+        let mut lines: Vec<&str> = notes.collect();
+        lines.reverse();
+        words.extend(lines.into_iter().map(|l| l.trim_end_matches("*/").trim_start_matches(['/', '*', '!']).trim())
+            .skip_while(|l| l.is_empty()).take_while(|l| !l.is_empty() && !l.starts_with(['@', '#'])));
+    }
+    let text = words.join(" ");
+    if text.chars().count() > LIMIT {
+        return Some(text.chars().take(LIMIT).chain(['…']).collect());
+    }
+    (!text.is_empty()).then_some(text)
 }
 
 /// The same from patches that hold only the changed parts, as saved edits do: the names on each
@@ -183,9 +325,9 @@ fn nodes_from_parts<'a>(patches: impl Iterator<Item = &'a Change>, items: &[Item
         for (symbol, sides) in code {
             let [before, after] = sides.map(|text| side(name, text).map(|s| refs(&s.code, l)).unwrap_or_default());
             let seen = uses.entry(symbol).or_default();
-            for r in before.union(&after) {
-                let now = after.contains(r);
-                seen.entry(r.clone()).and_modify(|x| x[1] = now).or_insert([before.contains(r), now]);
+            for r in before.keys().chain(after.keys()) {
+                let now = after.contains_key(r);
+                seen.entry(r.clone()).and_modify(|x| x[1] = now).or_insert([before.contains_key(r), now]);
             }
         }
     }
@@ -193,14 +335,16 @@ fn nodes_from_parts<'a>(patches: impl Iterator<Item = &'a Change>, items: &[Item
     Some(items.iter().map(|item| {
         let c = &item.change;
         let used = uses.get(&c.name);
-        let names = |i: usize| used.into_iter().flatten().filter(|(_, x)| x[i]).map(|(r, _)| r.clone()).collect();
+        let names = |i: usize| used.into_iter().flatten().filter(|(_, x)| x[i]).map(|(r, _)| (r.clone(), 0)).collect();
         let open = |there: bool, sig: &Option<String>| there.then(|| sig.as_ref().map_or(c.public, |s| s.starts_with("pub")));
         Some(Node {
             lang,
             name: c.name.replace('.', "::"),
+            scanned: String::new(),
             open: [open(c.delta != Delta::Added, &c.old), open(c.delta != Delta::Removed, &c.new)],
             uses: [names(0), names(1)],
             test: tests.contains(&c.name),
+            doc: None,
         })
     }).collect())
 }
@@ -214,6 +358,9 @@ pub fn build(changes: &[Change], symbols: &[Vec<SymbolChange>]) -> Map {
     }
     let mut map = Map::default();
     let mut nodes: Vec<Vec<Option<Node>>> = Vec::new();
+    let mut others: Vec<Other> = Vec::new();
+    let mut imported: HashMap<&str, HashSet<String>> = HashMap::new();
+    let mut passed: HashMap<&str, HashSet<String>> = HashMap::new();
     for path in order {
         let at = &patches[path];
         let (first, last) = (at[0], at[at.len() - 1]);
@@ -223,39 +370,75 @@ pub fn build(changes: &[Change], symbols: &[Vec<SymbolChange>]) -> Map {
             if c.kind == Kind::Module && matches!(c.name.as_str(), "tests" | "test") {
                 continue; // Its functions are counted as tests.
             }
-            let item = Item { patch, change: c.clone() };
+            let item = Item { patch, change: c.clone(), doc: None, unclear: false };
             seen.entry(&c.name).and_modify(|x| x.1 = item.clone()).or_insert_with(|| { names.push(&c.name); (c, item) });
         }
         let mut items: Vec<Item> = names.into_iter().filter_map(|n| {
             let (first, item) = seen.remove(n)?;
             // One patch says it best: its delta sees more than the two signatures do.
             let change = if at.len() == 1 { item.change } else { merge(first, &item.change)? };
-            Some(Item { patch: item.patch, change })
+            Some(Item { patch: item.patch, change, doc: None, unclear: false })
         }).collect();
+        let whole = source(&changes[first], &changes[last]);
+        let mut found: Vec<Option<Node>> = match &whole {
+            Some(s) => items.iter().map(|item| node(s, item, last)).collect(),
+            None => nodes_from_parts(at.iter().map(|&i| &changes[i]), &items).unwrap_or_default(),
+        };
+        found.resize_with(items.len(), || None);
+        match &whole {
+            // Everything else in the file as it is now, and its tests.
+            Some(s) => {
+                if s.lang == Lang::Script {
+                    imported.insert(path, &imports(&s.old.code) | &imports(&s.new.code));
+                    passed.insert(path, passed_on(path, &s.old).chain(passed_on(path, &s.new)).collect());
+                }
+                let on_cards: HashSet<&str> = items.iter().zip(&found).filter(|(_, n)| !n.as_ref().is_some_and(|n| n.test))
+                    .map(|(item, n)| n.as_ref().map_or(item.change.name.as_str(), |n| &n.scanned)).collect();
+                others.extend(s.now.iter().filter(|x| !on_cards.contains(x.name.as_str())).map(|x| Other {
+                    patch: last, lang: s.lang, name: x.name.clone(), uses: uses_of(x, &s.new, s.lang), test: x.test, line: x.line,
+                }));
+            }
+            None => others.extend(items.iter().zip(&found).filter_map(|(item, n)| {
+                let n = n.as_ref().filter(|n| n.test && !item.change.old_side)?;
+                Some(Other { patch: item.patch, lang: n.lang, name: n.name.clone(), uses: n.uses[1].clone(), test: true, line: item.change.line })
+            })),
+        }
         if items.is_empty() {
             map.other.push(path.to_owned());
             continue;
         }
-        let mut found: Vec<Option<Node>> = match source(&changes[first], &changes[last]) {
-            Some(s) => items.iter().map(|item| node(&s, item, last)).collect(),
-            None => nodes_from_parts(at.iter().map(|&i| &changes[i]), &items).unwrap_or_default(),
-        };
-        found.resize_with(items.len(), || None);
         let total = items.len();
         let mut keep = found.iter().map(|n| !n.as_ref().is_some_and(|n| n.test)).collect::<Vec<_>>().into_iter();
         items.retain(|_| keep.next().unwrap_or(true));
         found.retain(|n| !n.as_ref().is_some_and(|n| n.test));
         let tests = total - items.len();
+        for (item, n) in items.iter_mut().zip(&mut found) {
+            item.doc = n.as_mut().and_then(|n| n.doc.take());
+        }
         let status = match (changes[first].status, changes[last].status) {
             (Status::Added, x) if x != Status::Deleted => Status::Added,
             (_, x) => x,
         };
         let sum = |f: fn(&Change) -> u32| at.iter().map(|&i| f(&changes[i])).fold(0, u32::saturating_add);
-        map.cards.push(Card { patch: last, path: path.to_owned(), status, additions: sum(|c| c.additions), deletions: sum(|c| c.deletions), items, tests });
+        map.cards.push(Card { patch: last, first, path: path.to_owned(), status, additions: sum(|c| c.additions), deletions: sum(|c| c.deletions), items, tests });
         nodes.push(found);
     }
-    map.edges = links(&map.cards, &nodes);
+    let unclear;
+    (map.edges, map.users, unclear) = links(changes, &map.cards, &nodes, &others, &imported, &passed);
+    for (c, i) in unclear {
+        map.cards[c].items[i].unclear = true;
+    }
     map
+}
+
+/// A symbol that isn't on a card, and what it uses now.
+struct Other {
+    patch: usize,
+    lang: Lang,
+    name: String,
+    uses: Uses,
+    test: bool,
+    line: u32,
 }
 
 /// `design` for `src/design.py`.
@@ -284,61 +467,156 @@ const STD_METHODS: &[&str] = &[
     "trim", "values", "wait", "write", "zip",
 ];
 
-/// Who uses whom among the changed symbols, before and after.
-fn links(cards: &[Card], nodes: &[Vec<Option<Node>>]) -> Vec<Edge> {
-    let all = || nodes.iter().enumerate().flat_map(|(c, items)| items.iter().enumerate().filter_map(move |(i, n)| Some(((c, i), n.as_ref()?))));
-    // A name counts only when one changed symbol in its language has it, by its short and its
-    // full name.
-    let mut by_name: HashMap<(Lang, &str), Option<(At, &Node)>> = HashMap::new();
-    for (at, n) in all() {
-        let short = n.name.rsplit("::").next().unwrap_or(&n.name);
-        for name in BTreeSet::from([short, &n.name]) {
-            by_name.entry((n.lang, name)).and_modify(|x| *x = None).or_insert(Some((at, n)));
+/// Names so common that a mention says little about which one is meant.
+const COMMON: &[&str] = &["new", "default", "from", "into", "get", "set", "key", "run", "main", "len", "next", "push", "build", "parse", "clone", "name"];
+
+/// The code a name is used in.
+struct Place<'a> {
+    path: &'a str,
+    lang: Lang,
+    /// The symbol it's in, for `Self::name`.
+    name: &'a str,
+    /// What its file imports, when that's known. A script without any shares its globals.
+    imports: Option<&'a HashSet<String>>,
+    /// The namespaces each file only passes on.
+    passed: &'a HashMap<&'a str, HashSet<String>>,
+}
+
+/// Which changed symbol a name means.
+enum Found {
+    One(At),
+    /// It could be any of these.
+    Unclear(Vec<At>),
+    None,
+}
+
+/// Finds what `r`, a name from `uses`, means at `place`. `named` are the changed symbols with that
+/// short name.
+fn find(r: &str, uses: &Uses, place: &Place, named: &[(At, &Node)], cards: &[Card], side: usize) -> Found {
+    let home = |at: At| cards[at.0].path.as_str();
+    let (path, short) = (place.path, short_name(r));
+    let mut fits: Vec<(At, &Node)> = named.iter().copied().filter(|(at, n)| {
+        let method = n.method();
+        n.open[side].is_some_and(|open| open || n.lang != Lang::Rust || home(*at) == path) && if let Some((head, _)) = r.rsplit_once("::") {
+            let owner = if head == "Self" { place.name.rsplit("::").nth(1).unwrap_or(head) } else { head };
+            n.name.rsplit("::").nth(1).map_or_else(|| matches!(head, "crate" | "super" | "self") || module(home(*at)) == head, |o| o == owner)
+        } else if let Some((head, _)) = r.split_once('.') {
+            // `x.name()` is a method. `design.name()` is the one in design.py, and `SessionBlob.name()`
+            // the one in session/blob.ts.
+            if head.is_empty() { method } else { !method && in_module(home(*at), head, n.lang) && !place.passed.get(home(*at)).is_some_and(|p| p.contains(head)) }
+        } else {
+            n.lang == Lang::Go || !method
+        }
+    }).collect();
+    // The file's own comes before another file's.
+    if !r.contains(['.', ':']) && place.lang != Lang::Go {
+        if fits.iter().any(|(at, _)| home(*at) == path) {
+            fits.retain(|(at, _)| home(*at) == path);
+        } else if place.imports.is_some_and(|i| !i.is_empty() && !i.contains(short)) {
+            return Found::None;
         }
     }
-    const COMMON: [&str; 16] = ["new", "default", "from", "into", "get", "set", "key", "run", "main", "len", "next", "push", "build", "parse", "clone", "name"];
-    let used = |me: At, n: &Node, side: usize| -> BTreeSet<At> {
-        n.uses[side].iter().filter_map(|r| {
-            let (module, short) = r.split_once('.').map_or((None, r.as_str()), |(m, name)| (Some(m), name));
-            let (to, target) = by_name.get(&(n.lang, short)).copied().flatten().filter(|(to, _)| *to != me && !COMMON.contains(&short))?;
-            let open = target.open[side]?;
-            if target.lang == Lang::Rust && me.0 != to.0 && !open {
-                return None;
+    let all = || Found::Unclear(fits.iter().map(|x| x.0).collect());
+    let &[(at, n)] = &fits[..] else { return if fits.is_empty() { Found::None } else { all() } };
+    if r.starts_with('.') || place.lang == Lang::Go {
+        // `text.as_str()` is far more often the standard one than a changed `Unit::as_str`, and
+        // another crate's method is a coincidence, unless the caller also names the type.
+        let method = r.starts_with('.');
+        let everyday = COMMON.contains(&short) || method && (STD_METHODS.contains(&short) || package(path) != package(home(at)));
+        let owner = n.name.rsplit("::").nth(1);
+        if everyday && (COMMON.contains(&short) || !uses.keys().any(|r| Some(short_name(r)) == owner)) {
+            return all();
+        }
+    } else if !r.contains(['.', ':']) && COMMON.contains(&short) && home(at) != path {
+        return all();
+    }
+    Found::One(at)
+}
+
+/// The last part of `Type::name`, `module.name` or `name`.
+fn short_name(name: &str) -> &str {
+    name.rsplit(['.', ':']).next().unwrap_or(name)
+}
+
+/// The module a file is: `blob` for `session/blob.ts`, `session` for `session/index.ts`.
+fn module(path: &str) -> &str {
+    let name = stem(path);
+    if !matches!(name, "mod" | "index" | "__init__") {
+        return name;
+    }
+    path.rsplit(['/', '\\']).nth(1).unwrap_or(name)
+}
+
+/// Whether `head` is how code refers to the module at `path`.
+fn in_module(path: &str, head: &str, lang: Lang) -> bool {
+    let name = module(path);
+    if head == name {
+        return true;
+    }
+    // TypeScript namespaces go by a longer name: `SessionBlob` for `session/blob.ts`.
+    let plain = |s: &str| s.chars().filter(char::is_ascii_alphanumeric).map(|c| c.to_ascii_lowercase()).collect::<String>();
+    lang == Lang::Script && head.starts_with(|c: char| c.is_ascii_uppercase()) && plain(head).ends_with(&plain(name))
+}
+
+/// The namespaces a script passes on from other modules: `Schema` in `export * as Schema from "pkg"`.
+/// `export * as Blob from "./blob"` in blob.ts names the file itself.
+fn passed_on(path: &str, side: &Side) -> impl Iterator<Item = String> {
+    let own = module(path).to_owned();
+    side.text.lines().filter_map(move |l| {
+        let (name, from) = l.trim().strip_prefix("export * as ")?.split_once(" from ")?;
+        let from = from.trim().trim_end_matches(';').trim_matches(['"', '\'']);
+        (!from.starts_with('.') || module(from.trim_start_matches(['.', '/'])) != own).then(|| name.trim().to_owned())
+    })
+}
+
+/// Who uses whom among the changed symbols, before and after, who else uses them now, and which
+/// ones are mentioned by a name that can't settle it. `imported` holds each file's imports, and
+/// `passed` the namespaces it only passes on.
+fn links(changes: &[Change], cards: &[Card], nodes: &[Vec<Option<Node>>], others: &[Other], imported: &HashMap<&str, HashSet<String>>, passed: &HashMap<&str, HashSet<String>>) -> (Vec<Edge>, Vec<User>, BTreeSet<At>) {
+    let all = || nodes.iter().enumerate().flat_map(|(c, items)| items.iter().enumerate().filter_map(move |(i, n)| Some(((c, i), n.as_ref()?))));
+    let mut by_name: HashMap<(Lang, &str), Vec<(At, &Node)>> = HashMap::new();
+    for (at, n) in all() {
+        by_name.entry((n.lang, short_name(&n.name))).or_default().push((at, n));
+    }
+    // A symbol that couldn't be read has no known links.
+    let mut unclear: BTreeSet<At> = nodes.iter().enumerate()
+        .flat_map(|(c, items)| items.iter().enumerate().filter(|(_, n)| n.is_none()).map(move |(i, _)| (c, i))).collect();
+    // What the code at a place uses, with the line of the first mention.
+    let mut used = |path: &str, lang: Lang, name: &str, uses: &Uses, side: usize| -> BTreeMap<At, u32> {
+        let place = Place { path, lang, name, imports: imported.get(path), passed };
+        let mut out = BTreeMap::new();
+        for (r, &line) in uses {
+            let Some(named) = by_name.get(&(lang, short_name(r))) else { continue };
+            match find(r, uses, &place, named, cards, side) {
+                Found::One(to) => { out.entry(to).and_modify(|x: &mut u32| *x = line.min(*x)).or_insert(line); }
+                Found::Unclear(any) => unclear.extend(any),
+                Found::None => {}
             }
-            // `x.name()` is a method and `name()` isn't. `design.name()` is the one in design.py.
-            let method = target.name.contains("::");
-            let fits = match module {
-                Some("") => method,
-                Some(m) => !method && stem(&cards[to.0].path) == m,
-                None => n.lang == Lang::Go || r.contains("::") || !method,
-            };
-            if !fits {
-                return None;
-            }
-            // `text.as_str()` is far more often the standard one than a changed `Unit::as_str`, and
-            // another crate's method is a coincidence, unless the caller also names the type.
-            if module == Some("") && (STD_METHODS.contains(&short) || package(&cards[me.0].path) != package(&cards[to.0].path)) {
-                let owner = target.name.rsplit("::").nth(1)?;
-                if !n.uses[side].iter().any(|r| r.rsplit("::").next() == Some(owner)) {
-                    return None;
-                }
-            }
-            Some(to)
-        }).collect()
+        }
+        out
     };
     let mut edges = Vec::new();
     for (from, n) in all() {
-        let (before, after) = (used(from, n, 0), used(from, n, 1));
-        for &to in before.union(&after) {
-            let link = match (before.contains(&to), after.contains(&to)) {
-                (true, true) => Link::Same,
-                (false, _) => Link::Added,
-                _ => Link::Removed,
+        let path = &cards[from.0].path;
+        let [before, after] = [0, 1].map(|side| used(path, n.lang, &n.name, &n.uses[side], side));
+        for &to in before.keys().chain(after.keys()).collect::<BTreeSet<_>>() {
+            if to == from {
+                continue;
+            }
+            let (link, line) = match (before.get(&to), after.get(&to)) {
+                (Some(_), Some(&at)) => (Link::Same, at),
+                (None, Some(&at)) => (Link::Added, at),
+                (Some(&at), None) => (Link::Removed, at),
+                (None, None) => continue,
             };
-            edges.push(Edge { from, to, link });
+            edges.push(Edge { from, to, link, line: (line > 0).then_some(line) });
         }
     }
-    edges
+    let users = others.iter().flat_map(|o| {
+        used(&changes[o.patch].file, o.lang, &o.name, &o.uses, 1).into_iter()
+            .map(|(to, line)| User { patch: o.patch, path: changes[o.patch].file.clone(), name: o.name.clone(), test: o.test, to, line: if line > 0 { line } else { o.line } })
+    }).collect();
+    (edges, users, unclear)
 }
 
 // ---------- reading declarations ----------
@@ -356,6 +634,8 @@ struct Symbol {
     sig: String,
     line: u32,
     text: Range<usize>,
+    /// Where its header ends and its body starts.
+    head: usize,
     test: bool,
 }
 
@@ -460,12 +740,18 @@ fn close(code: &[u8], open: usize) -> usize {
     code.len()
 }
 
+fn last_byte(code: &[u8]) -> Option<u8> {
+    code.iter().rev().find(|b| !b.is_ascii_whitespace()).copied()
+}
+
 /// Where a declaration's header stops: at its body, its `;`, or the end of the line it completes.
 fn header_end(code: &[u8], from: usize, lang: Lang) -> (usize, bool) {
     let mut i = from;
     while i < code.len() {
         match code[i] {
             b'(' | b'[' => i = close(code, i),
+            // `f(): { a: number } {` returns an object type.
+            b'{' if lang == Lang::Script && last_byte(&code[..i]).is_some_and(|b| b":|&<,".contains(&b)) => i = close(code, i),
             b'{' => return (i, true),
             b';' => return (i, false),
             b'\n' | b')' if lang == Lang::Go => return (i, false),
@@ -503,8 +789,12 @@ fn statement(code: &[u8], start: usize) -> (usize, usize) {
             b'{' | b'(' | b'[' => { i = close(code, i); continue; }
             b';' | b'}' => break,
             b'\n' => {
+                // An operator at either side of the line break carries the statement on. `=>` ends in
+                // `>`, as types do.
                 let prev = code[..i].iter().rposition(|b| !b.is_ascii_whitespace()).unwrap_or(0);
-                if !matches!(code[prev], b'=' | b',' | b'|' | b'&' | b'?' | b':') && !code[..=prev].ends_with(b"=>") { break; }
+                let on = b"=,|&?:+-*<".contains(&code[prev]) || code[..=prev].ends_with(b"=>");
+                let next = code.get(skip_space(code, i)).is_some_and(|b| b".?:|&+*=>".contains(b));
+                if !on && !next { break; }
             }
             b'=' if code.get(i + 1) == Some(&b'>') => {
                 if assign.is_some() && arrow.is_none() { arrow = Some(i); }
@@ -537,40 +827,144 @@ fn python_end(code: &[u8], start: usize, colon: usize) -> usize {
     code.len()
 }
 
-fn refs(code: &[u8], lang: Lang) -> HashSet<String> {
+/// The names `code` uses, and where each comes first.
+fn refs(code: &[u8], lang: Lang) -> HashMap<String, usize> {
+    let mut out = HashMap::new();
+    let bound = if lang == Lang::Script { bound_names(code) } else { HashSet::new() };
+    let mut i = 0;
+    while i < code.len() {
+        if !is_word(code[i]) {
+            i += 1;
+            continue;
+        }
+        let w = word(code, i);
+        let at = i;
+        i += w.len().max(1);
+        if w.is_empty() || w.as_bytes()[0].is_ascii_digit() {
+            continue;
+        }
+        let tail = &code[skip_space(code, i)..];
+        let head = |end: usize| {
+            let start = code[..end].iter().rposition(|b| !is_word(*b)).map_or(0, |n| n + 1);
+            std::str::from_utf8(&code[start..end]).ok().filter(|h| !h.is_empty())
+        };
+        // `Type::name` and `module::name`, called or passed along.
+        if at > 1 && &code[at - 2..at] == b"::" {
+            if let Some(head) = head(at - 2) {
+                out.entry(format!("{head}::{w}")).or_insert(at);
+            }
+            continue;
+        }
+        let before = code[..at].iter().rposition(|b| !b.is_ascii_whitespace());
+        let last = before.map(|b| code[b]);
+        let callable = tail.starts_with(b"(") || tail.starts_with(b"::<");
+        // `s` and `T` are variables and type parameters, unless they're called.
+        if !callable && w.len() < 3 && !(w.len() == 2 && w.as_bytes()[0].is_ascii_uppercase()) {
+            continue;
+        }
+        if lang == Lang::Rust && w.as_bytes()[0].is_ascii_lowercase() && !callable {
+            // `map(parse_msg)` passes a function; plainer words there are nearly always variables.
+            let passed = matches!(last, Some(b'(' | b',')) && matches!(tail.first(), Some(b')' | b','));
+            if !passed || !w.contains('_') {
+                continue;
+            }
+        }
+        let spread = before.is_some_and(|b| code[..=b].ends_with(b"..."));
+        if let Some(dot) = before.filter(|&b| code[b] == b'.' && lang != Lang::Go && !spread) {
+            out.entry(format!(".{w}")).or_insert(at);
+            if let Some(head) = head(dot).filter(|_| lang != Lang::Rust) {
+                out.entry(format!("{head}.{w}")).or_insert(at); // `module.function`
+            }
+            continue;
+        }
+        // `{ text: … }` names a field.
+        let key = lang == Lang::Script && (tail.starts_with(b"?:") || tail.starts_with(b":")) && last != Some(b'?');
+        if !key && !bound.contains(w) {
+            out.entry(w.to_owned()).or_insert(at);
+        }
+    }
+    out
+}
+
+/// The variables and parameters a piece of JavaScript or TypeScript makes for itself.
+fn bound_names(code: &[u8]) -> HashSet<&str> {
+    let mut out = HashSet::new();
+    let bind_all = |out: &mut HashSet<_>, open: usize, end: usize| {
+        let mut i = open;
+        while i < end {
+            if !is_word(code[i]) {
+                i += 1;
+                continue;
+            }
+            let w = word(code, i);
+            let last = code[..i].iter().rposition(|b| !b.is_ascii_whitespace()).map(|b| code[b]);
+            if matches!(last, Some(b'(' | b',' | b'{' | b'[' | b'.')) {
+                out.insert(w);
+            }
+            i += w.len().max(1);
+        }
+    };
+    let mut i = 0;
+    while i < code.len() {
+        if code[i] == b'(' {
+            let end = close(code, i).min(code.len());
+            let after = &code[skip_space(code, end)..];
+            // `function name(`, `function* (` or `function name<T>(`.
+            let line = code[..i].iter().rposition(|b| matches!(b, b'\n' | b'(' | b'{' | b'}' | b';' | b'=' | b',')).map_or(0, |n| n + 1);
+            let function = code[line..i].windows(8).any(|w| w == b"function");
+            // `(a, b) =>` or `(a: A): B =>`
+            let typed = after.starts_with(b":") && after.iter().take_while(|b| !matches!(b, b'\n' | b';')).collect::<Vec<_>>().windows(2).any(|w| *w[0] == b'=' && *w[1] == b'>');
+            if function || typed || after.starts_with(b"=>") {
+                bind_all(&mut out, i, end);
+            }
+            i += 1;
+            continue;
+        }
+        if !is_word(code[i]) {
+            i += 1;
+            continue;
+        }
+        let w = word(code, i);
+        let next = skip_space(code, i + w.len().max(1));
+        if matches!(w, "const" | "let" | "var") {
+            if matches!(code.get(next), Some(b'{' | b'[')) {
+                bind_all(&mut out, next, close(code, next).min(code.len()));
+            } else if code.get(next).is_some_and(|b| is_word(*b)) {
+                out.insert(word(code, next));
+            }
+        } else if code[next.min(code.len())..].starts_with(b"=>") {
+            out.insert(w);
+        }
+        i += w.len().max(1);
+    }
+    out
+}
+
+/// The names a JavaScript or TypeScript file imports.
+fn imports(code: &[u8]) -> HashSet<String> {
     let mut out = HashSet::new();
     let mut i = 0;
     while i < code.len() {
-        if is_word(code[i]) {
-            let w = word(code, i);
-            let tail = &code[skip_space(code, i + w.len())..];
-            let callable = tail.starts_with(b"(") || tail.starts_with(b"::<");
-            if w.len() > 2 && !w.as_bytes()[0].is_ascii_digit()
-                && (lang != Lang::Rust || !w.as_bytes()[0].is_ascii_lowercase() || callable) {
-                // `Type::name` also counts as itself, so short common names stay precise.
-                let qualified = i > 1 && &code[i - 2..i] == b"::";
-                if qualified {
-                    let head = code[..i - 2].iter().rposition(|b| !is_word(*b)).map_or(0, |n| n + 1);
-                    if let Ok(head) = std::str::from_utf8(&code[head..i - 2]) {
-                        out.insert(format!("{head}::{w}"));
-                    }
-                }
-                if !qualified {
-                    let dot = code[..i].iter().rposition(|b| !b.is_ascii_whitespace()).filter(|&at| code[at] == b'.' && lang != Lang::Go);
-                    if let Some(dot) = dot {
-                        out.insert(format!(".{w}"));
-                        let head = code[..dot].iter().rposition(|b| !is_word(*b)).map_or(0, |n| n + 1);
-                        if let Ok(head) = std::str::from_utf8(&code[head..dot]) && !head.is_empty() && lang != Lang::Rust {
-                            out.insert(format!("{head}.{w}")); // `module.function`
-                        }
-                    } else {
-                        out.insert(w.to_owned());
-                    }
-                }
-            }
-            i += w.len().max(1);
-        } else {
+        if !is_word(code[i]) {
             i += 1;
+            continue;
+        }
+        let w = word(code, i);
+        i += w.len().max(1);
+        if w != "import" {
+            continue;
+        }
+        while i < code.len() && !matches!(code[i], b';' | b'(' | b'"' | b'\'') {
+            if !is_word(code[i]) {
+                i += 1;
+                continue;
+            }
+            let w = word(code, i);
+            i += w.len().max(1);
+            if w == "from" {
+                break;
+            }
+            out.insert(w.to_owned());
         }
     }
     out
@@ -721,6 +1115,7 @@ fn push(s: &Side, owner: &str, base: &str, start: usize, sig_end: usize, stop: u
         sig: squeeze(s.text.get(from..sig_end).unwrap_or("")),
         line: line as u32,
         text: start..stop,
+        head: sig_end,
         test,
     });
 }
@@ -859,8 +1254,10 @@ mod tests {
     #[test]
     fn ambiguous_names_and_wrong_receivers_do_not_link() {
         let map = mapped(&[change("a.rs", "@@ -0,0 +1,3 @@\n+fn helper() {}\n+impl Other { fn pause() {} }\n+fn caller() { Thing::pause(); helper(); }\n"),
-            change("b.rs", "@@ -0,0 +1 @@\n+fn helper() {}\n")]);
-        assert!(map.edges.is_empty());
+            change("b.rs", "@@ -0,0 +1 @@\n+fn helper() {}\n"),
+            change("c.rs", "@@ -0,0 +1 @@\n+fn far() { helper(); }\n")]);
+        assert_eq!(uses(&map), [("caller", "helper", Link::Added)], "the one in its own file");
+        assert_eq!(map.edges[0].to.0, 0);
     }
 
     #[test]
@@ -930,6 +1327,114 @@ mod tests {
             change("b.py", "@@ -9,0 +9,2 @@\n+def test_it():\n+    pass\n")]);
         let names: Vec<_> = map.cards[0].items.iter().map(|i| i.change.name.as_str()).collect();
         assert_eq!((names, map.cards[0].tests, map.cards[1].tests), (vec!["shipped"], 1, 1));
+    }
+
+    #[test]
+    fn unchanged_functions_and_tests_that_use_a_change_are_kept_with_their_line() {
+        let map = mapped(&[
+            change("a.rs", "@@ -1,12 +1,12 @@\n /// Waits, then\n /// tries again.\n ///\n /// More.\n #[inline]\n-pub fn retry() {}\n+pub fn retry(n: u8) {}\n fn near() {\n     let x = 1;\n     retry(x);\n }\n #[test]\n fn it_retries() { retry(2); }\n"),
+            // Only an import changed, so this file has no card.
+            change("b.rs", "@@ -1,3 +1,3 @@\n-use a::old;\n+use a::retry;\n \n fn far() { retry(3); }\n"),
+        ]);
+        assert_eq!(map.cards[0].items[0].doc.as_deref(), Some("Waits, then tries again."));
+        let got: Vec<_> = map.users.iter().map(|u| (u.patch, u.name.as_str(), u.test, u.line, u.to)).collect();
+        assert_eq!(got, [(0, "near", false, 9, (0, 0)), (0, "it_retries", true, 12, (0, 0)), (1, "far", false, 3, (0, 0))]);
+        assert_eq!((map.cards.len(), map.other.len()), (1, 1));
+    }
+
+    #[test]
+    fn details_say_who_uses_it_what_it_uses_and_where() {
+        let map = mapped(&[
+            change("a.rs", "@@ -1,3 +1,3 @@\n-pub fn wait() {}\n+pub fn wait(n: u8) { spread(n) }\n-fn spread() {}\n+fn spread(n: u8) {}\n #[test] fn it_waits() { wait(1); }\n"),
+            change("b.rs", "@@ -1,3 +1,3 @@\n fn leaver() {\n-    wait();\n+    let x = 1;\n }\n"),
+            change("c.rs", "@@ -1,2 +1,3 @@\n fn idle() { wait(9); }\n fn joiner() {\n+    wait(2);\n"),
+        ]);
+        let at = map.item_at(0, 1, false).expect("wait");
+        let about = map.about(at);
+        let ends = |refs: &[Ref]| refs.iter().map(|r| (r.name.clone(), r.link, r.patch, r.line, r.old_side)).collect::<Vec<_>>();
+        assert_eq!(ends(&about.used_by), [("joiner".into(), Some(Link::Added), 2, 3, false), ("leaver".into(), Some(Link::Removed), 1, 2, true), ("idle".into(), None, 2, 1, false)]);
+        assert_eq!(ends(&about.uses), [("spread".into(), Some(Link::Added), 0, 2, false)]);
+        assert_eq!(ends(&about.tests), [("it_waits".into(), None, 0, 3, false)]);
+    }
+
+    #[test]
+    fn names_that_cannot_settle_who_uses_them_say_so() {
+        let map = mapped(&[
+            change("a.rs", "@@ -0,0 +1,6 @@\n+pub fn retry() {}\n+pub fn build() {}\n+pub fn same() {}\n+impl Text {\n+    pub fn lines(&self) {}\n+}\n"),
+            change("b.rs", "@@ -0,0 +1 @@\n+pub fn same() {}\n"),
+            change("c.rs", "@@ -0,0 +1 @@\n+fn caller(x: &str) { build(); same(); x.lines(); }\n"),
+        ]);
+        let got: Vec<_> = map.cards.iter().flat_map(|c| &c.items).filter(|i| i.unclear).map(|i| i.change.name.as_str()).collect();
+        // `Text`, the outline's row for the impl, can't be read on its own.
+        assert_eq!(got, ["build", "same", "Text::lines", "Text", "same"]);
+        assert!(map.edges.is_empty());
+    }
+
+    #[test]
+    fn modules_settle_shared_and_common_names() {
+        let map = mapped(&[
+            change("src/theme.rs", "@@ -0,0 +1,5 @@\n+pub fn build() {}\n+pub mod size {\n+    pub const WIDE: f32 = 1.0;\n+}\n+pub fn pick_one() {}\n"),
+            change("src/model.rs", "@@ -0,0 +1,2 @@\n+pub fn build() {}\n+pub fn local() { build(); }\n"),
+            change("src/ui.rs", "@@ -0,0 +1,6 @@\n+fn a() { theme::build(); x(size::WIDE); }\n+fn b() { rows.map(crate::theme::pick_one) }\n+impl S {\n+    fn c() { Self::d() }\n+    fn d() {}\n+}\n"),
+        ]);
+        let mut got = uses(&map);
+        got.sort();
+        assert_eq!(got, [("S::c", "S::d", Link::Added), ("a", "build", Link::Added), ("a", "size::WIDE", Link::Added), ("b", "pick_one", Link::Added), ("local", "build", Link::Added)]);
+        assert!(map.edges.iter().all(|e| map.item(e.from).unwrap().change.name != "a" || e.to.0 == 0), "theme's build");
+    }
+
+    #[test]
+    fn a_namespace_passed_on_from_elsewhere_is_not_this_file() {
+        let links = |from: &str| {
+            let map = mapped(&[
+                change("session/blob.ts", &format!("@@ -0,0 +1,2 @@\n+export * as SessionBlob from \"{from}\"\n+export const ID = 1\n")),
+                change("session/user.ts", "@@ -0,0 +1,2 @@\n+import { SessionBlob } from './blob'\n+export const right = () => SessionBlob.ID\n"),
+            ]);
+            map.edges.len()
+        };
+        assert_eq!([links("./blob"), links("./blob.js"), links("@opencode/schema/session")], [1, 1, 0]);
+    }
+
+    #[test]
+    fn scripts_are_read_to_their_end() {
+        let map = mapped(&[change("a.ts", "@@ -0,0 +1,14 @@\n+const one = () => 1\n+const two = () => 2\n+const three = () => 3\n+export function typed(x: string): {\n+  readonly a: number\n+} {\n+  return one()\n+}\n+const sum = (x) =>\n+  x.a +\n+  two()\n+const pick = (x) => x\n+  ? three()\n+  : 0\n")]);
+        let mut got = uses(&map);
+        got.sort();
+        assert_eq!(got, [("pick", "three", Link::Added), ("sum", "two", Link::Added), ("typed", "one", Link::Added)]);
+    }
+
+    #[test]
+    fn scripts_follow_namespaces_and_skip_locals_and_fields() {
+        let map = mapped(&[
+            change("session/blob.ts", "@@ -0,0 +1,4 @@\n+export const hydrate = () => 1\n+export const text = () => 1\n+const pinned = {}\n+export const own = () => ({ ...pinned })\n"),
+            change("session/user.ts", "@@ -0,0 +1,9 @@\n+import { SessionBlob } from './blob'\n+import { text } from './blob'\n+export const right = () => SessionBlob.hydrate()\n+export const also = () => text()\n+export const field = () => ({ text: 1 })\n+export const typed = (text: string) => text.trim()\n+export function local() { const { text } = x; return text }\n+export const each = () => xs.map((text) => text.a)\n+export const other = () => Thing.hydrate()\n"),
+            change("session/none.ts", "@@ -0,0 +1,2 @@\n+import { x } from './x'\n+export const stranger = () => text()\n"),
+        ]);
+        let mut got = uses(&map);
+        got.sort();
+        assert_eq!(got, [("also", "text", Link::Added), ("own", "pinned", Link::Added), ("right", "hydrate", Link::Added)]);
+    }
+
+    #[test]
+    fn docs_come_from_each_languages_own_comments() {
+        let doc = |file: &str, text: &str| mapped(&[change(file, &format!("@@ -0,0 +1,9 @@\n{}", text.lines().map(|l| format!("+{l}\n")).collect::<String>()))]).cards[0].items[0].doc.clone();
+        assert_eq!(doc("a.ts", "/**\n * Sends it.\n * @param x the body\n */\nexport function send(x) {}").as_deref(), Some("Sends it."));
+        assert_eq!(doc("a.ts", "/** One line. */\nexport const wait = () => 1").as_deref(), Some("One line."));
+        assert_eq!(doc("a.go", "// Open dials the server.\nfunc Open() {}").as_deref(), Some("Open dials the server."));
+        assert_eq!(doc("a.py", "def save(x: int) -> None:\n    \"\"\"Writes the file.\n\n    Slowly.\n    \"\"\"\n    pass").as_deref(), Some("Writes the file."));
+        assert_eq!(doc("a.rs", "// ---- keys ----\nfn press() {}"), None, "a banner is about the section");
+        assert_eq!(doc("a.rs", "let x = 1;\nfn bare() {}"), None);
+    }
+
+    #[test]
+    fn links_know_the_line_of_the_use() {
+        let map = mapped(&[
+            change("a.rs", "@@ -1 +1 @@\n-pub fn old_one() {}\n+pub fn new_one() {}\n"),
+            change("b.rs", "@@ -1,4 +1,5 @@\n fn caller() {\n+    let x = 1;\n     // new_one()\n-    old_one();\n+    new_one();\n }\n"),
+        ]);
+        let mut got: Vec<_> = map.edges.iter().map(|e| (e.link, e.line)).collect();
+        got.sort();
+        assert_eq!(got, [(Link::Added, Some(4)), (Link::Removed, Some(3))]);
     }
 
     #[test]
