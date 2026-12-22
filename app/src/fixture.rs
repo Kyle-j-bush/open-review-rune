@@ -1,6 +1,6 @@
 //! Made-up sessions for snapshots and tests, so captures never show real work.
 
-use crate::activity::{Activity, Kind, Status as Step, made_up};
+use crate::activity::{Activity, Kind, ResultPreview, Status as Step, made_up};
 use crate::model::{Change, Session, Status, Turn};
 use crate::state::{Conn, DiffKey, Source, State};
 
@@ -92,6 +92,12 @@ fn turn_three(ending: Ending) -> Activity {
         made_up(Kind::Edit, "Edited fetch.ts", "web/", Step::Done, at(31.0), &["web/fetch.ts"]),
         made_up(Kind::Run, "cargo test retry", "", Step::Running, at(39.0), &[]),
     ];
+    steps[1].previews = steps[1].files.iter().zip([
+        "pub fn delay(attempt: u32, base_ms: u64, max_ms: u64) -> u64 {\n    let factor = 1 << attempt.min(16);\n    (base_ms * factor).min(max_ms)\n}",
+        "export async function fetchWithRetry(url: string) {\n  return fetch(url);\n}",
+        "[retry]\nattempts = 3\nbase_ms = 100",
+        "[retry]\nenabled = true\nmax_ms = 250",
+    ]).map(|(path, text)| ResultPreview { input: path.clone(), range: "From line 12".into(), text: text.into() }).collect();
     steps[2].patches = vec![
         change("config/legacy.toml", Status::Deleted, legacy_patch()),
         change("config/retry.toml", Status::Modified, config_patch()),
@@ -111,7 +117,7 @@ fn turn_three(ending: Ending) -> Activity {
         steps[run].end = Some(at(55.0));
         steps[run].exit = Some(101);
         steps[run].detail = "exit 101".into();
-        steps[run].output = format!("{TEST_RUN}test retry::respects_max_delay ... FAILED\n\nfailures:\n\n---- retry::respects_max_delay stdout ----\nthread 'retry::respects_max_delay' panicked at tests/retry.rs:42:5:\nassertion failed: delay <= Duration::from_secs(5)\n  left: 6000ms\n right: 5000ms\n\ntest result: FAILED. 7 passed; 1 failed; 0 ignored\n");
+        steps[run].output = format!("{TEST_RUN}test retry::respects_max_delay ... \x1b[31mFAILED\x1b[0m\n\nfailures:\n\n---- retry::respects_max_delay stdout ----\nthread 'retry::respects_max_delay' panicked at tests/retry.rs:42:5:\nassertion failed: delay <= Duration::from_secs(5)\n  left: 6000ms\n right: 5000ms\n\ntest result: \x1b[31mFAILED\x1b[0m. 7 passed; 1 failed; 0 ignored\n");
         a.end = Some(at(56.0));
         a.said = "One test fails: jitter can push the delay past the 5 s cap.".into();
     }
@@ -123,7 +129,7 @@ fn turn_three(ending: Ending) -> Activity {
         rerun.output = format!("{TEST_RUN}test retry::respects_max_delay ... ok\n\ntest result: ok. 8 passed; 0 failed; 0 ignored\n");
         steps.push(rerun);
         a.end = Some(at(74.0));
-        a.said = "I capped the delay after adding jitter. All 8 retry tests pass.".into();
+        a.said = "I capped the delay **after adding jitter** in `src/net/backoff.rs`.\n\nAll **8 retry tests** pass, including `respects_max_delay`.".into();
     }
     a.steps = steps;
     a
@@ -134,7 +140,7 @@ pub fn failed(s: &mut State) {
     demo(s);
     s.sessions[0].busy = false;
     s.show_activity(turn_three(Ending::Failed));
-    s.output_open = true;
+    s.toggle_output();
 }
 
 /// The demo after the agent fixed the failure and the tests passed.
@@ -142,6 +148,22 @@ pub fn done(s: &mut State) {
     demo(s);
     s.sessions[0].busy = false;
     s.show_activity(turn_three(Ending::Fixed));
+}
+
+pub fn git(s: &mut State) {
+    demo(s);
+    s.toggle_pin();
+    s.sessions[0].busy = false;
+    let mut a = turn_three(Ending::Fixed);
+    let mut check = made_up(Kind::Run, "git diff -- config/retry.toml", "", Step::Done, a.start + 74_000.0, &[]);
+    check.command = "cd /work/acme-api && git diff -- config/retry.toml".into();
+    check.exit = Some(0);
+    check.output = format!("diff --git a/config/retry.toml b/config/retry.toml\n{}", config_patch());
+    a.end = check.end;
+    a.steps.push(check);
+    a.said = "I checked `config/retry.toml` with `git diff`.".into();
+    s.show_activity(a);
+    s.toggle_output();
 }
 
 /// The demo with Changes as an outline: each file's changed symbols under it. Here the agent
@@ -228,6 +250,174 @@ pub fn demo_range(s: &mut State) {
     both.steps.insert(0, made_up(Kind::Prompt, "Add exponential backoff with jitter", "", Step::Done, both.start - 15.0 * 60_000.0, &[]));
     both.start -= 15.0 * 60_000.0;
     s.show_activity(both);
+}
+
+/// The demo as a finished change whose files use each other, for the Map (press `m`).
+pub fn linked(s: &mut State) {
+    done(s);
+    let changes = vec![
+        change("config/retry.toml", Status::Modified, r##"--- a/config/retry.toml
++++ b/config/retry.toml
+@@ -1,3 +1,4 @@
+ [retry]
+-attempts = 3
++attempts = 5
++jitter = 0.2
+ base_ms = 100
+"##.into()),
+        change("docs/retry.md", Status::Added, r##"--- /dev/null
++++ b/docs/retry.md
+@@ -0,0 +1,3 @@
++# Retry backoff
++
++Waits double up to `max_ms`, then spread by `jitter`.
+"##.into()),
+        change("src/api/orders.rs", Status::Modified, r##"--- a/src/api/orders.rs
++++ b/src/api/orders.rs
+@@ -1,12 +1,12 @@
+ use crate::net::client::Client;
+ 
+ pub async fn create_order(client: &Client, order: Order) -> Result<Receipt, ApiError> {
+     order.validate()?;
+-    let reply = client.send_once(order.request()).await?;
++    let reply = client.send_with_retry(order.request(), Retry::Safe).await?;
+     Receipt::read(reply)
+ }
+ 
+ pub async fn cancel_order(client: &Client, id: OrderId) -> Result<(), ApiError> {
+-    client.send_once(id.cancel_request()).await?;
++    client.send_with_retry(id.cancel_request(), Retry::Never).await?;
+     Ok(())
+ }
+"##.into()),
+        change("src/api/webhooks.rs", Status::Modified, r##"--- a/src/api/webhooks.rs
++++ b/src/api/webhooks.rs
+@@ -1,8 +1,6 @@
+ use crate::net::client::Client;
+ 
+ pub async fn deliver(client: &Client, hook: &Webhook) -> Result<(), ApiError> {
+-    while client.send_once(hook.request()).await.is_err() {
+-        sleep_fixed(250).await;
+-    }
++    client.send_with_retry(hook.request(), Retry::Safe).await?;
+     Ok(())
+ }
+"##.into()),
+        change("src/net/backoff.rs", Status::Modified, r##"--- a/src/net/backoff.rs
++++ b/src/net/backoff.rs
+@@ -1,19 +1,36 @@
+ use std::time::Duration;
+ 
+ pub struct Backoff {
+     base: Duration,
+     max: Duration,
+     attempt: u32,
++    jitter: f32,
+ }
+ 
+ impl Backoff {
+-    pub fn wait_time(&mut self) -> Duration {
+-        let wait = self.base * 2u32.pow(self.attempt);
++    pub fn wait_time(&mut self, roll: f32) -> Duration {
++        let wait = self.base.saturating_mul(2u32.saturating_pow(self.attempt));
+         self.attempt += 1;
+-        wait.min(self.max)
++        spread(wait, self.jitter, roll).min(self.max)
+     }
+ 
+     pub fn reset(&mut self) {
+         self.attempt = 0;
+     }
+ }
++
++/// Moves `wait` up or down by up to `jitter` of itself.
++fn spread(wait: Duration, jitter: f32, roll: f32) -> Duration {
++    wait.mul_f32(1.0 + jitter * (roll * 2.0 - 1.0))
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn doubles() { assert!(true); }
++
++    #[test]
++    fn stays_under_the_cap() { assert!(true); }
++}
+"##.into()),
+        change("src/net/budget.rs", Status::Added, r##"--- /dev/null
++++ b/src/net/budget.rs
+@@ -0,0 +1,12 @@
++/// Stops retries from piling up when the server is down.
++pub struct RetryBudget {
++    left: u32,
++}
++
++impl RetryBudget {
++    pub fn try_spend(&mut self) -> bool {
++        if self.left == 0 { return false }
++        self.left -= 1;
++        true
++    }
++}
+"##.into()),
+        change("src/net/client.rs", Status::Modified, r##"--- a/src/net/client.rs
++++ b/src/net/client.rs
+@@ -1,11 +1,22 @@
+ use super::backoff::Backoff;
++use super::budget::RetryBudget;
+ 
+ pub struct Client {
+     http: Http,
++    budget: RetryBudget,
+ }
+ 
++#[derive(Clone, Copy)]
++pub enum Retry { Safe, Never }
++
+ impl Client {
+-    pub async fn send_once(&self, request: Request) -> Result<Reply, NetError> {
+-        self.http.call(request).await
+-    }
++    pub async fn send_with_retry(&mut self, request: Request, retry: Retry) -> Result<Reply, NetError> {
++        let mut backoff = Backoff::default();
++        loop {
++            match self.http.call(&request).await {
++                Err(e) if e.is_temporary() && self.budget.try_spend() => pause(backoff.wait_time(roll())).await,
++                done => return done,
++            }
++        }
++    }
+ }
+"##.into()),
+        change("src/net/legacy.rs", Status::Deleted, r##"--- a/src/net/legacy.rs
++++ /dev/null
+@@ -1,3 +0,0 @@
+-pub async fn sleep_fixed(ms: u64) {
+-    timer(Duration::from_millis(ms)).await
+-}
+"##.into()),
+    ];
+    show(s, changes);
+}
+
+/// A change too big for one canvas: 60 files in ten folders, for the Map's list.
+pub fn linked_large(s: &mut State) {
+    done(s);
+    let changes = (0..60).map(|i| {
+        let calls = if i % 3 == 0 { format!("load_{}(id)", (i + 7) % 60) } else { "id".to_owned() };
+        let path = format!("src/service_{:02}/handler_{i:02}.rs", i / 6);
+        let patch = format!("--- a/{path}\n+++ b/{path}\n@@ -1,3 +1,4 @@\n-pub fn load_{i}(id: u32) -> u32 {{\n-    id\n+pub fn load_{i}(id: u64) -> u64 {{\n+    let id = {calls};\n+    id + {i}\n }}\n");
+        change(&path, Status::Modified, patch)
+    }).collect();
+    show(s, changes);
+}
+
+fn show(s: &mut State, changes: Vec<Change>) {
+    if let Some(key) = s.diff_key() {
+        s.show_changes(key, changes);
+    }
 }
 
 /// No OpenCode running.

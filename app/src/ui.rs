@@ -3,15 +3,17 @@
 
 use rune::{Align, Color, Cursor, Cx, Cycle, El, GrowthSpec, Icon, Key, Orientation, Phase as DragPhase, ScrollSpec, Side, Tx, col, el, icon, row, text};
 use rune_kit::diff::{DiffMode, DiffRowKind, DiffRowMeta, DiffView, Expand, FoldRow};
-use rune_kit::{Kit, SegmentedControl};
+use rune_kit::syntax::{Highlighter, SyntaxTheme};
+use rune_kit::{AnsiLog, AnsiPalette, Kit, Markdown, SegmentedControl};
 use rune_theme_opencode::icons as ic;
 
 use crate::activity::{self, Activity, Kind, Phase, Step};
 use crate::model::{Change, Status};
-use crate::state::{ACTIVITY_ROWS, Conn, Context, Picker, Source, State};
+use crate::state::{ACTIVITY_ROWS, Conn, Context, JUMP_FADE, Jump, Picker, Preview, Source, State, View};
 use crate::theme::{self, Tokens, size};
 use crate::update::RELEASE_PAGE;
 
+pub mod map;
 pub mod sidebar;
 mod symbols;
 
@@ -20,11 +22,13 @@ const PULSE: Cycle = Cycle { period: 1.6, phase: 0.0, stops: &[(0.0, 1.0), (0.5,
 
 /// Every key, for the `?` list.
 const KEYS: &[(&str, &str)] = &[
-    ("j k", "Next / previous file"),
+    ("j k", "Next / previous file or result"),
     ("n p", "Next / previous hunk"),
     ("v", "Mark viewed, go to next"),
     ("s", "Inline or side by side"),
-    ("m", "Changed symbols under each file"),
+    ("m", "Map: what changed and what uses it"),
+    ("\\", "Map beside the diff, or on its own"),
+    ("⇧ M", "Changed symbols under each file"),
     ("f", "Show the current file in full, or fold it back"),
     ("b", "Show or hide sessions"),
     ("d", "Compact or roomy sessions"),
@@ -35,16 +39,15 @@ const KEYS: &[(&str, &str)] = &[
     ("a", "Select all turns"),
     ("t", "Pick a turn"),
     ("o", "Show or hide command output"),
-    ("Esc", "Cancel resize or show all changes after an edit"),
+    ("Esc", "Cancel resize, leave a step or return to all changes"),
     ("u", "Uncommitted changes"),
     ("r", "Reload"),
     ("?", "Show or hide keys"),
 ];
 
 pub fn view(s: &State, cx: &mut Cx<State>) -> El {
-    let dark = cx.system_dark();
-    let k = theme::kit(dark);
-    let t = theme::tokens(dark);
+    let k = theme::kit();
+    let t = theme::tokens();
     let mut root = col().w_full().h_full().fill(t.diff);
     if s.sessions.is_empty() && !matches!(s.conn, Conn::Live(_) | Conn::Demo) {
         root = root.child(not_connected(s, &k, &t));
@@ -63,9 +66,16 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         width - size::NAV_W - 1.0
     };
     let list_width = s.list_width(main_width);
-    let work = row().key("work").w_full().grow(1.0).shrink()
+    let mut preview = activity_preview(s, &k, &t);
+    let beside = if s.view() == View::Both { preview.take() } else { None };
+    // Keep the diff mounted so returning restores the scroll position and folds.
+    let mut work = row().key("work").w_full().grow(1.0).shrink()
         .child(list_pane(s, &k, &t, height, list_width))
-        .child(changes_resize(&t, main_width)).child(diff_pane(s, &k, &t));
+        .child(changes_resize(&t, main_width))
+        .child(diff_pane(s, cx, &k, &t, main_width - list_width - size::HANDLE, beside).hidden(preview.is_some()));
+    if let Some(preview) = preview {
+        work = work.child(preview);
+    }
     let main = col().key("main").grow(1.0).shrink().h_full().fill(t.diff)
         .child(now_header(s, &k, &t, main_width, inset)).child(work);
     root = root.child(panes.child(main));
@@ -194,7 +204,8 @@ fn path_label(k: &Kit, t: &Tokens, path: &str, strong: bool, dim: bool, narrow: 
         .shrink()
         .gap(8.0)
         .items_center()
-        .child(text(name.to_owned()).font(if strong { k.ty.ui_medium } else { k.ty.ui }).color(if dim { t.text3 } else { t.text }).max_lines(1))
+        .child(text(name.to_owned()).font(if strong { k.ty.ui_medium } else { k.ty.ui }).color(if dim { t.text3 } else { t.text })
+            .max_lines(1).shrink())
         .child(dir)
 }
 
@@ -235,7 +246,7 @@ fn update_notice(s: &State, k: &Kit, t: &Tokens) -> Option<El> {
         })))
 }
 
-/// A button that stays on (Symbols, Whole file): accent outline and words while on.
+/// A button that stays on (Agent reply): accent outline and words while on.
 fn toggle_button(k: &Kit, t: &Tokens, key: &str, words: &str, on: bool) -> El {
     if !on {
         return button(k, t, key, words).checked(false);
@@ -303,20 +314,31 @@ fn not_connected(s: &State, k: &Kit, t: &Tokens) -> El {
 fn sidebar_button(_k: &Kit, t: &Tokens, hidden: bool) -> El {
     let tip = if hidden { "Show sessions  b" } else { "Hide sessions  b" };
     crumb_button(t, "sidebar-toggle", &ic::SIDEBAR, tip)
-        .on_press(|s: &mut State| s.sidebar.hidden = !s.sidebar.hidden)
+        .on_press(|s: &mut State, tx: &mut Tx| s.toggle_sidebar(tx))
 }
 
 // ---------- turns + files ----------
 
+/// A focusable separator to drag: a hairline with a grip, running across when `flat`.
+fn separator(t: &Tokens, key: &str, flat: bool, label: &str, help: &str) -> El {
+    let rule = el().fill(t.border);
+    let grip = el().radius(2.0).fill(t.text3);
+    let line = el().key(key.to_owned()).center()
+        .role("separator").label(label.to_owned()).help(help.to_owned())
+        .hover_fill(t.hover).focusable(true).focus_ring(2.0, -2.0, t.accent);
+    if flat {
+        line.w_full().h(size::HANDLE).cursor(Cursor::ResizeNs)
+            .child(rule.w_full().h(1.0))
+            .child(el().absolute(0.0, 5.0).w_full().h(3.0).center().child(grip.size(32.0, 3.0)))
+    } else {
+        line.w(size::HANDLE).h_full().orientation(Orientation::Vertical).cursor(Cursor::ResizeEw)
+            .child(rule.w(1.0).h_full())
+            .child(el().absolute(5.0, 0.0).w(3.0).h_full().center().child(grip.size(3.0, 32.0)))
+    }
+}
+
 fn changes_resize(t: &Tokens, main_width: f32) -> El {
-    el().key("changes-resize").w(size::HANDLE).h_full().center()
-        .role("separator").orientation(Orientation::Vertical).label("Resize Changes and diff")
-        .help("Drag to resize Changes and diff  , .  or ← → when focused")
-        .cursor(Cursor::ResizeEw).hover_fill(t.hover)
-        .focusable(true).focus_ring(2.0, -2.0, t.accent)
-        .child(el().w(1.0).h_full().fill(t.border))
-        .child(el().absolute(5.0, 0.0).w(3.0).h_full().center()
-            .child(el().size(3.0, 32.0).radius(2.0).fill(t.text3)))
+    separator(t, "changes-resize", false, "Resize Changes and diff", "Drag to resize Changes and diff  , .  or ← → when focused")
         .on_key(move |s: &mut State, ev, tx| {
             if ev.mods.cmd || ev.mods.ctrl || ev.mods.alt || !matches!(&ev.key, Key::Left | Key::Right) {
                 return false;
@@ -331,6 +353,7 @@ fn changes_resize(t: &Tokens, main_width: f32) -> El {
                 DragPhase::Up => {
                     let width = (!drag.cancelled() && drag.dx != 0.0).then_some(drag.data + drag.dx);
                     s.finish_list_drag(width, main_width);
+                    s.resized(tx);
                 }
             }
             tx.instant();
@@ -586,10 +609,10 @@ fn stages(a: &Activity, live: bool, now: f64) -> Vec<(&'static str, f64, Tone)> 
 }
 
 fn stage_bar(k: &Kit, t: &Tokens, a: &Activity, live: bool, now: f64, width: f32) -> El {
-    let mut bar = row().key("stages").w(width).gap(4.0).items_center();
+    let mut bar = row().key("stages").w(width).gap(8.0).items_center();
     let groups = stages(a, live, now);
     let total: f64 = groups.iter().map(|g| g.1).sum();
-    let show_labels = width >= groups.len() as f32 * 80.0;
+    let show_times = width >= groups.len() as f32 * 80.0;
     for (i, (name, ms, tone)) in groups.into_iter().enumerate() {
         let color = match tone {
             Tone::Quiet => t.text3,
@@ -598,17 +621,16 @@ fn stage_bar(k: &Kit, t: &Tokens, a: &Activity, live: bool, now: f64, width: f32
             Tone::Good => t.added,
             Tone::Bad => t.deleted,
         };
-        let mut segment = el().w_full().h(3.0).radius(2.0).fill(color);
+        let mut segment = el().w_frac((ms / total) as f32).min_w(2.0).h_full().radius(2.0).fill(color);
         if tone == Tone::Live {
             segment = segment.cycle(PULSE);
         }
         let words = format!("{name}  {}", span(ms));
-        let mut stage = col().key(format!("stage-{i}")).grow((ms / total) as f32).help(words.clone());
-        if show_labels {
-            stage = stage.min_w(76.0).child(tabular(text(words).font(k.ty.small_medium)
+        let label = if show_times { words.clone() } else { name.to_owned() };
+        let stage = col().key(format!("stage-{i}")).grow(1.0).gap(2.0).help(words)
+            .child(tabular(text(label).font(k.ty.small_medium)
                 .color(if tone == Tone::Quiet { t.text2 } else { color }).max_lines(1)));
-        }
-        bar = bar.child(stage.child(segment));
+        bar = bar.child(stage.child(el().w_full().h(4.0).radius(2.0).fill(t.track).child(segment)));
     }
     bar
 }
@@ -664,8 +686,18 @@ fn breadcrumb(s: &State, k: &Kit, t: &Tokens, inset: f32) -> El {
     crumb = crumb
         .child(menu(Picker::Project, folder_name(&session.directory), "Switch project"))
         .child(menu(Picker::Session, &session.title, "Switch session"))
-        .child(menu(Picker::Turn, &source_title(s), "Choose turn  t"))
-        .child(spacer());
+        .child(menu(Picker::Turn, &source_title(s), "Choose turn  t"));
+    if s.turn_pinned || matches!(s.source, Source::Turns(a, b) if a == b && b + 1 == s.turns.len()) {
+        let (title, help) = if s.turn_pinned {
+            ("Follow latest", "Turn pinned. Jump to the newest turn and follow new turns")
+        } else {
+            ("Pin turn", "Stay on this turn when a new one starts")
+        };
+        crumb = crumb.child(button(k, t, "pin-turn", title).no_window_drag().help(help)
+            .fill(if s.turn_pinned { t.selected } else { t.raised })
+            .on_press(State::toggle_pin));
+    }
+    crumb = crumb.child(spacer());
     if let Source::Turns(_, cursor) = s.source && s.turns.len() > 1 {
         let nav = |key: &str, title: &str, tip: &str, newer: bool, disabled: bool| {
             let mut control = row().key(key.to_owned()).role("button").focusable(true).no_window_drag()
@@ -762,18 +794,22 @@ fn step_height(step: &Step) -> f32 {
 
 #[allow(clippy::too_many_arguments)]
 fn step_row(s: &State, k: &Kit, t: &Tokens, a: &Activity, i: usize, step: &Step, focus: bool, phase: Phase, last: bool) -> El {
-    let picked = s.run_pick == Some(i) || (s.output_open && s.run_pick.is_none() && a.last_run() == Some(i));
+    let picked = match s.preview {
+        Some(Preview::Reply) => false,
+        Some(Preview::Step(row, _)) => row == i,
+        None => s.edit_pick == Some(i),
+    };
+    let focus = focus && s.preview.is_none() && s.edit_pick.is_none();
     let failed = step.status == activity::Status::Failed;
     let (fill, ink) = match (focus, step.status) {
-        _ if s.edit_pick == Some(i) => (Some(t.selected), t.accent),
+        _ if picked => (Some(t.selected), t.accent),
         (true, activity::Status::Running) => (Some(t.selected), t.accent),
         (true, activity::Status::Failed) => (Some(t.deleted_bg), t.deleted),
         (true, _) if phase == Phase::Done => (Some(t.added_bg), t.added),
-        _ if picked => (Some(t.hover), t.text),
         _ if failed => (None, t.deleted),
         _ => (None, t.text),
     };
-    let tint = if focus || failed || s.edit_pick == Some(i) { ink } else if step.kind == Kind::Prompt { t.text2 } else { t.text3 };
+    let tint = if failed { t.deleted } else if focus || picked { ink } else if step.kind == Kind::Prompt { t.text2 } else { t.text3 };
     let glyph = if focus && phase == Phase::Done && step.kind == Kind::Run { &ic::CIRCLE_CHECK } else { step_icon(step) };
     let mut glyph = icon(glyph, 14.0).color(tint);
     if step.status == activity::Status::Running {
@@ -787,9 +823,14 @@ fn step_row(s: &State, k: &Kit, t: &Tokens, a: &Activity, i: usize, step: &Step,
         .items_center()
         .child(glyph)
         .child(if last { el() } else { el().w(1.0).grow(1.0).fill(t.text3).opacity(0.4) });
-    let mut words = col().grow(1.0).shrink().child(text(step.title.clone()).font(k.ty.ui_medium).color(ink).max_lines(1));
+    let title = if step.kind == Kind::Run {
+        code(k, &step.title, "bash", ink)
+    } else {
+        text(step.title.clone()).font(k.ty.ui_medium).color(ink)
+    };
+    let mut words = col().grow(1.0).shrink().child(title.max_lines(1));
     if !step.detail.is_empty() {
-        words = words.child(text(step.detail.clone()).font(k.ty.small).color(t.text3).max_lines(1).elide_middle());
+        words = words.child(text(step.detail.clone()).font(k.ty.small).color(if failed { t.deleted } else { t.text3 }).max_lines(1));
     }
     let when = tabular(text(activity::clock(step.start - a.start)).font(k.ty.mono).color(if focus { ink } else { t.text3 }));
     let help = match step.kind {
@@ -807,27 +848,24 @@ fn step_row(s: &State, k: &Kit, t: &Tokens, a: &Activity, i: usize, step: &Step,
         .items_start()
         .radius(6.0)
         .fill(fill.unwrap_or(Color::TRANSPARENT))
-        .hover_fill(fill.unwrap_or(t.hover))
-        .help(help)
+        .hover_fill(if picked { t.selected } else { t.hover })
         .child(rail)
         .child(words)
         .child(when);
     if s.activity_is_stale() {
         return row_el; // A held timeline, about to be replaced: nothing to pick.
     }
+    let row_el = if picked { row_el } else { row_el.help(help) };
+    let row_el = row_el.role("button").focusable(true).press_on_return().cursor(Cursor::Pointer);
     match step.kind {
-        Kind::Run => row_el.role("button").label(format!("Select command: {}", step.title)).on_press(move |s: &mut State| s.pick_run(i)),
-        _ if !step.patches.is_empty() => row_el.role("button").focusable(true)
+        _ if !step.patches.is_empty() => row_el
             .label(format!("Show saved edits: {}", step.title))
             .on_press(move |s: &mut State| s.pick_edit(Some(i))),
-        Kind::Edit | Kind::Agent if !step.files.is_empty() && (s.using_history() || step.files.len() > 1 || change_for(&s.changes, step).is_none()) =>
-            row_el.role("button").focusable(true).label(format!("Show files: {}", step.title))
-                .on_press(move |s: &mut State| s.pick_edit(Some(i))),
-        Kind::Edit | Kind::Read | Kind::Agent => match change_for(&s.changes, step) {
-            Some(file) => row_el.role("button").label(format!("Show {} in the diff", step.title)).on_press(move |s: &mut State, tx: &mut Tx| s.go_to_file(file, tx)),
-            None => row_el,
-        },
-        _ => row_el,
+        Kind::Edit if step.files.len() == 1 && step.status == activity::Status::Done
+            && let Some(file) = change_for(&s.changes, step) =>
+            row_el.label(format!("Show {} in the diff", step.title))
+                .on_press(move |s: &mut State, tx: &mut Tx| s.go_to_file(file, tx)),
+        _ => row_el.label(format!("Inspect {}", step.title)).on_press(move |s: &mut State| s.inspect(i)),
     }
 }
 
@@ -857,7 +895,13 @@ fn activity_section(s: &State, k: &Kit, t: &Tokens) -> El {
     let mut header = pane_header(k, t, "Activity");
     if let Some(a) = a {
         let n = a.steps.iter().filter(|x| x.kind != Kind::Prompt).count();
-        header = header.child(spacer()).child(tabular(text(format!("{n} steps")).font(k.ty.small).color(t.text3)));
+        header = header.child(tabular(text(format!("{n} steps")).font(k.ty.small).color(t.text3)));
+        if !a.said.is_empty() {
+            let open = s.preview == Some(Preview::Reply);
+            header = header.child(spacer()).child(toggle_button(k, t, "agent-reply", "Agent reply", open)
+                .disabled(s.activity_is_stale()).press_on_return()
+                .on_press(|s: &mut State| s.preview = (s.preview != Some(Preview::Reply)).then_some(Preview::Reply)));
+        }
     }
     // Sticks to the bottom so a live timeline follows the newest step.
     let mut list = col().key("activity-list").w_full().grow(1.0).shrink().px(4.0).pb(8.0).scroll(ScrollSpec { stick_bottom: true });
@@ -902,7 +946,6 @@ fn activity_section(s: &State, k: &Kit, t: &Tokens) -> El {
 
 fn files_section(s: &State, k: &Kit, t: &Tokens) -> El {
     let total = s.changes.len();
-    let viewed = s.viewed_count();
     let mut header = if s.edit_pick.is_some() {
         row().w_full().h(size::TOOLBAR_H).px(8.0).gap(8.0).items_center()
             .child(button(k, t, "all-changes", "All changes").help("Return to all changes  Esc").on_press(|s: &mut State| s.pick_edit(None)))
@@ -912,22 +955,21 @@ fn files_section(s: &State, k: &Kit, t: &Tokens) -> El {
         pane_header(k, t, "Changes")
     };
     if total > 0 {
-        // Files-viewed meter (flair ③), inline before its count.
-        let frac = viewed as f32 / total as f32;
         let (adds, dels) = s.changes.iter().fold((0u32, 0u32), |(a, d), c| (a.saturating_add(c.additions), d.saturating_add(c.deletions)));
-        let meter = el()
-            .key("viewed-meter")
-            .w(32.0)
-            .h(2.0)
-            .radius(1.0)
-            .fill(t.track)
-            .child(el().h_full().w_frac(frac).radius(1.0).fill(t.accent).motion(rune::tok::motion::SETTLE));
+        // One edit's patches are few, and the toolbar counts them.
+        if s.edit_pick.is_none() {
+            let words = match (s.using_history(), total) {
+                (true, n) => n.to_string(), // "Saved edits 53"
+                (false, 1) => "1 file".to_owned(),
+                (false, n) => format!("{n} files"),
+            };
+            header = header.child(tabular(text(words).font(k.ty.small).color(t.text3).max_lines(1)).key("file-count")
+                .help(format!("{} of {total} viewed", s.viewed_count())));
+        }
         header = header
             .child(counts(k, t, adds, dels).help("Total lines added and removed"))
             .child(spacer())
-            .child(meter)
-            .child(tabular(text(format!("{viewed}/{total}")).font(k.ty.mono).color(if viewed == total { t.accent } else { t.text3 })))
-            .help(if s.using_history() { "Recorded patches in edit order. Shell changes can be missing." } else { "Files viewed" });
+            .child(symbols_button(s, t));
     }
 
     let mut list = col().key(format!("file-list-{:?}", s.edit_pick)).w_full().grow(1.0).shrink().px(4.0).pb(8.0).scroll(ScrollSpec { stick_bottom: false });
@@ -955,6 +997,7 @@ fn files_section(s: &State, k: &Kit, t: &Tokens) -> El {
         list = list.child(symbols::none_found(k, t));
     }
     if total > 0 {
+        let largest = s.changes.iter().map(|c| c.additions as f32 + c.deletions as f32).fold(1.0, f32::max);
         let (row_k, row_t) = (k.clone(), *t);
         // One row per file, its outline inside. Only the rows near the view are built.
         list = list.child(col().key("file-rows").w_full().growth(GrowthSpec::default())
@@ -962,7 +1005,7 @@ fn files_section(s: &State, k: &Kit, t: &Tokens) -> El {
                 total,
                 size::FILE_ROW_H,
                 |_: &State, i| format!("file-group-{i}").into(),
-                move |s: &State, i| s.changes.get(i).map_or_else(el, |change| file_group(s, &row_k, &row_t, i, change)),
+                move |s: &State, i| s.changes.get(i).map_or_else(el, |change| file_group(s, &row_k, &row_t, i, change, largest)),
             )
             .virtual_row_heights(|s: &State, i| {
                 let outline = s.changes.get(i).filter(|_| s.symbol_map).map_or(0.0, |c| symbols::rows_height(c, file_symbols(s, i)));
@@ -977,15 +1020,15 @@ fn files_section(s: &State, k: &Kit, t: &Tokens) -> El {
 }
 
 /// A file in Changes, with its symbols under it while the outline is on.
-fn file_group(s: &State, k: &Kit, t: &Tokens, i: usize, change: &Change) -> El {
-    let current = i == s.current_file();
+fn file_group(s: &State, k: &Kit, t: &Tokens, i: usize, change: &Change, largest: f32) -> El {
+    let current = s.preview.is_none() && i == s.current_file();
     let symbols = if s.symbol_map { file_symbols(s, i) } else { &[] };
-    let at = s.current_line();
+    let at = s.current_line().filter(|_| s.preview.is_none());
     // Only the target is filled: a selected symbol takes it, and its file keeps medium weight.
     let sel = if current && symbols::selected(at, i, symbols).is_none() { Sel::Strong } else { Sel::None };
     col()
         .w_full()
-        .child(file_row(s, k, t, i, change, sel, current, !symbols.is_empty()))
+        .child(file_row(s, k, t, i, change, sel, current, !symbols.is_empty(), largest))
         .children(symbols::rows(k, t, i, change, symbols, at))
 }
 
@@ -996,13 +1039,19 @@ fn file_row_key(i: usize, path: &str) -> String {
 /// A file in Changes. `current` keeps its name medium even when one of its symbols holds the
 /// selection; `children` starts the outline's guide under its status glyph.
 #[allow(clippy::too_many_arguments)]
-fn file_row(s: &State, k: &Kit, t: &Tokens, i: usize, change: &Change, sel: Sel, current: bool, children: bool) -> El {
+fn file_row(s: &State, k: &Kit, t: &Tokens, i: usize, change: &Change, sel: Sel, current: bool, children: bool, largest: f32) -> El {
     let viewed = s.is_viewed(i);
     // Hover brightens the folder instead of filling the row; only the target is filled.
     let (dir, name) = split_path(&change.file);
     let label = row().grow(1.0).shrink().pl(2.0).gap(8.0).items_center()
         .child(text(name.to_owned()).font(if current { k.ty.ui_medium } else { k.ty.ui }).color(if viewed { t.text2 } else { t.text }).max_lines(1))
         .child(text(dir.to_owned()).font(k.ty.small).color(t.text3).group_color(t.text).max_lines(1).shrink().elide_middle());
+    let mut scale = row().w(32.0).h(3.0).radius(1.5).fill(t.track);
+    for (lines, color) in [(change.additions, t.added), (change.deletions, t.deleted)] {
+        if lines > 0 {
+            scale = scale.child(el().w_frac(lines as f32 / largest).h_full().fill(color));
+        }
+    }
     let mut r = list_row(file_row_key(i, &change.file), t, size::FILE_ROW_H, sel, false)
         .hover_fill(if sel == Sel::None { Color::TRANSPARENT } else { t.selected })
         .hover_group_pointer()
@@ -1012,7 +1061,7 @@ fn file_row(s: &State, k: &Kit, t: &Tokens, i: usize, change: &Change, sel: Sel,
         .child(status_glyph(k, t, change.status))
         .child(label)
         .child(api_risk(k, t, file_symbols(s, i)))
-        .child(counts(k, t, change.additions, change.deletions))
+        .child(col().items_end().child(counts(k, t, change.additions, change.deletions)).child(scale))
         .on_press(move |s: &mut State, tx: &mut Tx| s.go_to_file(i, tx));
     if children && sel == Sel::None {
         r = r.child(symbols::guide_start(t, size::FILE_ROW_H));
@@ -1098,48 +1147,70 @@ fn gap_bar(s: &State, k: &Kit, t: &Tokens, meta: DiffRowMeta, plain: El) -> El {
 
 // ---------- diff ----------
 
-fn diff_pane(s: &State, k: &Kit, t: &Tokens) -> El {
-    let mut pane = col().key("diff-pane").grow(1.0).shrink().h_full().fill(t.diff).child(toolbar(s, k, t));
-    if let Some(said) = s.shown_activity().map(|a| a.said.as_str()).filter(|w| !w.is_empty()) {
-        pane = pane.child(said_row(k, t, said));
-    }
-    let output = output_strip(s, k, t);
+/// The review area: the diff, the Map, or both. `details` takes the diff's place beside the Map.
+fn diff_pane(s: &State, cx: &mut Cx<State>, k: &Kit, t: &Tokens, width: f32, details: Option<El>) -> El {
+    let pane = col().key("diff-pane").grow(1.0).shrink().h_full().fill(t.diff).child(toolbar(s, k, t, width));
     if s.changes.is_empty() {
         // The files list already says why it's empty.
-        return pane.child(col().grow(1.0)).child(output.unwrap_or_else(el));
+        return pane;
     }
     let header_k = k.clone();
     let header_t = *t;
     let (gap_k, gap_t) = (k.clone(), *t);
     // The line a symbol jump landed on keeps a mark until you scroll away from it.
     let at = s.current_line();
+    let fade = !cx.is_reduced_motion();
+    let rows = s.jump_rows();
+    let pane_w = cx.layout_size("diff-side").map_or(width, |[w, _]| w);
     let diff = DiffView::new(|s: &State| &s.diff, |s: &mut State| &mut s.diff)
         .marked_line(move |_: &State, file, side, line| at.is_some_and(|(f, at)| f == file && at.side == side && at.line == line))
         .key(s.edit_pick.map_or_else(|| "diff".to_owned(), |i| format!("edit-diff-{i}")))
         .look(theme::diff_look(k))
         .fold_row(FoldRow::Summary)
         .header_height(28.0)
-        .file_header(move |s: &State, file, collapsed| file_header(s, &header_k, &header_t, file, collapsed))
-        .decorate_row(move |s: &State, meta, row| gap_bar(s, &gap_k, &gap_t, meta, row))
+        .file_header(move |s: &State, file, collapsed| file_header(s, &header_k, &header_t, file, collapsed, fade))
+        .decorate_row(move |s: &State, meta, row| {
+            let row = gap_bar(s, &gap_k, &gap_t, meta, row);
+            if meta.kind == DiffRowKind::FileHeader { return row }
+            let Some(jump) = jump_for(s, meta.file) else { return row };
+            if jump.end.is_some() {
+                let Some(rows) = rows.as_ref().filter(|r| r.contains(&meta.index)) else { return row };
+                let (first, last) = (meta.index == *rows.start(), meta.index == *rows.end());
+                let edge = |on: bool| if on { 3.0 } else { 0.0 };
+                // One frame around the symbol, drawn a row at a time, and a band on its first line.
+                let mut frame = el().grow(1.0).h_full().border_sides([edge(first), 3.0, edge(last), 6.0], gap_t.accent);
+                if first { frame = frame.fill(gap_t.accent.alpha(0.35)) }
+                let frame = rune::row().w_full().h_full().pl(3.0).child(frame);
+                let mark = if first { jump_start(jump, fade, frame) } else { jump_layer(jump, fade).key("jump-frame").w_full().h_full().child(frame) };
+                return el().w_full().h_full().child(row.key("jump-content")).child(pinned(mark, pane_w));
+            }
+            // Leave the 3 px addition/deletion bar exposed.
+            let rail = rune::row().w_full().h_full().pl(3.0).child(el().w(5.0).h_full().fill(gap_t.accent));
+            el().w_full().h_full().child(row.key("jump-content"))
+                .child(pinned(jump_layer(jump, fade).key("jump-rail").w_full().h_full().child(rail), pane_w))
+        })
         .on_visible_rows(|s: &mut State, _| s.on_visible_rows())
         .build(s, k);
-    pane.child(diff).child(output.unwrap_or_else(el))
-}
-
-/// The agent's latest words, one line; hover for the rest.
-fn said_row(k: &Kit, t: &Tokens, said: &str) -> El {
-    row()
-        .key("said")
-        .w_full()
-        .h(32.0)
-        .px(12.0)
-        .gap(8.0)
-        .items_center()
-        .border_sides([0.0, 0.0, 1.0, 0.0], t.border)
-        .help(said.to_owned())
-        .child(icon(&ic::SPEECH_BUBBLE, 14.0).color(t.text3))
-        .child(text("Agent").font(k.ty.small_medium).color(t.text3))
-        .child(text(said.to_owned()).font(k.ty.ui).color(t.text2).max_lines(1).grow(1.0).shrink())
+    let view = s.view();
+    let height = cx.layout_size("diff-pane").map_or_else(|| cx.window_size().1 - size::HEADER_H - size::HINTS_H, |[_, h]| h);
+    let area = [width, height];
+    let split = map::split_now(s, area);
+    let stacked = view == View::Both && split.stacked;
+    let mut body = if stacked { col() } else { row() }.key("review").w_full().grow(1.0).shrink();
+    if view == View::Both {
+        let map = map::pane(s, area, k, t);
+        body = body.child(if stacked { map.w_full().h(split.map) } else { map.w(split.map).h_full() }).child(map::resize(t, &split));
+    } else if view == View::Map {
+        body = body.child(map::pane(s, area, k, t).grow(1.0).h_full());
+    }
+    // Keep the diff mounted so returning restores its scroll position and folds.
+    let file = col().key("diff-side").grow(1.0).shrink();
+    let file = if stacked { file.w_full() } else { file.h_full() };
+    body = body.child(file.child(diff).hidden(view == View::Map || details.is_some()));
+    if let Some(details) = details {
+        body = body.child(details);
+    }
+    pane.child(body)
 }
 
 /// The last `max` lines of `text`.
@@ -1156,61 +1227,115 @@ fn last_lines(text: &str, max: usize) -> &str {
     text
 }
 
-/// The picked command (or the latest): status, command, exit and time; its output opens below (`o`).
-fn output_strip(s: &State, k: &Kit, t: &Tokens) -> Option<El> {
-    let a = s.shown_activity()?;
-    let i = s.run_pick.filter(|&i| a.steps.get(i).is_some_and(|x| x.kind == Kind::Run)).or(a.last_run())?;
-    let step = &a.steps[i];
-    let (glyph, color) = match step.status {
-        activity::Status::Running => (&ic::CONSOLE, t.accent),
-        activity::Status::Failed => (&ic::CIRCLE_X, t.deleted),
-        activity::Status::Done => (&ic::CIRCLE_CHECK, t.added),
+fn activity_preview(s: &State, k: &Kit, t: &Tokens) -> Option<El> {
+    let preview = s.preview?;
+    let activity = s.current_activity()?;
+    let mut panel = col().key("activity-preview").grow(1.0).shrink().h_full().fill(t.diff);
+    let mut bar = row().w_full().h(size::TOOLBAR_H).px(8.0).gap(6.0).items_center()
+        .border_sides([0.0, 0.0, 1.0, 0.0], t.border);
+    let back = if s.changes.is_empty() { "Close" } else { "Back to changes" };
+    let close = button(k, t, "close-preview", back).help("Close details  Esc").press_on_return()
+        .on_press(|s: &mut State| s.preview = None);
+    let Preview::Step(i, index) = preview else {
+        bar = bar.child(icon(&ic::SPEECH_BUBBLE, 14.0).color(t.text2))
+            .child(text("Agent reply").font(k.ty.ui_medium).color(t.text)).child(spacer()).child(close);
+        return Some(panel.child(bar).child(col().key("reply-body").w_full().grow(1.0).shrink().padding(16.0)
+            .scroll(ScrollSpec { stick_bottom: false })
+            .child(Markdown::new(&activity.said).selectable(true).wrap_anywhere(true).build(k))));
     };
-    let mut glyph = icon(glyph, 14.0).color(color);
-    if step.status == activity::Status::Running {
-        glyph = glyph.cycle(PULSE);
-    }
-    let took = span(step.end.unwrap_or(s.now_ms) - step.start);
-    let facts = match step.exit {
-        Some(code) => format!("exit {code}  ·  {took}"),
-        None => took,
+    let step = activity.steps.get(i)?;
+    let count = step.previews.len().max(1);
+    let index = index.min(count - 1);
+    let result = step.previews.get(index);
+    let input = result.map_or("", |r| r.input.as_str());
+    let run = step.kind == Kind::Run;
+    let git = run && step.title.split_whitespace().next() == Some("git");
+    let output = if run { last_lines(&step.output, 400).trim_end() } else { result.map_or("", |r| r.text.as_str()) };
+    let (status, color, fill) = match step.status {
+        activity::Status::Running => ("Running", t.accent, t.selected),
+        activity::Status::Failed => ("Failed", t.deleted, t.deleted_bg),
+        activity::Status::Done => ("Done", t.added, t.added_bg),
     };
-    let open = s.output_open;
-    let bar = row()
-        .key("output-bar")
-        .role("button")
-        .focusable(true)
-        .label(if open { "Collapse command output" } else { "Expand command output" })
-        .help(if open { "Hide output  o" } else { "Show output  o" })
-        .w_full()
-        .h(28.0)
-        .px(12.0)
-        .gap(8.0)
-        .items_center()
-        .border_sides([1.0, 0.0, 0.0, 0.0], t.border)
-        .hover_fill(t.hover)
-        .child(glyph)
-        .child(text(step.title.clone()).font(k.ty.mono).color(t.text).max_lines(1).grow(1.0).shrink())
-        .child(tabular(text(facts).font(k.ty.mono).color(t.text3)))
-        .child(text("Output").font(k.ty.small_medium).color(t.text2))
-        .child(icon(&ic::CHEVRON_DOWN, 12.0).color(t.text2).icon_rotation(if open { 0.0 } else { std::f32::consts::PI }))
-        .on_press(|s: &mut State| s.output_open = !s.output_open);
-    let mut strip = col().key("output").w_full().fill(t.nav).child(bar);
-    if open {
-        let shown = last_lines(&step.output, 400).trim_end();
-        let body = if shown.trim().is_empty() { "No output yet" } else { shown };
-        strip = strip.child(
-            col()
-                .key(format!("output-text-{i}"))
-                .w_full()
-                .h(220.0)
-                .px(12.0)
-                .py(8.0)
-                .scroll(ScrollSpec { stick_bottom: true })
-                .child(text(body.to_owned()).font(k.ty.mono).color(t.text2).wrap().selectable(true)),
-        );
+    let title = match step.kind {
+        Kind::Prompt => "Prompt",
+        Kind::Read => "Read",
+        Kind::Search => "Search",
+        Kind::Web => "Web",
+        Kind::Run if git => "Git",
+        Kind::Run => "Shell",
+        _ => &step.title,
+    };
+    if count > 1 {
+        let position = format!("{title} {} of {count}", index + 1);
+        bar = bar.child(crumb_button(t, "prev-result", &ic::CHEVRON_LEFT, "Previous result  k").disabled(index == 0)
+                .on_press(|s: &mut State| s.step_result(false)))
+            .child(tabular(text(position).font(k.ty.small_medium).color(t.text2)))
+            .child(crumb_button(t, "next-result", &ic::CHEVRON_RIGHT, "Next result  j").disabled(index + 1 == count)
+                .on_press(|s: &mut State| s.step_result(true)));
+    } else {
+        bar = bar.child(icon(step_icon(step), 14.0).color(t.text2))
+            .child(text(title.to_owned()).font(k.ty.ui_medium).color(t.text).max_lines(1).shrink());
     }
-    Some(strip)
+    bar = bar.child(spacer());
+    if step.kind != Kind::Prompt {
+        let status = step.exit.map_or_else(|| status.to_owned(), |code| format!("{status} · Exit {code}"));
+        bar = bar.child(text(status).font(k.ty.small_medium).color(color).px(6.0).py(2.0).radius(4.0).fill(fill))
+            .child(text(span(step.end.unwrap_or(s.now_ms) - step.start)).font(k.ty.mono).color(t.text3));
+    }
+    panel = panel.child(bar.child(close));
+    if run {
+        panel = panel.child(col().key(format!("command-{i}")).w_full().max_h(140.0).px(12.0).py(8.0)
+            .fill(t.raised).scroll(ScrollSpec { stick_bottom: false })
+            .child(code(k, &step.command, "bash", t.text).wrap().selectable(true)));
+    } else if !input.is_empty() && input != title {
+        let context_label = if step.kind == Kind::Read {
+            row().grow(1.0).shrink().items_center().gap(6.0)
+                .child(icon(rune_kit::file_icon(input), 14.0).color(t.text2))
+                .child(path_label(k, t, input, true, false, true))
+        } else {
+            text(input.to_owned()).font(k.ty.mono).color(t.text).grow(1.0).shrink().selectable(true).max_lines(2)
+        };
+        let mut context = row().w_full().fill(t.raised).px(12.0).py(6.0).gap(8.0).items_center()
+            .child(context_label.help(input.to_owned()));
+        if let Some(r) = result.filter(|r| !r.range.is_empty()) {
+            context = context.child(text(r.range.clone()).font(k.ty.small).color(t.text2));
+        }
+        if step.kind == Kind::Read && let Some(file) = s.changes.iter().position(|c| c.file == input) {
+            context = context.child(button(k, t, "preview-diff", "Show diff")
+                .on_press(move |s: &mut State, tx: &mut Tx| s.go_to_file(file, tx)));
+        }
+        panel = panel.child(context);
+    }
+    let body = if output.trim().is_empty() {
+        let reason = match step.status {
+            activity::Status::Running => "Waiting for the tool to return…",
+            _ if run => "No output",
+            _ if step.kind == Kind::Read => "File contents weren’t recorded for this read.",
+            _ if !step.detail.is_empty() => &step.detail,
+            _ => "No result was recorded for this step.",
+        };
+        text(reason.to_owned()).font(k.ty.ui).color(t.text2)
+    } else if run && output.contains('\x1b') {
+        let mut log = AnsiLog::new();
+        log.push(output);
+        log.finish();
+        let (plain, style) = log.resolve(&AnsiPalette::from_kit(k));
+        text(plain).font(k.ty.mono).color(t.text).spans(style.spans)
+    } else if git && output.lines().any(|line| line.starts_with("diff --git ")) {
+        code(k, output, "diff", t.text)
+    } else if step.kind == Kind::Read {
+        code(k, output, rune_kit::syntax::lang_for_path(input).unwrap_or("text"), t.text)
+    } else {
+        text(output.to_owned()).font(if run || step.kind == Kind::Search { k.ty.mono } else { k.ty.ui }).color(t.text)
+    };
+    Some(panel.child(col().key(format!("result-{i}-{index}")).w_full().grow(1.0).shrink().padding(12.0)
+        .scroll(ScrollSpec { stick_bottom: run && step.status == activity::Status::Running })
+        .child(body.wrap().selectable(true))))
+}
+
+fn code(k: &Kit, source: &str, lang: &str, ink: Color) -> El {
+    let highlights = Highlighter::builtin().highlight(Some(lang), source);
+    text(source.to_owned()).font(k.ty.mono).color(ink).spans(SyntaxTheme::from_kit(k).spans(&highlights, 0))
 }
 
 /// The current diff source, shown once in the turn selector.
@@ -1222,10 +1347,12 @@ fn source_title(s: &State) -> String {
     }
 }
 
-fn toolbar(s: &State, k: &Kit, t: &Tokens) -> El {
+fn toolbar(s: &State, k: &Kit, t: &Tokens, width: f32) -> El {
     if s.changes.is_empty() {
         return el();
     }
+    const VIEWS: [View; 3] = [View::Diff, View::Map, View::Both];
+    let view = s.view();
     let current = s.current_file() + 1;
     let unit = if s.using_history() { "Patch" } else { "File" };
     let position = format!("{unit} {current} of {}", s.changes.len());
@@ -1243,28 +1370,65 @@ fn toolbar(s: &State, k: &Kit, t: &Tokens) -> El {
         .child(crumb_button(t, "next-file", &ic::CHEVRON_RIGHT, "Next file  j").disabled(current == s.changes.len())
             .on_press(|s: &mut State, tx: &mut Tx| s.step_file(true, tx)))
         .child(spacer())
-        .child(symbols_button(s, k, t))
-        .child(modes.build(k))
+        // At the smallest window with Sessions open only one control fits; `s` still works.
+        .child(if view == View::Map || width < size::DIFF_MIN_W { el() } else { modes.build(k) })
+        .child(SegmentedControl::new(&["Diff", "Map", "Both"], VIEWS.iter().position(|v| *v == view)).fit().label("View")
+            .help(0, "Read the changed lines  m").help(1, "See what changed and what uses it  m").help(2, "Show the Map beside the diff  \\")
+            .on_pick(|s: &mut State, i, tx: &mut Tx| s.show(VIEWS[i], tx)).build(k))
 }
 
-/// Lists each file's changed symbols under it in Changes, or hides them; says how many there are.
-fn symbols_button(s: &State, k: &Kit, t: &Tokens) -> El {
+/// Lists each file's changed symbols under it, or hides them. Icon only: the header is narrow, so
+/// the tooltip says how many there are.
+fn symbols_button(s: &State, t: &Tokens) -> El {
     let tally = crate::symbols::Tally::of(s.symbols.iter().flatten());
     let on = s.symbol_map;
-    let mut tip = String::from(if on { "Hide changed functions and types  m" } else { "Show changed functions and types in Changes  m" });
+    let verb = if on { "Hide" } else { "Show" };
+    let words = if tally.total() == 1 { "function or type" } else { "functions and types" };
+    let count = if tally.total() > 0 { format!("{} ", tally.total()) } else { String::new() };
+    let mut b = el().key("symbols").role("button").label("Symbols").checked(on).focusable(true)
+        .size(24.0, 24.0).center().radius(6.0)
+        .fill(if on { t.selected } else { Color::TRANSPARENT }).hover_fill(t.hover)
+        .border(1.0, if on { t.accent } else { Color::TRANSPARENT })
+        .child(icon(&ic::OUTLINE_CODE_BRACKETS, 14.0).color(if on { t.accent } else { t.text2 }))
+        .help(format!("{verb} {count}changed {words}  ⇧M"))
+        .on_press(|s: &mut State| s.symbol_map = !s.symbol_map);
     match tally.breaking {
         0 => {}
-        1 => tip.push_str("\n1 API risk"),
-        n => tip.push_str(&format!("\n{n} API risks")),
-    }
-    let mut b = toggle_button(k, t, "symbols", "Symbols", on).help(tip).on_press(|s: &mut State| s.symbol_map = !s.symbol_map);
-    if tally.total() > 0 {
-        b = b.gap(6.0).child(tabular(text(tally.total().to_string()).font(k.ty.small_medium).color(if on { t.accent } else { t.text2 })));
+        1 => b = b.help_row("1 API risk"),
+        n => b = b.help_row(format!("{n} API risks")),
     }
     b
 }
 
-fn file_header(s: &State, k: &Kit, t: &Tokens, file: usize, collapsed: bool) -> El {
+fn jump_for(s: &State, file: usize) -> Option<&Jump> {
+    s.jump.as_ref().filter(|_| s.target.is_some_and(|at| at.file == file))
+}
+
+fn jump_layer(jump: &Jump, fade: bool) -> El {
+    let exit = if fade { rune::Curve::tween(JUMP_FADE as f32, rune::Easing::EASE_OUT).into() } else { rune::Anim::INSTANT };
+    el().live_opacity(jump.opacity.smooth_with(exit))
+}
+
+/// `mark` over a diff row, across the pane however far the code is scrolled sideways. It needs
+/// the paint order: Side by side rows are sticky, so they'd cover it.
+fn pinned(mark: El, width: f32) -> El {
+    el().absolute(0.0, 0.0).w_full().h_full().paint_order(1).child(el().w(width).h_full().sticky_left(0.0).child(mark))
+}
+
+/// `mark` over the row a jump lands on. Its hold starts when that row is on screen.
+fn jump_start(jump: &Jump, fade: bool, mark: El) -> El {
+    // Virtual rows mount before they're visible. A fresh key also fires on a repeat click.
+    let id = jump.id;
+    jump_layer(jump, fade).key("jump-mark").w_full().h_full().child(mark.key(format!("jump-{id}"))
+        .on_visible(move |s: &mut State, on, tx| {
+            if on {
+                s.hold_jump(id, if fade { 0.5 } else { 1.15 }, tx);
+            }
+            tx.live_only();
+        }))
+}
+
+fn file_header(s: &State, k: &Kit, t: &Tokens, file: usize, collapsed: bool, fade: bool) -> El {
     let Some(change) = s.changes.get(file) else { return row() };
     let viewed = s.is_viewed(file);
     let mut header = row()
@@ -1273,10 +1437,18 @@ fn file_header(s: &State, k: &Kit, t: &Tokens, file: usize, collapsed: bool) -> 
         .px(12.0)
         .gap(8.0)
         .items_center()
-        .fill(t.raised)
+        .fill(t.raised);
+    let note = if let Some(jump) = jump_for(s, file).filter(|j| j.end.is_none()) {
+        let frame = el().w_full().h_full().border_sides([4.0, 4.0, 4.0, 8.0], t.accent);
+        header = header.child(jump_start(jump, fade, frame).absolute(0.0, 0.0));
+        jump_layer(jump, fade).grow(1.0).h(28.0).fill(t.accent)
+    } else {
+        symbol_note(s, k, t, file)
+    };
+    header = header
         .child(text(if collapsed { "▸" } else { "▾" }).font(k.ty.small).color(t.text3).w(8.0))
         .child(status_glyph(k, t, change.status))
-        .child(path_label(k, t, &change.file, true, viewed, false).child(symbol_note(s, k, t, file)))
+        .child(path_label(k, t, &change.file, true, viewed, false).child(note))
         .child(counts(k, t, change.additions, change.deletions));
     if change.truncated {
         header = header.child(text("Truncated").font(k.ty.small_medium).color(t.text2).px(4.0).radius(4.0).border(1.0, t.border).help("OpenCode sent part of this file"));
@@ -1296,7 +1468,7 @@ fn key_chip(k: &Kit, t: &Tokens, keys: &str) -> El {
 fn hint_bar(s: &State, k: &Kit, t: &Tokens) -> El {
     let hint = |keys: &str, words: &str| row().gap(4.0).items_center().child(key_chip(k, t, keys)).child(text(words.to_owned()).font(k.ty.small).color(t.text3));
     let split_words = if s.diff.mode() == DiffMode::Split { "Inline" } else { "Side by side" };
-    row()
+    let mut bar = row()
         .key("hints")
         .w_full()
         .h(size::HINTS_H)
@@ -1304,15 +1476,34 @@ fn hint_bar(s: &State, k: &Kit, t: &Tokens) -> El {
         .gap(16.0)
         .items_center()
         .fill(t.nav)
-        .border_sides([1.0, 0.0, 0.0, 0.0], t.border)
-        .child(hint("j k", "File"))
-        .child(hint("n p", "Hunk"))
-        .child(hint("v", "Mark viewed"))
-        .child(hint("s", split_words))
-        .child(hint("m", "Symbols"))
-        .child(hint("f", if s.context_action(s.current_file()) == Some(Context::ChangesOnly) { "Changes only" } else { "Full file" }))
-        .child(hint("t", "Turns"))
-        .child(hint("o", "Output"))
+        .border_sides([1.0, 0.0, 0.0, 0.0], t.border);
+    if let Some(preview) = s.preview {
+        bar = bar.child(hint("Esc", "Back"));
+        if let Preview::Step(i, _) = preview
+            && s.current_activity().and_then(|a| a.steps.get(i)).is_some_and(|step| step.previews.len() > 1) {
+            bar = bar.child(hint("j k", "Result"));
+        }
+    } else if s.view() == View::Map {
+        bar = bar.child(hint("m", "Diff")).child(hint("\\", "Both")).child(hint("⇧ M", "Symbols"));
+        if s.map.focus.is_some() {
+            bar = bar.child(hint("Esc", "All files"));
+        }
+    } else {
+        bar = bar.child(hint("j k", "File"))
+            .child(hint("n p", "Hunk"))
+            .child(hint("v", "Mark viewed"))
+            .child(hint("s", split_words))
+            .children(if s.view() == View::Both {
+                [hint("m", "Diff"), hint("\\", "Map only")]
+            } else {
+                [hint("m", "Map"), hint("⇧ M", "Symbols")]
+            })
+            .child(hint("f", if s.context_action(s.current_file()) == Some(Context::ChangesOnly) { "Changes only" } else { "Full file" }));
+    }
+    if s.current_activity().and_then(Activity::last_run).is_some() {
+        bar = bar.child(hint("o", "Output"));
+    }
+    bar.child(hint("t", "Turns"))
         .child(hint(", .", "Width"))
         .child(spacer())
         .child(hint("?", if s.keys_open { "Hide keys" } else { "All keys" }))
@@ -1406,7 +1597,7 @@ mod tests {
         s.show_changes(s.diff_key().expect("the demo has a turn"), changes);
         s.show_activity(timeline(steps));
         s.symbol_map = outline;
-        let mut rt = rune::Runtime::new(s, view, (1360.0, 860.0), rune::Env { system_dark: true, scale: 1.0 });
+        let mut rt = rune::Runtime::new(s, view, (1360.0, 860.0), rune::Env { system_dark: false, scale: 1.0 });
         settle(&mut rt);
         rt
     }
@@ -1440,6 +1631,42 @@ mod tests {
     }
 
     #[test]
+    fn clicking_the_same_file_restarts_the_jump() {
+        let mut s = State::new(crate::viewed::Viewed::in_memory());
+        crate::fixture::linked(&mut s);
+        let mut rt = rune::Runtime::new(s, view, (1360.0, 860.0), rune::Env { system_dark: false, scale: 1.0 });
+        rt.poll = Some(|s, _, tx| s.poll(tx));
+        settle(&mut rt);
+        let opacity = |rt: &rune::Runtime<State>| rt.presented("jump-mark").map_or(0.0, |(_, opacity)| opacity);
+        assert_eq!(opacity(&rt), 0.0);
+        for _ in 0..2 {
+            let (x, y) = rt.find("file-2-src/api/orders.rs").unwrap();
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+            for _ in 0..3 { rt.frame(FRAME); }
+            assert_eq!(opacity(&rt), 1.0);
+            for _ in 0..24 { rt.frame(FRAME); }
+            assert_eq!(opacity(&rt), 1.0);
+            for _ in 0..18 { rt.frame(FRAME); }
+            assert!((0.1..0.9).contains(&opacity(&rt)));
+        }
+        for _ in 0..2 { settle(&mut rt); }
+        assert_eq!(opacity(&rt), 0.0);
+        assert!(rt.state.jump.is_none());
+        assert!(!rt.animating());
+        rt.set_system_reduced_motion(true);
+        click(&mut rt, "file-1-docs/retry.md");
+        assert_eq!(opacity(&rt), 1.0);
+        settle(&mut rt);
+        assert_eq!(opacity(&rt), 1.0);
+        for _ in 0..15 { rt.frame(FRAME); }
+        assert_eq!(opacity(&rt), 0.0);
+        for _ in 0..2 { settle(&mut rt); } // The invisible overlay and rail go too.
+        assert!(rt.state.jump.is_none());
+        assert!(!rt.animating());
+    }
+
+    #[test]
     fn a_long_change_list_builds_a_window_and_its_last_row_works() {
         for outline in [false, true] {
             let mut rt = long_lists(300, 1, outline);
@@ -1452,6 +1679,7 @@ mod tests {
             assert!(end.last() == Some(&299) && end.len() < 100, "outline {outline}: built {} rows", end.len());
             click(&mut rt, &file_key(298));
             assert_eq!(rt.state.current_file(), 298);
+            assert_eq!(rt.presented("jump-mark").unwrap().1, 1.0);
             if outline {
                 click(&mut rt, "symbol-299-0");
                 assert_eq!(rt.state.current_line().map(|(file, _)| file), Some(299));

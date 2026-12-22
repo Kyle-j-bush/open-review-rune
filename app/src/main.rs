@@ -9,6 +9,7 @@
 mod activity;
 mod client;
 mod fixture;
+mod map;
 mod model;
 mod symbols;
 mod state;
@@ -17,7 +18,7 @@ mod ui;
 mod update;
 mod viewed;
 
-use rune::{App, AppSpec, KeyEvent, Tx, Waker};
+use rune::{App, AppSpec, ColorScheme, KeyEvent, Tx, Waker};
 
 use crate::state::State;
 use crate::viewed::Viewed;
@@ -63,6 +64,13 @@ fn main() {
             ("range", fixture::demo_range),
             ("failed", fixture::failed),
             ("done", fixture::done),
+            ("git", fixture::git),
+            ("linked", fixture::linked),
+            ("linked-large", fixture::linked_large),
+            ("read", |s| {
+                fixture::demo(s);
+                s.inspect(1);
+            }),
             ("offline", fixture::offline),
             ("update", |s| {
                 fixture::offline(s);
@@ -80,6 +88,8 @@ fn main() {
     let capture = is_capture();
     let viewed = if capture { Viewed::in_memory() } else { Viewed::load() };
     App::new(spec)
+        // The title bar, menus and tooltips too, whatever the system is set to.
+        .color_scheme(ColorScheme::Dark)
         .chrome(rune::Chrome { drag_regions: true, ..rune::Chrome::DEFAULT })
         .modifier_keys()
         .on_quit(on_quit)
