@@ -800,6 +800,25 @@ impl State {
         }
     }
 
+    /// After a load: folds viewed files and reopens the ones shown in full. Rune lays out every
+    /// shown row again at each fold, so this shows one file meanwhile and lays them all out once
+    /// at the end. `show_only` also drops the diff's selection, cursor and visible rows; setting
+    /// new files already did, so call this only right after that.
+    fn fold_loaded_files(&mut self) {
+        let viewed: Vec<usize> = (0..self.changes.len()).filter(|&i| self.is_viewed(i)).collect();
+        let batch = !viewed.is_empty() || self.changes.iter().any(|c| self.full_files.contains(&c.file));
+        if batch {
+            self.diff.show_only(Some(0));
+        }
+        for i in viewed {
+            self.diff.set_collapsed(i, true);
+        }
+        self.apply_context();
+        if batch {
+            self.diff.show_only(None);
+        }
+    }
+
     // ---- per frame ----
 
     /// Applies whatever arrived since the last frame. Returns whether anything changed.
@@ -1056,12 +1075,7 @@ impl State {
         self.changes = loaded.changes[range.clone()].to_vec();
         self.marks = loaded.marks[range.clone()].to_vec();
         self.symbols = loaded.symbols[range].to_vec();
-        for i in 0..self.changes.len() {
-            if self.is_viewed(i) {
-                self.diff.set_collapsed(i, true);
-            }
-        }
-        self.apply_context();
+        self.fold_loaded_files();
         // A live refresh keeps you on the file you were reading.
         if let (Some(file), Some(tx)) = (current, tx)
             && let Some(i) = self.changes.iter().position(|c| c == &file).or_else(|| self.changes.iter().position(|c| c.file == file.file))
@@ -1580,6 +1594,37 @@ mod tests {
         // The same files reloaded keep their marks; a new file order still maps by mark.
         s.show_changes(key, vec![change("b.rs"), change("c.rs")]);
         assert!(s.is_viewed(0) && !s.is_viewed(1));
+    }
+
+    /// Folding in one pass lands on the same rows as folding file by file, whichever files are
+    /// viewed or shown in full (the first and last included).
+    #[test]
+    fn a_load_folds_viewed_files_and_keeps_full_ones_open() {
+        let names = ["a.rs", "b.rs", "c.rs", "d.rs"];
+        let mut s = with_session();
+        s.apply_turns("ses_1", Ok(turns(1)));
+        let key = s.diff_key().unwrap();
+        s.show_changes(key.clone(), names.map(whole_change).to_vec());
+        for i in [0, 3] {
+            s.mark_viewed_quietly(i);
+        }
+        s.show_all_context(1);
+        let one_by_one = s.diff.row_count();
+        s.clear_changes();
+        s.show_changes(key.clone(), names.map(whole_change).to_vec());
+        assert_eq!(names.iter().enumerate().map(|(i, _)| s.diff.collapsed(i)).collect::<Vec<_>>(), [true, false, false, true]);
+        assert_eq!((s.hidden_lines(1), s.hidden_lines(2) > 0), (0, true));
+        assert_eq!((s.diff.only(), s.diff.row_count()), (None, one_by_one));
+
+        // A live refresh that adds a file keeps the folds and the file being read.
+        let mut tx = Tx::default();
+        s.go_to_file(2, &mut tx);
+        let mut more = vec![whole_change("0.rs")];
+        more.extend(names.map(whole_change));
+        s.apply_diff(key, Ok(prepare("ses_1", more)), Some(&mut tx));
+        assert_eq!(s.changes[s.current_file()].file, "c.rs");
+        assert_eq!((0..5).map(|i| s.diff.collapsed(i)).collect::<Vec<_>>(), [false, true, false, false, true]);
+        assert_eq!((s.diff.only(), s.hidden_lines(2)), (None, 0));
     }
 
     #[test]

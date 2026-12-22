@@ -752,6 +752,14 @@ fn change_for(changes: &[Change], step: &Step) -> Option<usize> {
     step.files.iter().find_map(|f| changes.iter().position(|c| c.file == *f))
 }
 
+/// A timeline row, and one with a second line of detail.
+const STEP_H: f32 = 36.0;
+const STEP2_H: f32 = 48.0;
+
+fn step_height(step: &Step) -> f32 {
+    if step.detail.is_empty() { STEP_H } else { STEP2_H }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn step_row(s: &State, k: &Kit, t: &Tokens, a: &Activity, i: usize, step: &Step, focus: bool, phase: Phase, last: bool) -> El {
     let picked = s.run_pick == Some(i) || (s.output_open && s.run_pick.is_none() && a.last_run() == Some(i));
@@ -792,7 +800,7 @@ fn step_row(s: &State, k: &Kit, t: &Tokens, a: &Activity, i: usize, step: &Step,
     let row_el = row()
         .key(format!("step-{i}"))
         .w_full()
-        .h(if step.detail.is_empty() { 36.0 } else { 48.0 })
+        .h(step_height(step))
         .px(8.0)
         .pt(7.0)
         .gap(10.0)
@@ -832,7 +840,7 @@ fn trailing_row(k: &Kit, key: &str, glyph: &'static Icon, words: &str, color: Co
     row()
         .key(key.to_owned())
         .w_full()
-        .h(36.0)
+        .h(STEP_H)
         .px(8.0)
         .pt(7.0)
         .gap(10.0)
@@ -865,20 +873,28 @@ fn activity_section(s: &State, k: &Kit, t: &Tokens) -> El {
             let between = a.between.filter(|_| live);
             let stopped = a.error.as_deref().filter(|_| !live);
             let n = a.steps.len();
-            let mut rows: Vec<El> = Vec::with_capacity(n + 1);
-            for (i, step) in a.steps.iter().enumerate() {
-                let last = i + 1 == n && between.is_none() && stopped.is_none();
-                rows.push(step_row(s, k, t, a, i, step, focus == Some(i), phase, last));
-            }
-            if let Some(what) = between {
-                rows.push(trailing_row(k, "between", &ic::BRAIN, what, t.accent, t.selected, true));
-            }
-            if let Some(why) = stopped {
-                rows.push(trailing_row(k, "stopped", &ic::WARNING, why, t.deleted, t.deleted_bg, false));
-            }
+            let total = n + usize::from(between.is_some()) + usize::from(stopped.is_some());
+            let (row_k, row_t) = (k.clone(), *t);
             // A growth stack: steps that arrive live grow in at the bottom (`State::apply_activity`
             // asks for it) and the pinned bottom glides with them instead of jumping.
-            list = list.child(col().key(ACTIVITY_ROWS).w_full().growth(GrowthSpec::default()).virtualize(40.0).children(rows));
+            list = list.child(col().key(ACTIVITY_ROWS).w_full().growth(GrowthSpec::default())
+                .virtual_rows(
+                    total,
+                    STEP_H,
+                    move |_: &State, i| if i < n { format!("step-{i}").into() } else if i == n && between.is_some() { "between".into() } else { "stopped".into() },
+                    move |s: &State, i| {
+                        let Some(a) = s.shown_activity() else { return el() };
+                        if let Some(step) = a.steps.get(i) {
+                            return step_row(s, &row_k, &row_t, a, i, step, focus == Some(i), phase, i + 1 == total);
+                        }
+                        match (between, &a.error) {
+                            (Some(what), _) if i == n => trailing_row(&row_k, "between", &ic::BRAIN, what, row_t.accent, row_t.selected, true),
+                            (_, Some(why)) => trailing_row(&row_k, "stopped", &ic::WARNING, why, row_t.deleted, row_t.deleted_bg, false),
+                            _ => el(),
+                        }
+                    },
+                )
+                .virtual_row_heights(|s: &State, i| s.shown_activity().and_then(|a| a.steps.get(i)).map_or(STEP_H, step_height)));
         }
     }
     col().key("activity").w_full().child(header).child(list)
@@ -935,29 +951,42 @@ fn files_section(s: &State, k: &Kit, t: &Tokens) -> El {
         };
         list = list.child(note(k, t, words));
     }
-    let current = s.current_file();
-    let at = s.current_line();
-    let outline = s.symbol_map;
-    if outline && total > 0 && s.symbols.iter().all(Vec::is_empty) {
+    if s.symbol_map && total > 0 && s.symbols.iter().all(Vec::is_empty) {
         list = list.child(symbols::none_found(k, t));
     }
-    for (i, change) in s.changes.iter().enumerate() {
-        // Only the target is filled: a selected symbol takes it, and its file keeps medium weight.
-        let on_symbol = outline && symbols::selected(at, i, file_symbols(s, i)).is_some();
-        let sel = if i == current && !on_symbol { Sel::Strong } else { Sel::None };
-        let children = outline && !file_symbols(s, i).is_empty();
-        list = list.child(file_row(s, k, t, i, change, sel, i == current, children));
-        if outline {
-            for row in symbols::rows(k, t, i, change, file_symbols(s, i), at) {
-                list = list.child(row);
-            }
-        }
+    if total > 0 {
+        let (row_k, row_t) = (k.clone(), *t);
+        // One row per file, its outline inside. Only the rows near the view are built.
+        list = list.child(col().key("file-rows").w_full().growth(GrowthSpec::default())
+            .virtual_rows(
+                total,
+                size::FILE_ROW_H,
+                |_: &State, i| format!("file-group-{i}").into(),
+                move |s: &State, i| s.changes.get(i).map_or_else(el, |change| file_group(s, &row_k, &row_t, i, change)),
+            )
+            .virtual_row_heights(|s: &State, i| {
+                let outline = s.changes.get(i).filter(|_| s.symbol_map).map_or(0.0, |c| symbols::rows_height(c, file_symbols(s, i)));
+                size::FILE_ROW_H + outline
+            }));
     }
     let mut pane = col().key("files").w_full().grow(1.0).shrink().min_h(120.0).child(header);
     if let Some(repo) = s.working_repo().filter(|_| s.edit_pick.is_none()) {
         pane = pane.child(text(format!("Git · {}", folder_name(repo))).font(k.ty.small_medium).color(t.text2).px(12.0).max_lines(1).help(repo.to_owned()));
     }
     pane.child(list)
+}
+
+/// A file in Changes, with its symbols under it while the outline is on.
+fn file_group(s: &State, k: &Kit, t: &Tokens, i: usize, change: &Change) -> El {
+    let current = i == s.current_file();
+    let symbols = if s.symbol_map { file_symbols(s, i) } else { &[] };
+    let at = s.current_line();
+    // Only the target is filled: a selected symbol takes it, and its file keeps medium weight.
+    let sel = if current && symbols::selected(at, i, symbols).is_none() { Sel::Strong } else { Sel::None };
+    col()
+        .w_full()
+        .child(file_row(s, k, t, i, change, sel, current, !symbols.is_empty()))
+        .children(symbols::rows(k, t, i, change, symbols, at))
 }
 
 fn file_row_key(i: usize, path: &str) -> String {
@@ -1356,5 +1385,133 @@ mod tests {
         assert_eq!(split_path("src/net/retry.rs"), ("src/net/", "retry.rs"));
         assert_eq!(split_path("README.md"), ("", "README.md"));
         assert_eq!(folder_name("/Users/me/code/app/"), "app");
+    }
+
+    // ---- long lists build only the rows near the view ----
+
+    const FRAME: f64 = 1.0 / 60.0;
+
+    fn patch(old: &str, new: &str) -> String {
+        format!("@@ -1,3 +1,3 @@\n pub fn run() {{\n-    {old}\n+    {new}\n }}\n")
+    }
+
+    /// The demo with `files` changed files (one changed function each) and `steps` finished steps.
+    fn long_lists(files: usize, steps: usize, outline: bool) -> rune::Runtime<State> {
+        use crate::model::Status;
+        let mut s = State::new(crate::viewed::Viewed::in_memory());
+        crate::fixture::demo(&mut s);
+        let changes = (0..files)
+            .map(|i| Change { file: format!("src/f{i}.rs"), patch: patch("old()", "new()").into(), additions: 1, deletions: 1, status: Status::Modified, truncated: false })
+            .collect();
+        s.show_changes(s.diff_key().expect("the demo has a turn"), changes);
+        s.show_activity(timeline(steps));
+        s.symbol_map = outline;
+        let mut rt = rune::Runtime::new(s, view, (1360.0, 860.0), rune::Env { system_dark: true, scale: 1.0 });
+        settle(&mut rt);
+        rt
+    }
+
+    /// Every other step has a second line, so rows differ in height.
+    fn timeline(steps: usize) -> Activity {
+        let row = |i: usize| activity::made_up(Kind::Search, &format!("Step {i}"), if i.is_multiple_of(2) { "" } else { "src/" }, activity::Status::Done, i as f64, &[]);
+        Activity { steps: (0..steps).map(row).collect(), ..Activity::default() }
+    }
+
+    fn settle(rt: &mut rune::Runtime<State>) {
+        rt.frame(0.0);
+        for _ in 0..30 {
+            rt.frame(FRAME);
+        }
+    }
+
+    fn built(rt: &rune::Runtime<State>, count: usize, key: impl Fn(usize) -> String) -> Vec<usize> {
+        (0..count).filter(|&i| rt.find(&key(i)).is_some()).collect()
+    }
+
+    fn file_key(i: usize) -> String {
+        file_row_key(i, &format!("src/f{i}.rs"))
+    }
+
+    fn click(rt: &mut rune::Runtime<State>, key: &str) {
+        let (x, y) = rt.find(key).unwrap_or_else(|| panic!("{key} isn't built"));
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        settle(rt);
+    }
+
+    #[test]
+    fn a_long_change_list_builds_a_window_and_its_last_row_works() {
+        for outline in [false, true] {
+            let mut rt = long_lists(300, 1, outline);
+            let top = built(&rt, 300, file_key);
+            assert!(top.first() == Some(&0) && top.len() < 100, "outline {outline}: built {} rows", top.len());
+            let (x, y) = rt.find(&file_key(0)).expect("the first row");
+            rt.wheel(x, y, -1_000_000.0);
+            settle(&mut rt);
+            let end = built(&rt, 300, file_key);
+            assert!(end.last() == Some(&299) && end.len() < 100, "outline {outline}: built {} rows", end.len());
+            click(&mut rt, &file_key(298));
+            assert_eq!(rt.state.current_file(), 298);
+            if outline {
+                click(&mut rt, "symbol-299-0");
+                assert_eq!(rt.state.current_line().map(|(file, _)| file), Some(299));
+            }
+        }
+    }
+
+    /// The heights given for rows that aren't built must match the ones they get.
+    #[test]
+    fn rows_are_as_tall_as_the_list_was_told() {
+        let mut rt = long_lists(3, 4, true);
+        rt.state.changes[1].truncated = true;
+        rt.invalidate();
+        settle(&mut rt);
+        let s = &rt.state;
+        for i in 0..3 {
+            let want = size::FILE_ROW_H + symbols::rows_height(&s.changes[i], file_symbols(s, i));
+            assert_eq!(rt.presented(&format!("file-group-{i}")).map(|p| p.0[3]), Some(want), "file {i}");
+        }
+        for (i, step) in s.activity.iter().flat_map(|a| &a.steps).enumerate() {
+            assert_eq!(rt.presented(&format!("step-{i}")).map(|p| p.0[3]), Some(step_height(step)), "step {i}");
+        }
+    }
+
+    #[test]
+    fn a_long_timeline_builds_a_window_and_follows_new_steps() {
+        let mut rt = long_lists(1, 300, false);
+        let key = |i: usize| format!("step-{i}");
+        let rows = built(&rt, 300, key);
+        assert!(rows.last() == Some(&299) && rows.len() < 100, "opens on the newest step; built {}", rows.len());
+        let bottom = rt.find("step-299").map(|p| p.1);
+        rt.state.show_activity(timeline(303));
+        rt.invalidate();
+        settle(&mut rt);
+        assert!(rt.find("step-302").map(|p| p.1).zip(bottom).is_some_and(|(now, was)| (now - was).abs() < 13.0), "still at the bottom");
+        // Scrolled up, it stays where the reader is.
+        let (x, y) = rt.find("step-302").expect("the newest row");
+        rt.wheel(x, y, 1_000_000.0);
+        settle(&mut rt);
+        let first = rt.find("step-0");
+        assert!(first.is_some());
+        rt.state.show_activity(timeline(305));
+        rt.invalidate();
+        settle(&mut rt);
+        assert_eq!(rt.find("step-0"), first);
+    }
+
+    /// Tab reaches symbol rows that weren't built when it started.
+    #[test]
+    fn tab_walks_past_the_built_rows() {
+        let mut rt = long_lists(200, 1, true);
+        assert!(rt.find("symbol-60-0").is_none());
+        let press = |key: rune::Key| rune::KeyEvent { key, mods: rune::Mods::default() };
+        for _ in 0..100 {
+            rt.key(press(rune::Key::Tab));
+            rt.frame(FRAME);
+        }
+        settle(&mut rt);
+        rt.key(press(rune::Key::Enter));
+        settle(&mut rt);
+        assert!(rt.state.current_line().is_some_and(|(file, _)| file > 60), "pressed {:?}", rt.state.current_line());
     }
 }
