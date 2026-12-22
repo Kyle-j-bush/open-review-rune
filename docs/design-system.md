@@ -1,6 +1,6 @@
 # Open Review: design system
 
-Dark first. Light is a fallback. The app is built on Rune and `rune-kit`, and it reuses OpenCode Desktop's tokens so it feels like the same family.
+**Dark only.** There is no light mode and there won't be one: the window, title bar, menus and tooltips stay dark whatever the system is set to. Don't add light values or read the system's setting. The app is built on Rune and `rune-kit`, and it reuses OpenCode Desktop's tokens so it feels like the same family.
 
 ## 0. Taste rules (read first)
 
@@ -10,7 +10,7 @@ Dark first. Light is a fallback. The app is built on Rune and `rune-kit`, and it
 | One focus point per pane | Each pane has one strong selected row. Everything else stays quiet. |
 | Words only when needed | 1–2 words that say exactly what happens (see §10). No taglines, helper paragraphs or emoji. |
 | Motion only as feedback | Only live indicators loop. Nothing blinks. |
-| Flair budget: 3 places, max | ① live pulse on running indicators. |
+| Flair budget: 3 places, max | ① live pulse on running indicators · ② one highlight on a jump to a file or symbol. |
 
 **Banned ("vibe coded" tells):** purple-blue gradients · glassmorphism or blur panels · cards with radius > 8 px · drop shadows on anything that isn't floating · sparkle/AI icons · emoji · centered hero empty states with paragraphs · colored icon tiles · ALL-CAPS labels with wide tracking · more than one accent hue · spinners that last longer than 300 ms (show skeleton rows instead).
 
@@ -26,9 +26,9 @@ Dark first. Light is a fallback. The app is built on Rune and `rune-kit`, and it
 
 | Piece | Use |
 | --- | --- |
-| Kit | `rune_theme_opencode::kit(dark).clone()` (Rune `themes/opencode`). This is OpenCode Desktop's v2 palette, type, radii and motion. |
+| Kit | `rune_theme_opencode::kit(true).clone()` (Rune `themes/opencode`). This is OpenCode Desktop's v2 palette, type, radii and motion. |
 | Fonts | `rune_theme_opencode::FONTS` + `FAMILIES` = Inter, IBM Plex Mono |
-| App-only tokens | `theme::Tokens`, built by `theme::tokens(dark)` and passed alongside the Kit. Holds pane fills, row selection, status and live colors. |
+| App-only tokens | `theme::Tokens`, built by `theme::tokens()` and passed alongside the Kit. Holds pane fills, row selection, status and live colors. |
 | Diff pane | `rune_kit::DiffView` + `DiffLook::from_kit(&kit)` with the setters in §3.4 |
 | Components | `SegmentedControl`, `DiffView`, `Markdown`, `AnsiLog`; app-built panes, rows, badges, key chips and icon buttons. Activity and Changes use `virtual_rows`. |
 | Motion | `tok::motion` presets (`SNAP`, `SETTLE`), live opacity cycle and Activity growth stack |
@@ -43,65 +43,65 @@ Dark first. Light is a fallback. The app is built on Rune and `rune-kit`, and it
 
 ### 3.1 Surfaces, text, accent (`Tokens` + Kit)
 
-| Token | Dark | Light | Notes |
-| --- | --- | --- | --- |
-| `pane.nav` (sessions) | `#111111` | `#F7F7F7` | darkest = recedes |
-| `pane.list` (turns + files) | `#141414` | `#FAFAFA` | |
-| `pane.diff` = `c.bg_base` | `#161616` | `#FFFFFF` | the work area |
-| `raised` (toolbar control, popover) = `layer_01` | `#242424` | `#FAFAFA` | |
-| `hover` = `c.hover` | `#FFFFFF0F` | `#0000000A` | |
-| `row.selected` (current Changes row) | `#1B213D` + 2 px bar `#7698FD` | `#E7EBFE` + 2 px bar `#3B5CF6` | solid fill; selected controls can use the fill without the bar |
-| `row.selected.idle` (quiet selection in menus) | `#FFFFFF0F`, bar `#999999` | `#0000000A`, bar `#5C5C5C` | `hover` fill, `text3` bar |
-| `border` | `#FFFFFF14` | `#00000014` | 1 px dividers and outlines |
-| `text.primary` / `secondary` / `tertiary` | `#FAFAFA` / `#AEAEAE` / `#999999` | `#161616` / `#5C5C5C` / `#5C5C5C` | `text` / `text2` / `text3`; Diff has its own faint ink |
-| `accent` (glyphs, bars) | `#7698FD` | `#3B5CF6` | the only accent hue |
-| `accent.fill` (+ white text, 5.2:1) | `#3B5CF6` | `#3B5CF6` | primary button |
-| Focus ring (symbol rows, separators) | `#7698FD`, 2 px inset | `#3B5CF6`, 2 px inset | `accent`, offset −2 px, keyboard focus only |
-| `live` (running dot) | `#7698FD` | `#3B5CF6` | §8 pulse |
-| `gap` (folded unchanged lines) | `#181D2A` | `#F3F5FA` | gap bars; matches `diff_look`'s gap |
-| `added_bg` / `deleted_bg` | `#16261C` / `#2F1C1C` | `#EAF7EE` / `#FEF2F3` | new and old signatures use the same line tints as the diff |
+| Token | Color | Notes |
+| --- | --- | --- |
+| `pane.nav` (sessions) | `#111111` | darkest = recedes |
+| `pane.list` (turns + files) | `#141414` | |
+| `pane.diff` = `c.bg_base` | `#161616` | the work area |
+| `raised` (toolbar control, popover) = `layer_01` | `#242424` | |
+| `hover` = `c.hover` | `#FFFFFF0F` | |
+| `row.selected` (current Changes row) | `#1B213D` + 2 px bar `#7698FD` | solid fill; selected controls can use the fill without the bar |
+| `row.selected.idle` (quiet selection in menus) | `#FFFFFF0F`, bar `#999999` | `hover` fill, `text3` bar |
+| `border` | `#FFFFFF14` | 1 px dividers and outlines |
+| `text.primary` / `secondary` / `tertiary` | `#FAFAFA` / `#AEAEAE` / `#999999` | `text` / `text2` / `text3`; Diff has its own faint ink |
+| `accent` (glyphs, bars) | `#7698FD` | the only accent hue |
+| `accent.fill` (+ white text, 5.2:1) | `#3B5CF6` | primary button |
+| Focus ring (symbol rows, separators) | `#7698FD`, 2 px inset | `accent`, offset −2 px, keyboard focus only |
+| `live` (running dot) | `#7698FD` | §8 pulse |
+| `gap` (folded unchanged lines) | `#181D2A` | gap bars; matches `diff_look`'s gap |
+| `added_bg` / `deleted_bg` | `#16261C` / `#2F1C1C` | new and old signatures use the same line tints as the diff |
 
 ### 3.2 Status (file rows, counts)
 
-| Status | Glyph (shape carries meaning) | Dark | Light |
-| --- | --- | --- | --- |
-| Added | `+` in 12 px glyph slot | `#6BD586` | `#167A3A` |
-| Modified | `●` 6 px dot | `#F2CF76` | `#8A6508` |
-| Deleted | `−` in 12 px glyph slot | `#F17471` | `#B82D35` |
+| Status | Glyph (shape carries meaning) | Color |
+| --- | --- | --- |
+| Added | `+` in 12 px glyph slot | `#6BD586` |
+| Modified | `●` 6 px dot | `#F2CF76` |
+| Deleted | `−` in 12 px glyph slot | `#F17471` |
 
 Counts are `+12` and `−3`, mono with tabular figures, in add/del colors. A zero count is hidden, not shown as `+0`.
 
 ### 3.3 Color-blind palette (planned)
 
-Swaps green for blue and red for orange in §3.2 and §3.4. The glyphs stay. Dark: add line `#1C213A`, gutter `#202850`, word `#3E4E84`, bar `#7698FD` · del line `#34231A`, gutter `#462A1C`, word `#79452A`, bar `#FF8648`. Light: add `#EFF2FE` / `#E4E8FE` / `#C8D1FC`, bar `#2C47C8` · del `#FEF4EE` / `#FDEBE2` / `#FAD5C1`, bar `#B35624`.
+Swaps green for blue and red for orange in §3.2 and §3.4. The glyphs stay. Add line `#1C213A`, gutter `#202850`, word `#3E4E84`, bar `#7698FD` · del line `#34231A`, gutter `#462A1C`, word `#79452A`, bar `#FF8648`.
 
 ### 3.4 Diff → `DiffLook` setters
 
-| `DiffLook` field (setter) | Dark | Light |
-| --- | --- | --- |
-| `bg` | `#161616` | `#FFFFFF` |
-| `text` | `#FAFAFA` | `#161616` |
-| `muted` | `#AEAEAE` | `#5C5C5C` |
-| `faint` (context line numbers, `@@`) | `#8A8A8A` | `#6B6B6B` |
-| `border` | `#FFFFFF14` | `#00000014` |
-| `header(bg)` | `#1D1D1D` | `#FAFAFA` |
-| `hover` | `#FFFFFF0A` | `#00000008` |
-| `added(line, gutter, word)` | `#16261C`, `#173221`, `#29643C` | `#EAF7EE`, `#D9F1E1`, `#B5E3C5` |
-| `added_bar` / `added_number` / `added_count` | `#6BD586` / `#8CCB9C` / `#6BD586` | `#198B43` / `#167A3A` / `#167A3A` |
-| `removed(line, gutter, word)` | `#2F1C1C`, `#402021`, `#6A292C` | `#FEF2F3`, `#FDE5E6`, `#FBCED1` |
-| `removed_bar` / `removed_number` / `removed_count` | `#F17471` / `#E39A98` / `#F17471` | `#B82D35` / `#B82D35` / `#B82D35` |
-| `gap(bg)` (hunk header, folded rows) | `#181D2A` | `#F3F5FA` |
-| `separator(bg)` | `#222222` | `#F5F5F5` |
-| `empty(bg)` (split placeholder) | `#1C1C1C` | `#FAFAFA` |
-| `selected(line, gutter)` (selected lines, and the line a symbol jump landed on) | `#1D233E`, `#212B59` | `#E7EBFE`, `#D8DEFD` |
-| `selection` | `#3B5CF659` | `#3B5CF63D` |
-| `accent(bg, icon)` | `#3B5CF6`, `#FFFFFF` | `#3B5CF6`, `#FFFFFF` |
-| `code_font` | inherited from `DiffLook::from_kit` | same |
+| `DiffLook` field (setter) | Color |
+| --- | --- |
+| `bg` | `#161616` |
+| `text` | `#FAFAFA` |
+| `muted` | `#AEAEAE` |
+| `faint` (context line numbers, `@@`) | `#8A8A8A` |
+| `border` | `#FFFFFF14` |
+| `header(bg)` | `#1D1D1D` |
+| `hover` | `#FFFFFF0A` |
+| `added(line, gutter, word)` | `#16261C`, `#173221`, `#29643C` |
+| `added_bar` / `added_number` / `added_count` | `#6BD586` / `#8CCB9C` / `#6BD586` |
+| `removed(line, gutter, word)` | `#2F1C1C`, `#402021`, `#6A292C` |
+| `removed_bar` / `removed_number` / `removed_count` | `#F17471` / `#E39A98` / `#F17471` |
+| `gap(bg)` (hunk header, folded rows) | `#181D2A` |
+| `separator(bg)` | `#222222` |
+| `empty(bg)` (split placeholder) | `#1C1C1C` |
+| `selected(line, gutter)` (selected lines, and the line a symbol jump landed on) | `#1D233E`, `#212B59` |
+| `selection` | `#3B5CF659` |
+| `accent(bg, icon)` | `#3B5CF6`, `#FFFFFF` |
+| `code_font` | inherited from `DiffLook::from_kit` |
 
 **Contrast (WCAG ratios, computed):**
-- Primary text: dark 15.2:1 on add line, 15.4:1 on del line, 6.8:1 on add word, 10.2:1 on del word. Light: 12.7:1 or more on all four.
-- Line numbers on tinted gutters: dark 7.4:1 (add) and 6.5:1 (del); light 4.5:1 (add) and 5.1:1 (del).
-- `faint`: 4.9:1 on the dark hunk row, 4.9:1 on the light one.
+- Primary text: 15.2:1 on add line, 15.4:1 on del line, 6.8:1 on add word, 10.2:1 on del word.
+- Line numbers on tinted gutters: 7.4:1 (add) and 6.5:1 (del).
+- `faint`: 4.9:1 on the hunk row.
 - Some syntax colors drop below 4.5:1 on word fills (for example, OpenCode's `#707070` operator scores 1.4:1). `DiffView` already runs every span through `legible(.., floor = 4.5)`, so keep word fills dark enough that the fix-up stays small.
 - Add vs delete differ only slightly in brightness, so color alone fails 1.4.1. The `+`/`−` gutter glyph and the 3 pt bar are what make them distinguishable.
 
@@ -160,19 +160,20 @@ Use OpenCode's Inter and IBM Plex Mono. Reserve 15 / 600 for the current action 
 | **File row** | 26 px. [status glyph centred at x = 16] `name` at x = 32, primary (medium while current) + `dir/` tertiary (the directory truncates first, from the middle) · **API risk** tag when the file removes or re-signs public API (nothing for other public changes) · `+N −M` ending at x = 284. No checkbox: rows stay one tap target. Rest on `list`: hover brightens the directory to primary, no fill. Current file (no symbol selected): `row.selected` + 2×16 accent rail at x = 0. While one of its symbols is selected it has no fill and no rail, only the medium name. Viewed (`v`): name drops to secondary and the file folds in the diff. |
 | **Symbol outline** (`⇧ M`, or the Files header's Symbols toggle) | Changes becomes an outline: every file row stays, in the same order with the same counts, and its changed symbols follow it in diff order (top to bottom as the diff shows them, old and new side together). A 1 px `border` guide runs at x = 16 from under the file's status glyph (y = 20) down its symbols and turns right 6 px at y = 12 on the last one; the selection fill hides it. Files with no symbols stay as plain rows, so the review order holds. No group headers, no tallies. Off: just the file rows. Jumping keeps the target in view: the pane scrolls the file row, then the symbol row, into view (`Tx::scroll_into_view_in("files", …)`). |
 | **Symbol row** | 24 px, radius 4, one line: `line · kind · name`, all mono 12 (§4). No `New`: new-side lines are implicit. Name middle-elides to x = 284, or x = 236 with a trailing word. Trailing word (12 / 400, baseline-aligned with the name): `Body` (secondary) for a body change; `Added` (`added`) in a mixed file; nothing in an added file, where the file's `+` already says it. **40 px** when the row needs a second line (y = 21, x = 64): `Signature changed` (secondary) or `Removed` (`deleted`). Only removals point at old lines: the number turns `deleted` and a quiet `Old` (12 / 400 tertiary) sits under it, right-aligned to the same edge. Removed or re-signed public API adds the **API risk** tag at the right of the second line. States: rest transparent on `list` · hover (pointer only) brightens number and kind to primary, keeps a removal's red, no fill · selected (the current target: `target` is this file and line and you haven't scrolled away) `row.selected` + 2×16 accent rail at x = 0, centred · keyboard focus 2 px inset accent ring (`focus_ring(2, −2, accent)`, radius 4), no fill. Focusable button: click, Space or Return jumps (`press_on_return`), unfolding a folded file. Hover help: the declaration, or two rows `Before  …` / `After  …` for a new signature (Rune's tooltip, under the row, kept inside the window). Accessible label: `src/net/backoff.rs, new line 17, fn Backoff::next, Signature changed, API risk` (always the side, `Added` and `Body changed` in full). |
-| **API risk tag** | No box: ⚠ `WARNING` icon 12 + 4 gap + "API risk" 12 / 500 (line height 16), both `deleted` (`#F17471` / `#B82D35`). Shape and words carry it, not color alone. Before the counts on a file row; at the right of a symbol's second line. Help: "Callers of this public API may break" on symbols, "N changes may break callers" on files. |
+| **API risk tag** | No box: ⚠ `WARNING` icon 12 + 4 gap + "API risk" 12 / 500 (line height 16), both `deleted` (`#F17471`). Shape and words carry it, not color alone. Before the counts on a file row; at the right of a symbol's second line. Help: "Callers of this public API may break" on symbols, "N changes may break callers" on files. |
 | **Diff toolbar** | ‹ File 1 of 5 › (‹ Patch 1 of 5 › for saved edits) · spacer · `SegmentedControl` [Inline \| Side by side] · `SegmentedControl` [Diff \| Map \| Both]. Height 36. One toolbar spans both halves of Both. Hide Inline / Side by side in Map, and when the toolbar is under 480 px wide (`s` still works). "File N" is the current file: where navigation last put you while it's on screen, else the file at the top. No global whole-file switch: context is per file. |
 | **Toggle button** | 24 px, radius 6, `small_medium` words. Off: `raised` fill, `border`, primary words. On: `row.selected` fill, 1 px accent border, accent words. Set `checked`. Use for views that stay on (Agent reply); never for one-off actions. |
-| **File header** | 28 px `raised`: fold chevron · status glyph · path, then while a symbol jump's line is current in this file `:17 · Backoff::next` (`old :12 · name` for an old-side line; 12 / 400 tertiary, tabular line; the name elides first, the line stays) · counts · "Truncated" tag · at the right the context button. |
+| **File header** | 28 px `raised`: fold chevron · status glyph · path, then while a symbol jump's line is current in this file `:17 · Backoff::next` (`old :12 · name` for an old-side line; 12 / 400 tertiary, tabular line; the name elides first, the line stays) · counts · "Truncated" tag · at the right the context button. A file jump frames the header in `accent` (4 px, 8 px at left) and fills the space after the path. Text stays on `raised`. A 5 px accent rail runs down the file beside the 3 px change bars. A repeat click restarts the highlight. Symbol jumps frame the symbol instead (Symbol frame). |
 | **Context button** | Ghost button in the file header: 24 px, radius 6, padding 8, expand glyph 14 px + `small_medium` words, both `text2`; `hover` fill. **Show full file** while any unchanged lines are folded (tooltip "Show N unchanged lines  f"); **Changes only** (collapse glyph) once they're all open. Absent when there's nothing to fold (small, new or deleted files), when OpenCode sent only part of the file, and while the file is folded. `f` does the same for the current file. |
-| **Gap bar** | A folded range of unchanged lines: 32 px, `gap` fill (`#181D2A` dark, `#F3F5FA` light), `hover` on hover, pointer cursor. The whole bar is one button: expand glyph 14 px `text2` · "Show N unchanged lines" `small_medium` `text2` · the next hunk's header `small` `text3`. Opens the whole range in place; the reader's row stays put. Ranges without the file's full text keep Rune's plain "N unchanged lines" count with no button. |
+| **Gap bar** | A folded range of unchanged lines: 32 px, `gap` fill (`#181D2A`), `hover` on hover, pointer cursor. The whole bar is one button: expand glyph 14 px `text2` · "Show N unchanged lines" `small_medium` `text2` · the next hunk's header `small` `text3`. Opens the whole range in place; the reader's row stays put. Ranges without the file's full text keep Rune's plain "N unchanged lines" count with no button. |
 | **Activity details** | A selected step uses the file view. Agent reply in the Activity header opens the latest assistant message as selectable Markdown. Grouped reads and searches use the file toolbar’s arrow positions. Commands show the input above the output and a status badge with the exit code when available. Back to changes restores the diff. In Both they take the diff's half and the Map stays; in Map they cover it. |
 | **Time and change bars** | Each stage shows its share of elapsed time. Under each file’s counts, a 32 × 3 px track shows additions followed by deletions, scaled to the most changed file in the list. |
 | **Resize separator** | 12 px hit area, centered 1 px `border` rule and a 32 × 3 px `text3` grip (rotated for a vertical separator). `hover` fill and axis-matched resize cursor. Drag between Activity and Changes to resize heights; between Changes and diff, or Map and diff, to resize widths (heights when Map and diff stack). `Esc` restores the size before the drag. "Resize Changes and diff" and "Resize Map and diff" take keyboard focus with a 2 px ring and move 24 px per arrow key. |
 | **Hunk header** | `gap` bg, full width, 24 tall: `@@ −12,7 +12,9 @@` faint + function context muted. Clicking expands the hidden lines (`FoldRow::Summary`). |
 | **Diff line (unified)** | old # · new # · `+`/`−`/space · code. 3 pt bar at the left edge on changed lines. |
 | **Diff line (split)** | old # · code ‖ new # · code. 1 px center `border`. The side with no line shows `empty`. |
-| **Marked line** (symbol jump) | `DiffView::marked_line` on the exact file, side and line a symbol row jumped to: `selected(line, gutter)` fill (dark `#1D233E` / `#212B59`, light `#E7EBFE` / `#D8DEFD`), and an accent bar on a context line (changed lines keep their `+`/`−` bar and glyph). Only one side is marked in split view. Clears with the selection when you scroll the line away or navigate elsewhere. |
+| **Symbol frame** (symbol jump, from the Map or the outline) | One `accent` box around the whole symbol in the diff, from its declaration to the end of its body: 3 px, 6 px at left, beside the 3 px change bars, as wide as the pane. The declaration row gets a 35% `accent` wash. Lines removed inside it and folds are in the box; side by side, it spans both sides. When only part of the file is there (saved edits, truncated patches), it frames the declaration line. It fades (§8) and the marked line stays. |
+| **Marked line** (symbol jump) | `DiffView::marked_line` on the exact file, side and line a symbol row jumped to: `selected(line, gutter)` fill (`#1D233E` / `#212B59`), and an accent bar on a context line (changed lines keep their `+`/`−` bar and glyph). Only one side is marked in split view. Clears with the selection when you scroll the line away or navigate elsewhere. |
 | **Keyboard hint bar** | 24 px, `pane.nav` bg, bottom of window. A key chip + short label: `j k` File · `n p` Hunk · `v` Mark viewed · `s` Side by side (Inline when split) · `m` Map · `⇧ M` Symbols · `f` Full file (Changes only when the current file is open). In Map, show only `m` Diff · `\` Both · `⇧ M` Symbols, and `Esc` All files while a file is focused. In Both, show the diff's hints with `m` Diff · `\` Map only in place of `m` Map · `⇧ M` Symbols, so the bar still fits at 960 px; in activity details, show `Esc` Back and `j k` Result when there are multiple results. Then `o` Output if there is a command · `t` Turns · `, .` Width, and `?` All keys at the right (Hide keys while open). |
 
 ### Map
@@ -221,6 +222,7 @@ Links match by name inside changed files only. Unclear matches are left out, and
 | What | Preset | Reduced motion |
 | --- | --- | --- |
 | Row selection / hover tint | No explicit transition | instant |
+| Jump to a file (click, `j`/`k`, toolbar arrows) or a symbol (Map, outline) | Once the header or declaration is visible, hold the band and rail, or the frame, at full strength for 500 ms, then fade out over 650 ms (`EASE_OUT`) | hold still for 1.15 s, then clear instantly |
 | Diff layout switch (toolbar) | `SNAP` 0.25 s | instant |
 | Diff / Map / Both switch, separators | none | instant |
 | Live indicators (flair ①) | opacity 1 → 0.35 → 1, 1.6 s, loops only while running; session dot, review status, live stage and Activity glyph | static at full opacity |

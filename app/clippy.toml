@@ -1,2 +1,5 @@
 allow-unwrap-in-tests = true
 allow-expect-in-tests = true
+disallowed-methods = [
+    { path = "rune::Cx::system_dark", reason = "Open Review is dark only" },
+]

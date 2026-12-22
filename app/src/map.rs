@@ -202,6 +202,19 @@ fn source(first: &Change, last: &Change) -> Option<Source> {
     Some(Source { lang, old, new, was, now })
 }
 
+/// The last line of the symbol declared on `line`, when the patch holds the whole file.
+pub fn last_line(change: &Change, line: u32, old_side: bool) -> Option<u32> {
+    let (lang, name) = supported(&change.file)?;
+    let (old, new, whole) = sides(&change.patch);
+    if !whole || change.truncated {
+        return None;
+    }
+    let side = side(name, if old_side { old } else { new })?;
+    let symbol = symbols(&side, lang).into_iter().find(|s| s.line == line)?;
+    let above = side.text.get(..symbol.text.end)?.trim_end().bytes().filter(|b| *b == b'\n').count();
+    Some(line.max(u32::try_from(above).ok()? + 1))
+}
+
 /// What linking needs to know about an item.
 struct Node {
     lang: Lang,
@@ -347,6 +360,7 @@ pub fn build(changes: &[Change], symbols: &[Vec<SymbolChange>]) -> Map {
     let mut nodes: Vec<Vec<Option<Node>>> = Vec::new();
     let mut others: Vec<Other> = Vec::new();
     let mut imported: HashMap<&str, HashSet<String>> = HashMap::new();
+    let mut passed: HashMap<&str, HashSet<String>> = HashMap::new();
     for path in order {
         let at = &patches[path];
         let (first, last) = (at[0], at[at.len() - 1]);
@@ -376,6 +390,7 @@ pub fn build(changes: &[Change], symbols: &[Vec<SymbolChange>]) -> Map {
             Some(s) => {
                 if s.lang == Lang::Script {
                     imported.insert(path, &imports(&s.old.code) | &imports(&s.new.code));
+                    passed.insert(path, passed_on(path, &s.old).chain(passed_on(path, &s.new)).collect());
                 }
                 let on_cards: HashSet<&str> = items.iter().zip(&found).filter(|(_, n)| !n.as_ref().is_some_and(|n| n.test))
                     .map(|(item, n)| n.as_ref().map_or(item.change.name.as_str(), |n| &n.scanned)).collect();
@@ -409,7 +424,7 @@ pub fn build(changes: &[Change], symbols: &[Vec<SymbolChange>]) -> Map {
         nodes.push(found);
     }
     let unclear;
-    (map.edges, map.users, unclear) = links(changes, &map.cards, &nodes, &others, &imported);
+    (map.edges, map.users, unclear) = links(changes, &map.cards, &nodes, &others, &imported, &passed);
     for (c, i) in unclear {
         map.cards[c].items[i].unclear = true;
     }
@@ -463,6 +478,8 @@ struct Place<'a> {
     name: &'a str,
     /// What its file imports, when that's known. A script without any shares its globals.
     imports: Option<&'a HashSet<String>>,
+    /// The namespaces each file only passes on.
+    passed: &'a HashMap<&'a str, HashSet<String>>,
 }
 
 /// Which changed symbol a name means.
@@ -486,7 +503,7 @@ fn find(r: &str, uses: &Uses, place: &Place, named: &[(At, &Node)], cards: &[Car
         } else if let Some((head, _)) = r.split_once('.') {
             // `x.name()` is a method. `design.name()` is the one in design.py, and `SessionBlob.name()`
             // the one in session/blob.ts.
-            if head.is_empty() { method } else { !method && in_module(home(*at), head, n.lang) }
+            if head.is_empty() { method } else { !method && in_module(home(*at), head, n.lang) && !place.passed.get(home(*at)).is_some_and(|p| p.contains(head)) }
         } else {
             n.lang == Lang::Go || !method
         }
@@ -541,9 +558,21 @@ fn in_module(path: &str, head: &str, lang: Lang) -> bool {
     lang == Lang::Script && head.starts_with(|c: char| c.is_ascii_uppercase()) && plain(head).ends_with(&plain(name))
 }
 
+/// The namespaces a script passes on from other modules: `Schema` in `export * as Schema from "pkg"`.
+/// `export * as Blob from "./blob"` in blob.ts names the file itself.
+fn passed_on(path: &str, side: &Side) -> impl Iterator<Item = String> {
+    let own = module(path).to_owned();
+    side.text.lines().filter_map(move |l| {
+        let (name, from) = l.trim().strip_prefix("export * as ")?.split_once(" from ")?;
+        let from = from.trim().trim_end_matches(';').trim_matches(['"', '\'']);
+        (!from.starts_with('.') || module(from.trim_start_matches(['.', '/'])) != own).then(|| name.trim().to_owned())
+    })
+}
+
 /// Who uses whom among the changed symbols, before and after, who else uses them now, and which
-/// ones are mentioned by a name that can't settle it. `imported` holds each file's imports.
-fn links(changes: &[Change], cards: &[Card], nodes: &[Vec<Option<Node>>], others: &[Other], imported: &HashMap<&str, HashSet<String>>) -> (Vec<Edge>, Vec<User>, BTreeSet<At>) {
+/// ones are mentioned by a name that can't settle it. `imported` holds each file's imports, and
+/// `passed` the namespaces it only passes on.
+fn links(changes: &[Change], cards: &[Card], nodes: &[Vec<Option<Node>>], others: &[Other], imported: &HashMap<&str, HashSet<String>>, passed: &HashMap<&str, HashSet<String>>) -> (Vec<Edge>, Vec<User>, BTreeSet<At>) {
     let all = || nodes.iter().enumerate().flat_map(|(c, items)| items.iter().enumerate().filter_map(move |(i, n)| Some(((c, i), n.as_ref()?))));
     let mut by_name: HashMap<(Lang, &str), Vec<(At, &Node)>> = HashMap::new();
     for (at, n) in all() {
@@ -554,7 +583,7 @@ fn links(changes: &[Change], cards: &[Card], nodes: &[Vec<Option<Node>>], others
         .flat_map(|(c, items)| items.iter().enumerate().filter(|(_, n)| n.is_none()).map(move |(i, _)| (c, i))).collect();
     // What the code at a place uses, with the line of the first mention.
     let mut used = |path: &str, lang: Lang, name: &str, uses: &Uses, side: usize| -> BTreeMap<At, u32> {
-        let place = Place { path, lang, name, imports: imported.get(path) };
+        let place = Place { path, lang, name, imports: imported.get(path), passed };
         let mut out = BTreeMap::new();
         for (r, &line) in uses {
             let Some(named) = by_name.get(&(lang, short_name(r))) else { continue };
@@ -1144,6 +1173,17 @@ mod tests {
     }
 
     #[test]
+    fn a_symbol_ends_where_its_body_does() {
+        let patch = "@@ -1,4 +1,7 @@\n pub fn a() {\n-    old(\"}\");\n+    // }\n+    if x {\n+        new();\n+    }\n }\n fn b() {}\n";
+        let c = change("a.rs", patch);
+        assert_eq!((last_line(&c, 1, false), last_line(&c, 1, true), last_line(&c, 7, false)), (Some(6), Some(3), Some(7)));
+        assert_eq!(last_line(&c, 3, false), None, "nothing is declared there");
+        assert_eq!(last_line(&change("a.rs", &patch.replace("-1,4 +1,7", "-9,4 +9,7")), 9, false), None, "part of a file");
+        let py = change("a.py", "@@ -0,0 +1,5 @@\n+def a():\n+    pass\n+\n+def b():\n+    pass\n");
+        assert_eq!(last_line(&py, 1, false), Some(2), "without the blank line after it");
+    }
+
+    #[test]
     fn script_imports_and_strings() {
         let got = declarations("a.ts", "import type Foo from './foo'\nexport const hello = 'hi'\nexport function next() {}");
         assert_eq!(got, [("hello".into(), 2), ("next".into(), 3)]);
@@ -1341,6 +1381,18 @@ mod tests {
         got.sort();
         assert_eq!(got, [("S::c", "S::d", Link::Added), ("a", "build", Link::Added), ("a", "size::WIDE", Link::Added), ("b", "pick_one", Link::Added), ("local", "build", Link::Added)]);
         assert!(map.edges.iter().all(|e| map.item(e.from).unwrap().change.name != "a" || e.to.0 == 0), "theme's build");
+    }
+
+    #[test]
+    fn a_namespace_passed_on_from_elsewhere_is_not_this_file() {
+        let links = |from: &str| {
+            let map = mapped(&[
+                change("session/blob.ts", &format!("@@ -0,0 +1,2 @@\n+export * as SessionBlob from \"{from}\"\n+export const ID = 1\n")),
+                change("session/user.ts", "@@ -0,0 +1,2 @@\n+import { SessionBlob } from './blob'\n+export const right = () => SessionBlob.ID\n"),
+            ]);
+            map.edges.len()
+        };
+        assert_eq!([links("./blob"), links("./blob.js"), links("@opencode/schema/session")], [1, 1, 0]);
     }
 
     #[test]

@@ -59,7 +59,7 @@ Kit {
 }
 ```
 
-Open Review adjusts `k.c.text_faint` for each appearance (`app/src/theme.rs:87`).
+Open Review is dark only: it builds `kit(true)` once per view, adjusts `k.c.text_faint` (`app/src/theme.rs`) and holds the window to `ColorScheme::Dark`. The light-mode advice below is for other apps.
 
 Semantic text roles: `k.role_color(TextRole::Link)`; override with `k.roles.link = Some(color)` (`tokens/kit/helpers.rs:82`).
 

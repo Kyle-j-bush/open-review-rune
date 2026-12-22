@@ -28,7 +28,7 @@ The builds are unsigned. On macOS, right-click → **Open** the first time. On W
 
 ![The Map beside the diff: a function picked on the Map, with what uses it and what it uses underneath, and its call marked in the diff](docs/open-review-both.png)
 
-- **Symbols** (`⇧ M`, or `</>` in the Changes header): Changes becomes an outline. Under each file are the functions and types it changed, in diff order, one line each: line number, kind and name (`17 fn Backoff::next`). A body change says **Body** at the right; a new signature or a removal gets a second line (**Signature changed**, or **Removed** with its old line number in red). In a new file every symbol is new, so it just lists them. A public symbol that was removed or re-signed gets an **API risk** tag; hover a changed signature to see before and after. Click a symbol (or Tab to it and press Return) to jump there: the line is marked in the diff and the file header says `:17 · Backoff::next`. It reads Rust, TypeScript/JavaScript, Python, Go, Swift and Kotlin straight from the patch, in microseconds per file, with no model.
+- **Symbols** (`⇧ M`, or `</>` in the Changes header): Changes becomes an outline. Under each file are the functions and types it changed, in diff order, one line each: line number, kind and name (`17 fn Backoff::next`). A body change says **Body** at the right; a new signature or a removal gets a second line (**Signature changed**, or **Removed** with its old line number in red). In a new file every symbol is new, so it just lists them. A public symbol that was removed or re-signed gets an **API risk** tag; hover a changed signature to see before and after. Click a symbol (or Tab to it and press Return) to jump there: a blue frame shows the whole function for a moment, its line stays marked in the diff and the file header says `:17 · Backoff::next`. It reads Rust, TypeScript/JavaScript, Python, Go, Swift and Kotlin straight from the patch, in microseconds per file, with no model.
 
 ![Changes as a symbol outline, with the jumped-to line marked in the diff](docs/open-review-symbols.png)
 
@@ -44,9 +44,9 @@ Click a command to see its full, selectable shell input and recent output. Press
 
 Drag the divider between Activity and Changes to resize them vertically, or the divider beside the diff to resize the whole left column. Open Review remembers the column width between launches.
 
-| Click an edit to see just its files | Ranges and light theme |
+| Click an edit to see just its files | A range of turns |
 | --- | --- |
-| [![One edit selected](docs/open-review-edit.png)](docs/open-review-edit.png) | [![Two turns, light theme](docs/open-review-range.png)](docs/open-review-range.png) |
+| [![One edit selected](docs/open-review-edit.png)](docs/open-review-edit.png) | [![Two turns selected](docs/open-review-range.png)](docs/open-review-range.png) |
 
 **All changes** or `Esc` goes back to the full turn. If a turn's snapshot is empty (for example, the session edited files outside its folder), Open Review shows **Saved edits**: the patches recorded for each edit, including subagents'. Edits made by shell commands can be missing there.
 

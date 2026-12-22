@@ -826,7 +826,7 @@ mod tests {
     fn opened(scene: fn(&mut State), view: View) -> rune::Runtime<State> {
         let mut s = State::new(crate::viewed::Viewed::in_memory());
         scene(&mut s);
-        let mut rt = rune::Runtime::new(s, crate::ui::view, (1360.0, 860.0), rune::Env { system_dark: true, scale: 1.0 });
+        let mut rt = rune::Runtime::new(s, crate::ui::view, (1360.0, 860.0), rune::Env { system_dark: false, scale: 1.0 });
         settle(&mut rt);
         rt.state.show(view, &mut Tx::default());
         let (changes, symbols) = (rt.state.changes.clone(), rt.state.symbols.clone());
@@ -851,6 +851,20 @@ mod tests {
         rt.state.on_key(&rune::KeyEvent { key, mods: rune::Mods::default() }, &mut tx);
         rt.invalidate();
         settle(rt);
+    }
+
+    #[test]
+    fn a_card_highlights_the_header_after_reopening_the_diff() {
+        let mut rt = opened(crate::fixture::linked, View::Map);
+        let c = card(&rt, "client.rs");
+        click(&mut rt, &format!("map-card-{c}"));
+        assert_eq!(rt.state.view(), View::Diff);
+        assert!(rt.presented("jump-mark").is_none());
+        for id in rt.core_mut().take_after_presented() {
+            rt.core_mut().answer_after_presented(id, rune::PresentedOutcome::Presented(None));
+        }
+        settle(&mut rt);
+        assert_eq!(rt.presented("jump-mark").unwrap().1, 1.0);
     }
 
     #[test]
@@ -919,6 +933,46 @@ mod tests {
         let hidden = (0..9).find(|i| !folded.contains(i)).expect("one is folded");
         let (rows, more) = shown_rows(&map.cards[0], false, Some(hidden));
         assert!(rows.contains(&hidden) && rows.len() == ROW_LIMIT && more == 3);
+    }
+
+    #[test]
+    fn a_function_picked_on_the_map_is_framed_in_the_diff_then_fades() {
+        for view in [View::Both, View::Map] {
+            let mut rt = opened(crate::fixture::linked, view);
+            rt.poll = Some(|s, _, tx| s.poll(tx));
+            let map = rt.state.map.map.clone().expect("a map");
+            let whole = |i: &crate::map::Item| crate::map::last_line(&rt.state.changes[i.patch], i.change.line, i.change.old_side);
+            let (key, item, end) = map.cards.iter().enumerate()
+                .flat_map(|(c, card)| card.items.iter().enumerate().map(move |(i, item)| (format!("map-item-{c}-{i}"), item)))
+                .find_map(|(key, item)| Some((key, item, whole(item).filter(|end| *end > item.change.line + 1)?)))
+                .expect("a function of several lines");
+            let card = key.trim_start_matches("map-item-").split('-').next().expect("its card").to_owned();
+            rt.state.map.graph.reveal_node(&card.into(), &mut Tx::default());
+            rt.invalidate();
+            settle(&mut rt);
+            // In the Map alone its details come first, and open the diff.
+            let key = if view == View::Map { click(&mut rt, &key); "map-details-open".to_owned() } else { key };
+            for _ in 0..if view == View::Both { 2 } else { 1 } {
+                let (x, y) = rt.find(&key).expect("on the Map");
+                rt.pointer_down(x, y);
+                rt.pointer_up(x, y);
+                rt.frame(FRAME);
+                if view == View::Map {
+                    for id in rt.core_mut().take_after_presented() {
+                        rt.core_mut().answer_after_presented(id, rune::PresentedOutcome::Presented(None));
+                    }
+                }
+                for _ in 0..20 { rt.frame(FRAME); }
+                assert_eq!(rt.presented("jump-mark").map(|p| p.1), Some(1.0), "{view:?}");
+                let rows = rt.state.jump_rows().expect("its rows");
+                let at = |row: usize| rt.state.diff.row_meta(row).expect("a row");
+                let line = |row: usize| if item.change.old_side { at(row).old_line } else { at(row).new_line };
+                assert_eq!((line(*rows.start()), line(*rows.end())), (Some(item.change.line), Some(end)), "{view:?}");
+            }
+            for _ in 0..3 { settle(&mut rt); }
+            assert!(rt.state.jump.is_none() && !rt.animating(), "{view:?}");
+            assert!(rt.state.current_line().is_some(), "its line stays marked");
+        }
     }
 
     #[test]
@@ -1019,6 +1073,7 @@ mod tests {
         let mut rt = opened(crate::fixture::linked_large, View::Both);
         click(&mut rt, "map-line-2");
         assert_eq!((rt.state.view(), rt.state.current_file()), (View::Both, 1));
+        assert_eq!(rt.presented("jump-mark").unwrap().1, 1.0);
         assert!(rt.state.map.focus.as_deref().is_some_and(|p| p.ends_with("handler_01.rs")));
         press(&mut rt, text_key("j"));
         assert!(rt.state.map.focus.as_deref().is_some_and(|p| p.ends_with("handler_02.rs")), "{:?}", rt.state.map.focus);
@@ -1038,6 +1093,7 @@ mod tests {
         for (key, view) in [("\\", View::Both), ("\\", View::Map), ("m", View::Diff), ("m", View::Map), ("\\", View::Both), ("m", View::Diff), ("m", View::Both)] {
             press(&mut rt, text_key(key));
             assert_eq!(rt.state.view(), view, "after {key}");
+            assert!(rt.presented("jump-mark").is_none());
             assert_eq!(rt.state.current_file(), 12, "after {key}");
             if view != View::Map {
                 assert!(on_screen(&rt).contains(&12), "after {key}: {:?}", on_screen(&rt));
