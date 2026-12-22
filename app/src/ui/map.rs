@@ -632,8 +632,15 @@ fn ref_row(k: &Kit, t: &Tokens, key: String, r: &Ref) -> El {
     })
 }
 
-fn ref_list(k: &Kit, t: &Tokens, title: &str, refs: &[Ref]) -> El {
-    let count = if refs.is_empty() { text("None in the changed files") } else { tabular(text(refs.len().to_string())) };
+/// `unclear` when the picked symbol's name can't tell every use, so nobody reads "none" into it.
+fn ref_list(k: &Kit, t: &Tokens, title: &str, refs: &[Ref], unclear: bool) -> El {
+    let count = match (refs.len(), unclear) {
+        (0, true) => text("Unclear: name isn't unique"),
+        (0, false) => text("None found in changed files"),
+        (n, true) => tabular(text(format!("{n}, maybe more"))),
+        (n, false) => tabular(text(n.to_string())),
+    };
+    let count = if unclear { count.help("Uses are matched by name, and other code has this name too") } else { count };
     let mut out = col().w_full().child(row().w_full().h(ROW_H).px(12.0).gap(8.0).items_center()
         .child(super::label(k, t, title)).child(count.font(k.ty.small).color(t.text3)));
     for (i, r) in refs.iter().take(REF_LIMIT).enumerate() {
@@ -671,7 +678,8 @@ fn details(s: &State, k: &Kit, t: &Tokens, map: &Map, at: At, wide: bool) -> Opt
     if let Some(sig) = change.new.as_ref().or(change.old.as_ref()) {
         intro = intro.child(text(sig.clone()).font(k.ty.mono).color(t.text3).wrap().selectable(true));
     }
-    let lists = [("Used by", &about.used_by), ("Uses", &about.uses), ("Tests", &about.tests)].map(|(title, refs)| ref_list(k, t, title, refs));
+    let lists = [("Used by", &about.used_by, item.unclear), ("Uses", &about.uses, false), ("Tests", &about.tests, item.unclear)]
+        .map(|(title, refs, unclear)| ref_list(k, t, title, refs, unclear));
     // Side by side when there's room, so all three show at once.
     body = body.child(intro).child(if wide { row().w_full().items_start().children(lists.map(|l| l.w(0.0).grow(1.0))) } else { col().w_full().children(lists) });
     Some(col().key("map-details").w_full().fill(t.list).border_sides([1.0, 0.0, 0.0, 0.0], t.border).child(head).child(body))
