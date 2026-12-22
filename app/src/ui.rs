@@ -1160,13 +1160,14 @@ fn diff_pane(s: &State, cx: &mut Cx<State>, k: &Kit, t: &Tokens, width: f32, det
     let (gap_k, gap_t) = (k.clone(), *t);
     // The line a symbol jump landed on keeps a mark until you scroll away from it.
     let at = s.current_line();
+    let fade = !cx.is_reduced_motion();
     let diff = DiffView::new(|s: &State| &s.diff, |s: &mut State| &mut s.diff)
         .marked_line(move |_: &State, file, side, line| at.is_some_and(|(f, at)| f == file && at.side == side && at.line == line))
         .key(s.edit_pick.map_or_else(|| "diff".to_owned(), |i| format!("edit-diff-{i}")))
         .look(theme::diff_look(k))
         .fold_row(FoldRow::Summary)
         .header_height(28.0)
-        .file_header(move |s: &State, file, collapsed| file_header(s, &header_k, &header_t, file, collapsed))
+        .file_header(move |s: &State, file, collapsed| file_header(s, &header_k, &header_t, file, collapsed, fade))
         .decorate_row(move |s: &State, meta, row| gap_bar(s, &gap_k, &gap_t, meta, row))
         .on_visible_rows(|s: &mut State, _| s.on_visible_rows())
         .build(s, k);
@@ -1379,7 +1380,7 @@ fn symbols_button(s: &State, t: &Tokens) -> El {
     b
 }
 
-fn file_header(s: &State, k: &Kit, t: &Tokens, file: usize, collapsed: bool) -> El {
+fn file_header(s: &State, k: &Kit, t: &Tokens, file: usize, collapsed: bool, fade: bool) -> El {
     let Some(change) = s.changes.get(file) else { return row() };
     let viewed = s.is_viewed(file);
     let mut header = row()
@@ -1388,7 +1389,16 @@ fn file_header(s: &State, k: &Kit, t: &Tokens, file: usize, collapsed: bool) -> 
         .px(12.0)
         .gap(8.0)
         .items_center()
-        .fill(t.raised)
+        .fill(t.raised);
+    // Virtual rows can be built off screen. The tween starts on first attachment.
+    if fade && let Some(opacity) = &s.header_fade
+        && s.target.is_some_and(|at| at.file == file)
+        && s.diff.visible_rows().any(|r| s.diff.row_meta(r).is_some_and(|m| m.file == file && m.kind == DiffRowKind::FileHeader))
+    {
+        header = header.child(el().key("file-jump").absolute(0.0, 0.0).w_full().h_full().fill(t.selected).live_opacity(opacity)
+            .child(el().absolute(0.0, 6.0).size(2.0, 16.0).fill(t.accent)));
+    }
+    header = header
         .child(text(if collapsed { "▸" } else { "▾" }).font(k.ty.small).color(t.text3).w(8.0))
         .child(status_glyph(k, t, change.status))
         .child(path_label(k, t, &change.file, true, viewed, false).child(symbol_note(s, k, t, file)))
@@ -1571,6 +1581,31 @@ mod tests {
         rt.pointer_down(x, y);
         rt.pointer_up(x, y);
         settle(rt);
+    }
+
+    #[test]
+    fn clicking_the_same_file_restarts_the_header_fade() {
+        let mut s = State::new(crate::viewed::Viewed::in_memory());
+        crate::fixture::linked(&mut s);
+        let mut rt = rune::Runtime::new(s, view, (1360.0, 860.0), rune::Env { system_dark: true, scale: 1.0 });
+        settle(&mut rt);
+        let opacity = |rt: &rune::Runtime<State>| rt.presented("file-jump").map_or(0.0, |(_, opacity)| opacity);
+        assert_eq!(opacity(&rt), 0.0);
+        for _ in 0..2 {
+            let (x, y) = rt.find("file-2-src/api/orders.rs").unwrap();
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+            rt.frame(FRAME);
+            assert!(opacity(&rt) > 0.9);
+            settle(&mut rt);
+            assert!((0.1..0.3).contains(&opacity(&rt)));
+        }
+        settle(&mut rt);
+        assert_eq!(opacity(&rt), 0.0);
+        assert!(!rt.animating());
+        rt.set_system_reduced_motion(true);
+        click(&mut rt, "file-1-docs/retry.md");
+        assert!(rt.presented("file-jump").is_none());
     }
 
     #[test]

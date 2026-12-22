@@ -703,6 +703,20 @@ mod tests {
     }
 
     #[test]
+    fn a_card_highlights_the_header_after_reopening_the_diff() {
+        let mut rt = opened(crate::fixture::linked, View::Map);
+        let c = card(&rt, "client.rs");
+        click(&mut rt, &format!("map-card-{c}"));
+        assert_eq!(rt.state.view(), View::Diff);
+        assert!(rt.presented("file-jump").is_none());
+        for id in rt.core_mut().take_after_presented() {
+            rt.core_mut().answer_after_presented(id, rune::PresentedOutcome::Presented(None));
+        }
+        settle(&mut rt);
+        assert!(rt.presented("file-jump").is_some_and(|(_, opacity)| opacity > 0.0));
+    }
+
+    #[test]
     fn a_symbol_opens_its_line_in_the_diff() {
         let mut rt = opened(crate::fixture::linked, View::Map);
         let map = rt.state.map.map.clone().expect("a map");
@@ -710,6 +724,7 @@ mod tests {
         let i = map.cards[c].items.iter().position(|i| i.change.old_side).expect("a removal");
         let item = map.cards[c].items[i].clone();
         click(&mut rt, &format!("map-item-{c}-{i}"));
+        assert!(rt.state.header_fade.is_none());
         assert!(!rt.state.map.open, "going somewhere leaves the Map");
         let (file, at) = rt.state.current_line().expect("on a line");
         assert_eq!((file, at.line, at.side), (item.patch, item.change.line, rune_kit::diff::Side::Old));

@@ -187,6 +187,8 @@ pub struct State {
     pub map: crate::ui::map::MapView,
     /// Where navigation last put the reader; see [`State::current_file`].
     pub target: Option<Target>,
+    /// Only a deliberate jump to a file header gets a fresh render-time fade.
+    pub header_fade: Option<rune::Tween<f32>>,
     /// Paths shown in full from their file headers (or `f`); kept across live refreshes.
     full_files: HashSet<String>,
     /// Unchanged lines each file folded away when it loaded; 0 means nothing to show or fold.
@@ -246,6 +248,7 @@ impl State {
             symbol_map: false,
             map: Default::default(),
             target: None,
+            header_fade: None,
             full_files: HashSet::new(),
             folded_at_load: Vec::new(),
             changes_for: None,
@@ -702,6 +705,7 @@ impl State {
 
     /// Scrolls the diff to `file`'s line `line` (on the old side when `old_side`).
     pub fn jump_to_symbol(&mut self, file: usize, line: u32, old_side: bool, tx: &mut Tx) {
+        self.header_fade = None;
         let side = if old_side { Side::Old } else { Side::New };
         self.go_to(file, Some(LineRef::new(side, line)), tx);
         self.show_on_map(file, tx);
@@ -730,6 +734,7 @@ impl State {
     /// Scrolls `file`'s header to the top and makes it the current file.
     pub fn go_to_file(&mut self, file: usize, tx: &mut Tx) {
         self.go_to(file, None, tx);
+        self.header_fade = Some(rune::Tween::linear(1.0, 0.0, Duration::from_millis(600)));
         self.show_on_map(file, tx);
     }
 
@@ -777,6 +782,7 @@ impl State {
     fn step_hunk(&mut self, forward: bool, tx: &mut Tx) {
         if self.diff.next_hunk(forward, tx) {
             let file = self.diff.visible_file();
+            self.header_fade = None;
             self.target = Some(Target { file, line: None, seen: false });
             self.show_on_map(file, tx);
         }
@@ -821,6 +827,7 @@ impl State {
 
     /// Switches the review area (the toolbar, `m`, `\`). Links are read each time the Map opens.
     pub fn show(&mut self, view: View, tx: &mut Tx) {
+        self.header_fade = None;
         let was = self.view();
         self.map.open = view != View::Diff && !self.changes.is_empty();
         if self.map.open {
@@ -1229,6 +1236,7 @@ impl State {
         }
         let current = self.changes.get(self.current_file()).cloned();
         self.target = None; // file indexes change with the new list
+        self.header_fade = None;
         if range.len() == loaded.files.len() {
             self.diff.set_shared_files(loaded.files.clone());
         } else {
@@ -1827,6 +1835,7 @@ mod tests {
         let mut more = vec![whole_change("0.rs")];
         more.extend(names.map(whole_change));
         s.apply_diff(key, Ok(prepare("ses_1", more)), Some(&mut tx));
+        assert!(s.header_fade.is_none());
         assert_eq!(s.changes[s.current_file()].file, "c.rs");
         assert_eq!((0..5).map(|i| s.diff.collapsed(i)).collect::<Vec<_>>(), [false, true, false, false, true]);
         assert_eq!((s.diff.only(), s.hidden_lines(2)), (None, 0));
