@@ -231,7 +231,9 @@ fn decl(lang: Lang, code: &str) -> Option<Decl<'_>> {
             let name = ident(s);
             let after = s[name.len()..].trim_start();
             let after = if after.starts_with('<') { skip_generics(after) } else { after };
-            let looks_like_method = after.starts_with('(') && (s.trim_end().ends_with('{') || s.trim_end().ends_with(';'));
+            // `test("…", () => {` and `run(x);` are calls: a method's list closes before its type or body.
+            let looks_like_method = skip_group(after, '(', ')').is_some_and(|rest| rest.trim_start().starts_with([':', '{']))
+                && s.trim_end().ends_with(['{', ';']);
             (!name.is_empty() && looks_like_method && !NOT_METHODS.contains(&name) && !name.starts_with(|c: char| c.is_ascii_digit()))
                 .then(|| Decl { private, ..d(name, Kind::Function, true) })
         }
@@ -340,6 +342,58 @@ fn skip_generics(s: &str) -> &str {
     s
 }
 
+/// What follows the bracketed group `s` starts with, ignoring brackets in strings. `None` when it
+/// doesn't start with `open` or doesn't close on this line.
+fn skip_group(s: &str, open: char, close: char) -> Option<&str> {
+    if !s.starts_with(open) {
+        return None;
+    }
+    let mut depth = 0i32;
+    let mut quote = None;
+    let mut escaped = false;
+    for (i, c) in s.char_indices() {
+        if let Some(q) = quote {
+            if !escaped && c == q {
+                quote = None;
+            }
+            escaped = !escaped && c == '\\';
+        } else if matches!(c, '"' | '\'' | '`') {
+            quote = Some(c);
+        } else if c == open {
+            depth += 1;
+        } else if c == close {
+            depth -= 1;
+            if depth == 0 {
+                return Some(&s[i + c.len_utf8()..]);
+            }
+        }
+    }
+    None
+}
+
+/// `line` from the declaration on, when attributes or decorators share its line:
+/// `#[inline] pub fn f() {`, `@Input() name() {`. The space before it stays, as the sign it's indented.
+fn past_attributes(lang: Lang, line: &str) -> &str {
+    let mut rest = line;
+    loop {
+        let s = rest.trim_start();
+        let after = match lang {
+            Lang::Rust => s.strip_prefix('#').and_then(|s| skip_group(s, '[', ']')),
+            Lang::Script => s.strip_prefix('@').map(|s| {
+                let s = s.trim_start_matches(|c: char| c.is_alphanumeric() || matches!(c, '_' | '$' | '.'));
+                skip_group(s, '(', ')').unwrap_or(s)
+            }),
+            _ => None,
+        };
+        match after {
+            // Nothing but attributes, or a comment after them: a note, as it was.
+            Some(after) if after.trim().is_empty() || after.trim_start().starts_with("//") => return line,
+            Some(after) => rest = after,
+            None => return rest,
+        }
+    }
+}
+
 /// A comment, doc comment, attribute or decorator line.
 fn is_note(lang: Lang, s: &str) -> bool {
     let s = s.trim_start();
@@ -356,9 +410,10 @@ fn signature(lang: Lang, stream: &[Line<'_>], at: usize, kind: Kind) -> (String,
     let mut depth = 0i32;
     // A parameter list has closed, so a later `=` or `:` starts the body.
     let mut closed = kind != Kind::Function;
-    'lines: for line in stream.iter().skip(at).take(8) {
+    'lines: for (i, line) in stream.iter().skip(at).take(8).enumerate() {
         changed |= line.changed;
-        let mut chars = line.code.trim().chars().peekable();
+        let code = if i == 0 { past_attributes(lang, line.code) } else { line.code };
+        let mut chars = code.trim().chars().peekable();
         while let Some(c) = chars.next() {
             match c {
                 '(' | '[' => depth += 1,
@@ -489,7 +544,7 @@ fn qualify(lang: Lang, container: Option<&Open>, name: &str) -> String {
 fn scan(lang: Lang, side: Side, stream: &[Line<'_>], context: Option<&str>, found: &mut Found) {
     let mut open: Vec<Open> = Vec::new();
     // The hunk header's function context, when the server sends one, encloses everything.
-    if let Some(d) = context.and_then(|c| decl(lang, c)) {
+    if let Some(d) = context.and_then(|c| decl(lang, past_attributes(lang, c))) {
         let key = d.name.to_owned();
         open.push(Open { indent: 0, key: key.clone(), kind: d.kind, public: d.public, container: d.container, name: key });
     }
@@ -502,6 +557,7 @@ fn scan(lang: Lang, side: Side, stream: &[Line<'_>], context: Option<&str>, foun
             continue;
         }
         let depth = indent(code);
+        let code = past_attributes(lang, code);
         let trimmed = code.trim_start();
         // A line at or left of an open declaration ends it, except closers like `}` and `)`.
         let closer = trimmed.starts_with(['}', ')', ']']) || trimmed == "end";
@@ -785,6 +841,23 @@ mod tests {
             vec![("fetchWithRetry", Delta::Signature, true), ("Client.get", Delta::Signature, true)]
         );
         assert_eq!(c[0].new.as_deref(), Some("export async function fetchWithRetry(url: string, tries = 5): Promise<Response>"));
+    }
+
+    #[test]
+    fn attributes_on_the_declaration_line_are_not_part_of_it() {
+        let c = changed_symbols("a.rs", "@@ -1,6 +1,3 @@\n impl R {\n-    #[inline]\n-    pub fn ok(&self) -> bool {\n-        self.inner()\n-    }\n+    #[inline] #[doc = \"a ] b\"] pub fn ok(&self) -> bool { self.inner() }\n }\n");
+        assert_eq!(names(&c), vec![("R::ok", Delta::Body, true)]);
+        assert_eq!(names(&changed_symbols("a.rs", "@@ -1 +1,2 @@\n x\n+#[derive(Clone)] pub struct Point {\n")), vec![("Point", Delta::Added, true)]);
+        let c = changed_symbols("a.ts", "@@ -1,4 +1,4 @@\n @Component({ tag: 'x' }) export class View {\n-  @on('click') press(at: Point) {\n+  @on('click') press(at: Point, twice = false) {\n     go()\n   }\n");
+        assert_eq!(names(&c), vec![("View.press", Delta::Signature, true)]);
+    }
+
+    #[test]
+    fn typescript_calls_are_not_methods() {
+        let c = changed_symbols("a.test.ts", "@@ -1,2 +1,9 @@\n describe(\"lock\", () => {\n+  test(\"breaks (stale) locks\", async () => {\n+    expect(hit).toBe(true);\n+    run(hit);\n+  })\n+  each([1, 2])(\"n\", function () {\n+  })\n })\n");
+        assert_eq!(names(&c), vec![]);
+        let c = changed_symbols("a.ts", "@@ -1,2 +1,6 @@\n export class Client {\n+  send(url = \"(\", go = () => 1): Promise<void> {\n+  }\n+  close<T>(why: T) {\n+  }\n }\n@@ -9 +13,2 @@\n export interface Port {\n+  read(n: number): string;\n");
+        assert_eq!(names(&c), vec![("Client.send", Delta::Added, true), ("Client.close", Delta::Added, true), ("Port.read", Delta::Added, true)]);
     }
 
     #[test]
