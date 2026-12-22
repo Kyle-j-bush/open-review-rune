@@ -230,6 +230,15 @@ fn symbol_row(k: &Kit, t: &Tokens, file: usize, i: usize, change: &Change, c: &S
     })
 }
 
+/// How tall `rows` is, without building it.
+pub fn rows_height(change: &Change, symbols: &[SymbolChange]) -> f32 {
+    if symbols.is_empty() {
+        return 0.0;
+    }
+    let note = if change.truncated { NOTE_H } else { 0.0 };
+    note + symbols.iter().map(|c| Shape::of(c, change.status == Status::Added).height()).sum::<f32>()
+}
+
 /// The rows under `change`'s file row: a note for a partial patch, then each symbol.
 pub fn rows(k: &Kit, t: &Tokens, file: usize, change: &Change, symbols: &[SymbolChange], current: Option<(usize, LineRef)>) -> Vec<El> {
     if symbols.is_empty() {
