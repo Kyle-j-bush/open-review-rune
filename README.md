@@ -22,13 +22,21 @@ The builds are unsigned. On macOS, right-click → **Open** the first time. On W
 
 - **Sessions** grouped by project, hidden at first (`b` or the sidebar button shows them). Same order as OpenCode; click a project to fold it. The newest session opens on its own.
 - **Activity**: what the agent read, edited and ran, live.
-- **Changes**: every file with `+`/`−` counts. Press `v` to mark the file you're reading viewed; it folds away and the meter fills.
+- **Changes**: the bar under each file’s `+`/`−` counts shows how many lines changed relative to the largest edit. Press `v` to mark the file you're reading viewed; it folds away and the meter fills.
 - **Diff**: inline or side by side, with word-level highlights. Each change shows 3 lines around it; click a **Show N unchanged lines** bar to open that range, or **Show full file** in a file's header (`f` for the file you're on) to open them all. **Changes only** folds them again.
 - **Symbols** (`m`): Changes becomes an outline. Under each file are the functions and types it changed, in diff order, one line each: line number, kind and name (`17 fn Backoff::next`). A body change says **Body** at the right; a new signature or a removal gets a second line (**Signature changed**, or **Removed** with its old line number in red). In a new file every symbol is new, so it just lists them. A public symbol that was removed or re-signed gets an **API risk** tag; hover a changed signature to see before and after. Click a symbol (or Tab to it and press Return) to jump there: the line is marked in the diff and the file header says `:17 · Backoff::next`. It reads Rust, TypeScript/JavaScript, Python, Go, Swift and Kotlin straight from the patch, in microseconds per file, with no model.
 
 ![Changes as a symbol outline, with the jumped-to line marked in the diff](docs/open-review-symbols.png)
 
 Pick a turn, Shift-click for a range, or choose **All turns** or **Uncommitted** (Git changes).
+
+**Pin turn** keeps the newest turn in view as it updates and stays there when another turn starts. **Follow latest** jumps back to the newest turn. Choosing another turn or session clears the pin.
+
+Click an **Activity** step to inspect it in the file view. **Agent reply** opens the latest message with Markdown formatting. **Back to changes** or `Esc` returns to your place in the diff.
+
+Use the arrows or `j` and `k` to move through grouped reads and searches. A read shows what the agent saw at the time. **Show diff** jumps to that file’s changes.
+
+Click a command to see its full, selectable shell input and recent output. Press `o` to toggle command output. The viewer renders terminal colors and highlights plain Git patches.
 
 Drag the divider between Activity and Changes to resize them vertically, or the divider beside the diff to resize the whole left column. Open Review remembers the column width between launches.
 

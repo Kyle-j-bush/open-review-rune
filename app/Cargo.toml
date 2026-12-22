@@ -10,7 +10,7 @@ publish = false
 rune = { git = "https://github.com/anomalyco/rune", rev = "0762f0724dee1661040455f44d7d7178e71410d8", default-features = false, features = ["accessibility", "animated", "cpu-boot", "desktop-shell", "devtools", "json", "macos-standard-menus", "metal-backend", "metal-wgsl-compiler", "tooling", "layer-effects", "partial-damage", "retained-paint", "text-edit", "text-full", "text-selection", "uber-shaders", "virtual-list"] }
 rune-http = { git = "https://github.com/anomalyco/rune", rev = "0762f0724dee1661040455f44d7d7178e71410d8" }
 rune-json = { git = "https://github.com/anomalyco/rune", rev = "0762f0724dee1661040455f44d7d7178e71410d8" }
-rune-kit = { package = "rune-kit-core", git = "https://github.com/anomalyco/rune", rev = "0762f0724dee1661040455f44d7d7178e71410d8" }
+rune-kit = { package = "rune-kit-core", git = "https://github.com/anomalyco/rune", rev = "0762f0724dee1661040455f44d7d7178e71410d8", features = ["ansi-log", "markdown"] }
 rune-theme-opencode = { git = "https://github.com/anomalyco/rune", rev = "0762f0724dee1661040455f44d7d7178e71410d8" }
 semver = "1"
 ureq = { version = "3", default-features = false, features = ["rustls"] }

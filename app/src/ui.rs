@@ -3,12 +3,13 @@
 
 use rune::{Align, Color, Cursor, Cx, Cycle, El, GrowthSpec, Icon, Key, Orientation, Phase as DragPhase, ScrollSpec, Side, Tx, col, el, icon, row, text};
 use rune_kit::diff::{DiffMode, DiffRowKind, DiffRowMeta, DiffView, Expand, FoldRow};
-use rune_kit::{Kit, SegmentedControl};
+use rune_kit::syntax::{Highlighter, SyntaxTheme};
+use rune_kit::{AnsiLog, AnsiPalette, Kit, Markdown, SegmentedControl};
 use rune_theme_opencode::icons as ic;
 
 use crate::activity::{self, Activity, Kind, Phase, Step};
 use crate::model::{Change, Status};
-use crate::state::{ACTIVITY_ROWS, Conn, Context, Picker, Source, State};
+use crate::state::{ACTIVITY_ROWS, Conn, Context, Picker, Preview, Source, State};
 use crate::theme::{self, Tokens, size};
 use crate::update::RELEASE_PAGE;
 
@@ -20,7 +21,7 @@ const PULSE: Cycle = Cycle { period: 1.6, phase: 0.0, stops: &[(0.0, 1.0), (0.5,
 
 /// Every key, for the `?` list.
 const KEYS: &[(&str, &str)] = &[
-    ("j k", "Next / previous file"),
+    ("j k", "Next / previous file or result"),
     ("n p", "Next / previous hunk"),
     ("v", "Mark viewed, go to next"),
     ("s", "Inline or side by side"),
@@ -35,7 +36,7 @@ const KEYS: &[(&str, &str)] = &[
     ("a", "Select all turns"),
     ("t", "Pick a turn"),
     ("o", "Show or hide command output"),
-    ("Esc", "Cancel resize or show all changes after an edit"),
+    ("Esc", "Cancel resize, leave a step or return to all changes"),
     ("u", "Uncommitted changes"),
     ("r", "Reload"),
     ("?", "Show or hide keys"),
@@ -63,9 +64,14 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         width - size::NAV_W - 1.0
     };
     let list_width = s.list_width(main_width);
-    let work = row().key("work").w_full().grow(1.0).shrink()
+    let preview = activity_preview(s, &k, &t);
+    // Keep the diff mounted so returning restores the scroll position and folds.
+    let mut work = row().key("work").w_full().grow(1.0).shrink()
         .child(list_pane(s, &k, &t, height, list_width))
-        .child(changes_resize(&t, main_width)).child(diff_pane(s, &k, &t));
+        .child(changes_resize(&t, main_width)).child(diff_pane(s, &k, &t).hidden(preview.is_some()));
+    if let Some(preview) = preview {
+        work = work.child(preview);
+    }
     let main = col().key("main").grow(1.0).shrink().h_full().fill(t.diff)
         .child(now_header(s, &k, &t, main_width, inset)).child(work);
     root = root.child(panes.child(main));
@@ -194,7 +200,8 @@ fn path_label(k: &Kit, t: &Tokens, path: &str, strong: bool, dim: bool, narrow: 
         .shrink()
         .gap(8.0)
         .items_center()
-        .child(text(name.to_owned()).font(if strong { k.ty.ui_medium } else { k.ty.ui }).color(if dim { t.text3 } else { t.text }).max_lines(1))
+        .child(text(name.to_owned()).font(if strong { k.ty.ui_medium } else { k.ty.ui }).color(if dim { t.text3 } else { t.text })
+            .max_lines(1).shrink())
         .child(dir)
 }
 
@@ -586,10 +593,10 @@ fn stages(a: &Activity, live: bool, now: f64) -> Vec<(&'static str, f64, Tone)> 
 }
 
 fn stage_bar(k: &Kit, t: &Tokens, a: &Activity, live: bool, now: f64, width: f32) -> El {
-    let mut bar = row().key("stages").w(width).gap(4.0).items_center();
+    let mut bar = row().key("stages").w(width).gap(8.0).items_center();
     let groups = stages(a, live, now);
     let total: f64 = groups.iter().map(|g| g.1).sum();
-    let show_labels = width >= groups.len() as f32 * 80.0;
+    let show_times = width >= groups.len() as f32 * 80.0;
     for (i, (name, ms, tone)) in groups.into_iter().enumerate() {
         let color = match tone {
             Tone::Quiet => t.text3,
@@ -598,17 +605,16 @@ fn stage_bar(k: &Kit, t: &Tokens, a: &Activity, live: bool, now: f64, width: f32
             Tone::Good => t.added,
             Tone::Bad => t.deleted,
         };
-        let mut segment = el().w_full().h(3.0).radius(2.0).fill(color);
+        let mut segment = el().w_frac((ms / total) as f32).min_w(2.0).h_full().radius(2.0).fill(color);
         if tone == Tone::Live {
             segment = segment.cycle(PULSE);
         }
         let words = format!("{name}  {}", span(ms));
-        let mut stage = col().key(format!("stage-{i}")).grow((ms / total) as f32).help(words.clone());
-        if show_labels {
-            stage = stage.min_w(76.0).child(tabular(text(words).font(k.ty.small_medium)
+        let label = if show_times { words.clone() } else { name.to_owned() };
+        let stage = col().key(format!("stage-{i}")).grow(1.0).gap(2.0).help(words)
+            .child(tabular(text(label).font(k.ty.small_medium)
                 .color(if tone == Tone::Quiet { t.text2 } else { color }).max_lines(1)));
-        }
-        bar = bar.child(stage.child(segment));
+        bar = bar.child(stage.child(el().w_full().h(4.0).radius(2.0).fill(t.track).child(segment)));
     }
     bar
 }
@@ -664,8 +670,18 @@ fn breadcrumb(s: &State, k: &Kit, t: &Tokens, inset: f32) -> El {
     crumb = crumb
         .child(menu(Picker::Project, folder_name(&session.directory), "Switch project"))
         .child(menu(Picker::Session, &session.title, "Switch session"))
-        .child(menu(Picker::Turn, &source_title(s), "Choose turn  t"))
-        .child(spacer());
+        .child(menu(Picker::Turn, &source_title(s), "Choose turn  t"));
+    if s.turn_pinned || matches!(s.source, Source::Turns(a, b) if a == b && b + 1 == s.turns.len()) {
+        let (title, help) = if s.turn_pinned {
+            ("Follow latest", "Turn pinned. Jump to the newest turn and follow new turns")
+        } else {
+            ("Pin turn", "Stay on this turn when a new one starts")
+        };
+        crumb = crumb.child(button(k, t, "pin-turn", title).no_window_drag().help(help)
+            .fill(if s.turn_pinned { t.selected } else { t.raised })
+            .on_press(State::toggle_pin));
+    }
+    crumb = crumb.child(spacer());
     if let Source::Turns(_, cursor) = s.source && s.turns.len() > 1 {
         let nav = |key: &str, title: &str, tip: &str, newer: bool, disabled: bool| {
             let mut control = row().key(key.to_owned()).role("button").focusable(true).no_window_drag()
@@ -762,18 +778,22 @@ fn step_height(step: &Step) -> f32 {
 
 #[allow(clippy::too_many_arguments)]
 fn step_row(s: &State, k: &Kit, t: &Tokens, a: &Activity, i: usize, step: &Step, focus: bool, phase: Phase, last: bool) -> El {
-    let picked = s.run_pick == Some(i) || (s.output_open && s.run_pick.is_none() && a.last_run() == Some(i));
+    let picked = match s.preview {
+        Some(Preview::Reply) => false,
+        Some(Preview::Step(row, _)) => row == i,
+        None => s.edit_pick == Some(i),
+    };
+    let focus = focus && s.preview.is_none() && s.edit_pick.is_none();
     let failed = step.status == activity::Status::Failed;
     let (fill, ink) = match (focus, step.status) {
-        _ if s.edit_pick == Some(i) => (Some(t.selected), t.accent),
+        _ if picked => (Some(t.selected), t.accent),
         (true, activity::Status::Running) => (Some(t.selected), t.accent),
         (true, activity::Status::Failed) => (Some(t.deleted_bg), t.deleted),
         (true, _) if phase == Phase::Done => (Some(t.added_bg), t.added),
-        _ if picked => (Some(t.hover), t.text),
         _ if failed => (None, t.deleted),
         _ => (None, t.text),
     };
-    let tint = if focus || failed || s.edit_pick == Some(i) { ink } else if step.kind == Kind::Prompt { t.text2 } else { t.text3 };
+    let tint = if failed { t.deleted } else if focus || picked { ink } else if step.kind == Kind::Prompt { t.text2 } else { t.text3 };
     let glyph = if focus && phase == Phase::Done && step.kind == Kind::Run { &ic::CIRCLE_CHECK } else { step_icon(step) };
     let mut glyph = icon(glyph, 14.0).color(tint);
     if step.status == activity::Status::Running {
@@ -787,9 +807,14 @@ fn step_row(s: &State, k: &Kit, t: &Tokens, a: &Activity, i: usize, step: &Step,
         .items_center()
         .child(glyph)
         .child(if last { el() } else { el().w(1.0).grow(1.0).fill(t.text3).opacity(0.4) });
-    let mut words = col().grow(1.0).shrink().child(text(step.title.clone()).font(k.ty.ui_medium).color(ink).max_lines(1));
+    let title = if step.kind == Kind::Run {
+        code(k, &step.title, "bash", ink)
+    } else {
+        text(step.title.clone()).font(k.ty.ui_medium).color(ink)
+    };
+    let mut words = col().grow(1.0).shrink().child(title.max_lines(1));
     if !step.detail.is_empty() {
-        words = words.child(text(step.detail.clone()).font(k.ty.small).color(t.text3).max_lines(1).elide_middle());
+        words = words.child(text(step.detail.clone()).font(k.ty.small).color(if failed { t.deleted } else { t.text3 }).max_lines(1));
     }
     let when = tabular(text(activity::clock(step.start - a.start)).font(k.ty.mono).color(if focus { ink } else { t.text3 }));
     let help = match step.kind {
@@ -807,27 +832,24 @@ fn step_row(s: &State, k: &Kit, t: &Tokens, a: &Activity, i: usize, step: &Step,
         .items_start()
         .radius(6.0)
         .fill(fill.unwrap_or(Color::TRANSPARENT))
-        .hover_fill(fill.unwrap_or(t.hover))
-        .help(help)
+        .hover_fill(if picked { t.selected } else { t.hover })
         .child(rail)
         .child(words)
         .child(when);
     if s.activity_is_stale() {
         return row_el; // A held timeline, about to be replaced: nothing to pick.
     }
+    let row_el = if picked { row_el } else { row_el.help(help) };
+    let row_el = row_el.role("button").focusable(true).press_on_return().cursor(Cursor::Pointer);
     match step.kind {
-        Kind::Run => row_el.role("button").label(format!("Select command: {}", step.title)).on_press(move |s: &mut State| s.pick_run(i)),
-        _ if !step.patches.is_empty() => row_el.role("button").focusable(true)
+        _ if !step.patches.is_empty() => row_el
             .label(format!("Show saved edits: {}", step.title))
             .on_press(move |s: &mut State| s.pick_edit(Some(i))),
-        Kind::Edit | Kind::Agent if !step.files.is_empty() && (s.using_history() || step.files.len() > 1 || change_for(&s.changes, step).is_none()) =>
-            row_el.role("button").focusable(true).label(format!("Show files: {}", step.title))
-                .on_press(move |s: &mut State| s.pick_edit(Some(i))),
-        Kind::Edit | Kind::Read | Kind::Agent => match change_for(&s.changes, step) {
-            Some(file) => row_el.role("button").label(format!("Show {} in the diff", step.title)).on_press(move |s: &mut State, tx: &mut Tx| s.go_to_file(file, tx)),
-            None => row_el,
-        },
-        _ => row_el,
+        Kind::Edit if step.files.len() == 1 && step.status == activity::Status::Done
+            && let Some(file) = change_for(&s.changes, step) =>
+            row_el.label(format!("Show {} in the diff", step.title))
+                .on_press(move |s: &mut State, tx: &mut Tx| s.go_to_file(file, tx)),
+        _ => row_el.label(format!("Inspect {}", step.title)).on_press(move |s: &mut State| s.inspect(i)),
     }
 }
 
@@ -857,7 +879,13 @@ fn activity_section(s: &State, k: &Kit, t: &Tokens) -> El {
     let mut header = pane_header(k, t, "Activity");
     if let Some(a) = a {
         let n = a.steps.iter().filter(|x| x.kind != Kind::Prompt).count();
-        header = header.child(spacer()).child(tabular(text(format!("{n} steps")).font(k.ty.small).color(t.text3)));
+        header = header.child(tabular(text(format!("{n} steps")).font(k.ty.small).color(t.text3)));
+        if !a.said.is_empty() {
+            let open = s.preview == Some(Preview::Reply);
+            header = header.child(spacer()).child(toggle_button(k, t, "agent-reply", "Agent reply", open)
+                .disabled(s.activity_is_stale()).press_on_return()
+                .on_press(|s: &mut State| s.preview = (s.preview != Some(Preview::Reply)).then_some(Preview::Reply)));
+        }
     }
     // Sticks to the bottom so a live timeline follows the newest step.
     let mut list = col().key("activity-list").w_full().grow(1.0).shrink().px(4.0).pb(8.0).scroll(ScrollSpec { stick_bottom: true });
@@ -955,6 +983,7 @@ fn files_section(s: &State, k: &Kit, t: &Tokens) -> El {
         list = list.child(symbols::none_found(k, t));
     }
     if total > 0 {
+        let largest = s.changes.iter().map(|c| c.additions as f32 + c.deletions as f32).fold(1.0, f32::max);
         let (row_k, row_t) = (k.clone(), *t);
         // One row per file, its outline inside. Only the rows near the view are built.
         list = list.child(col().key("file-rows").w_full().growth(GrowthSpec::default())
@@ -962,7 +991,7 @@ fn files_section(s: &State, k: &Kit, t: &Tokens) -> El {
                 total,
                 size::FILE_ROW_H,
                 |_: &State, i| format!("file-group-{i}").into(),
-                move |s: &State, i| s.changes.get(i).map_or_else(el, |change| file_group(s, &row_k, &row_t, i, change)),
+                move |s: &State, i| s.changes.get(i).map_or_else(el, |change| file_group(s, &row_k, &row_t, i, change, largest)),
             )
             .virtual_row_heights(|s: &State, i| {
                 let outline = s.changes.get(i).filter(|_| s.symbol_map).map_or(0.0, |c| symbols::rows_height(c, file_symbols(s, i)));
@@ -977,15 +1006,15 @@ fn files_section(s: &State, k: &Kit, t: &Tokens) -> El {
 }
 
 /// A file in Changes, with its symbols under it while the outline is on.
-fn file_group(s: &State, k: &Kit, t: &Tokens, i: usize, change: &Change) -> El {
-    let current = i == s.current_file();
+fn file_group(s: &State, k: &Kit, t: &Tokens, i: usize, change: &Change, largest: f32) -> El {
+    let current = s.preview.is_none() && i == s.current_file();
     let symbols = if s.symbol_map { file_symbols(s, i) } else { &[] };
-    let at = s.current_line();
+    let at = s.current_line().filter(|_| s.preview.is_none());
     // Only the target is filled: a selected symbol takes it, and its file keeps medium weight.
     let sel = if current && symbols::selected(at, i, symbols).is_none() { Sel::Strong } else { Sel::None };
     col()
         .w_full()
-        .child(file_row(s, k, t, i, change, sel, current, !symbols.is_empty()))
+        .child(file_row(s, k, t, i, change, sel, current, !symbols.is_empty(), largest))
         .children(symbols::rows(k, t, i, change, symbols, at))
 }
 
@@ -996,13 +1025,19 @@ fn file_row_key(i: usize, path: &str) -> String {
 /// A file in Changes. `current` keeps its name medium even when one of its symbols holds the
 /// selection; `children` starts the outline's guide under its status glyph.
 #[allow(clippy::too_many_arguments)]
-fn file_row(s: &State, k: &Kit, t: &Tokens, i: usize, change: &Change, sel: Sel, current: bool, children: bool) -> El {
+fn file_row(s: &State, k: &Kit, t: &Tokens, i: usize, change: &Change, sel: Sel, current: bool, children: bool, largest: f32) -> El {
     let viewed = s.is_viewed(i);
     // Hover brightens the folder instead of filling the row; only the target is filled.
     let (dir, name) = split_path(&change.file);
     let label = row().grow(1.0).shrink().pl(2.0).gap(8.0).items_center()
         .child(text(name.to_owned()).font(if current { k.ty.ui_medium } else { k.ty.ui }).color(if viewed { t.text2 } else { t.text }).max_lines(1))
         .child(text(dir.to_owned()).font(k.ty.small).color(t.text3).group_color(t.text).max_lines(1).shrink().elide_middle());
+    let mut scale = row().w(32.0).h(3.0).radius(1.5).fill(t.track);
+    for (lines, color) in [(change.additions, t.added), (change.deletions, t.deleted)] {
+        if lines > 0 {
+            scale = scale.child(el().w_frac(lines as f32 / largest).h_full().fill(color));
+        }
+    }
     let mut r = list_row(file_row_key(i, &change.file), t, size::FILE_ROW_H, sel, false)
         .hover_fill(if sel == Sel::None { Color::TRANSPARENT } else { t.selected })
         .hover_group_pointer()
@@ -1012,7 +1047,7 @@ fn file_row(s: &State, k: &Kit, t: &Tokens, i: usize, change: &Change, sel: Sel,
         .child(status_glyph(k, t, change.status))
         .child(label)
         .child(api_risk(k, t, file_symbols(s, i)))
-        .child(counts(k, t, change.additions, change.deletions))
+        .child(col().items_end().child(counts(k, t, change.additions, change.deletions)).child(scale))
         .on_press(move |s: &mut State, tx: &mut Tx| s.go_to_file(i, tx));
     if children && sel == Sel::None {
         r = r.child(symbols::guide_start(t, size::FILE_ROW_H));
@@ -1099,14 +1134,10 @@ fn gap_bar(s: &State, k: &Kit, t: &Tokens, meta: DiffRowMeta, plain: El) -> El {
 // ---------- diff ----------
 
 fn diff_pane(s: &State, k: &Kit, t: &Tokens) -> El {
-    let mut pane = col().key("diff-pane").grow(1.0).shrink().h_full().fill(t.diff).child(toolbar(s, k, t));
-    if let Some(said) = s.shown_activity().map(|a| a.said.as_str()).filter(|w| !w.is_empty()) {
-        pane = pane.child(said_row(k, t, said));
-    }
-    let output = output_strip(s, k, t);
+    let pane = col().key("diff-pane").grow(1.0).shrink().h_full().fill(t.diff).child(toolbar(s, k, t));
     if s.changes.is_empty() {
         // The files list already says why it's empty.
-        return pane.child(col().grow(1.0)).child(output.unwrap_or_else(el));
+        return pane;
     }
     let header_k = k.clone();
     let header_t = *t;
@@ -1123,23 +1154,7 @@ fn diff_pane(s: &State, k: &Kit, t: &Tokens) -> El {
         .decorate_row(move |s: &State, meta, row| gap_bar(s, &gap_k, &gap_t, meta, row))
         .on_visible_rows(|s: &mut State, _| s.on_visible_rows())
         .build(s, k);
-    pane.child(diff).child(output.unwrap_or_else(el))
-}
-
-/// The agent's latest words, one line; hover for the rest.
-fn said_row(k: &Kit, t: &Tokens, said: &str) -> El {
-    row()
-        .key("said")
-        .w_full()
-        .h(32.0)
-        .px(12.0)
-        .gap(8.0)
-        .items_center()
-        .border_sides([0.0, 0.0, 1.0, 0.0], t.border)
-        .help(said.to_owned())
-        .child(icon(&ic::SPEECH_BUBBLE, 14.0).color(t.text3))
-        .child(text("Agent").font(k.ty.small_medium).color(t.text3))
-        .child(text(said.to_owned()).font(k.ty.ui).color(t.text2).max_lines(1).grow(1.0).shrink())
+    pane.child(diff)
 }
 
 /// The last `max` lines of `text`.
@@ -1156,61 +1171,115 @@ fn last_lines(text: &str, max: usize) -> &str {
     text
 }
 
-/// The picked command (or the latest): status, command, exit and time; its output opens below (`o`).
-fn output_strip(s: &State, k: &Kit, t: &Tokens) -> Option<El> {
-    let a = s.shown_activity()?;
-    let i = s.run_pick.filter(|&i| a.steps.get(i).is_some_and(|x| x.kind == Kind::Run)).or(a.last_run())?;
-    let step = &a.steps[i];
-    let (glyph, color) = match step.status {
-        activity::Status::Running => (&ic::CONSOLE, t.accent),
-        activity::Status::Failed => (&ic::CIRCLE_X, t.deleted),
-        activity::Status::Done => (&ic::CIRCLE_CHECK, t.added),
+fn activity_preview(s: &State, k: &Kit, t: &Tokens) -> Option<El> {
+    let preview = s.preview?;
+    let activity = s.current_activity()?;
+    let mut panel = col().key("activity-preview").grow(1.0).shrink().h_full().fill(t.diff);
+    let mut bar = row().w_full().h(size::TOOLBAR_H).px(8.0).gap(6.0).items_center()
+        .border_sides([0.0, 0.0, 1.0, 0.0], t.border);
+    let back = if s.changes.is_empty() { "Close" } else { "Back to changes" };
+    let close = button(k, t, "close-preview", back).help("Close details  Esc").press_on_return()
+        .on_press(|s: &mut State| s.preview = None);
+    let Preview::Step(i, index) = preview else {
+        bar = bar.child(icon(&ic::SPEECH_BUBBLE, 14.0).color(t.text2))
+            .child(text("Agent reply").font(k.ty.ui_medium).color(t.text)).child(spacer()).child(close);
+        return Some(panel.child(bar).child(col().key("reply-body").w_full().grow(1.0).shrink().padding(16.0)
+            .scroll(ScrollSpec { stick_bottom: false })
+            .child(Markdown::new(&activity.said).selectable(true).wrap_anywhere(true).build(k))));
     };
-    let mut glyph = icon(glyph, 14.0).color(color);
-    if step.status == activity::Status::Running {
-        glyph = glyph.cycle(PULSE);
-    }
-    let took = span(step.end.unwrap_or(s.now_ms) - step.start);
-    let facts = match step.exit {
-        Some(code) => format!("exit {code}  ·  {took}"),
-        None => took,
+    let step = activity.steps.get(i)?;
+    let count = step.previews.len().max(1);
+    let index = index.min(count - 1);
+    let result = step.previews.get(index);
+    let input = result.map_or("", |r| r.input.as_str());
+    let run = step.kind == Kind::Run;
+    let git = run && step.title.split_whitespace().next() == Some("git");
+    let output = if run { last_lines(&step.output, 400).trim_end() } else { result.map_or("", |r| r.text.as_str()) };
+    let (status, color, fill) = match step.status {
+        activity::Status::Running => ("Running", t.accent, t.selected),
+        activity::Status::Failed => ("Failed", t.deleted, t.deleted_bg),
+        activity::Status::Done => ("Done", t.added, t.added_bg),
     };
-    let open = s.output_open;
-    let bar = row()
-        .key("output-bar")
-        .role("button")
-        .focusable(true)
-        .label(if open { "Collapse command output" } else { "Expand command output" })
-        .help(if open { "Hide output  o" } else { "Show output  o" })
-        .w_full()
-        .h(28.0)
-        .px(12.0)
-        .gap(8.0)
-        .items_center()
-        .border_sides([1.0, 0.0, 0.0, 0.0], t.border)
-        .hover_fill(t.hover)
-        .child(glyph)
-        .child(text(step.title.clone()).font(k.ty.mono).color(t.text).max_lines(1).grow(1.0).shrink())
-        .child(tabular(text(facts).font(k.ty.mono).color(t.text3)))
-        .child(text("Output").font(k.ty.small_medium).color(t.text2))
-        .child(icon(&ic::CHEVRON_DOWN, 12.0).color(t.text2).icon_rotation(if open { 0.0 } else { std::f32::consts::PI }))
-        .on_press(|s: &mut State| s.output_open = !s.output_open);
-    let mut strip = col().key("output").w_full().fill(t.nav).child(bar);
-    if open {
-        let shown = last_lines(&step.output, 400).trim_end();
-        let body = if shown.trim().is_empty() { "No output yet" } else { shown };
-        strip = strip.child(
-            col()
-                .key(format!("output-text-{i}"))
-                .w_full()
-                .h(220.0)
-                .px(12.0)
-                .py(8.0)
-                .scroll(ScrollSpec { stick_bottom: true })
-                .child(text(body.to_owned()).font(k.ty.mono).color(t.text2).wrap().selectable(true)),
-        );
+    let title = match step.kind {
+        Kind::Prompt => "Prompt",
+        Kind::Read => "Read",
+        Kind::Search => "Search",
+        Kind::Web => "Web",
+        Kind::Run if git => "Git",
+        Kind::Run => "Shell",
+        _ => &step.title,
+    };
+    if count > 1 {
+        let position = format!("{title} {} of {count}", index + 1);
+        bar = bar.child(crumb_button(t, "prev-result", &ic::CHEVRON_LEFT, "Previous result  k").disabled(index == 0)
+                .on_press(|s: &mut State| s.step_result(false)))
+            .child(tabular(text(position).font(k.ty.small_medium).color(t.text2)))
+            .child(crumb_button(t, "next-result", &ic::CHEVRON_RIGHT, "Next result  j").disabled(index + 1 == count)
+                .on_press(|s: &mut State| s.step_result(true)));
+    } else {
+        bar = bar.child(icon(step_icon(step), 14.0).color(t.text2))
+            .child(text(title.to_owned()).font(k.ty.ui_medium).color(t.text).max_lines(1).shrink());
     }
-    Some(strip)
+    bar = bar.child(spacer());
+    if step.kind != Kind::Prompt {
+        let status = step.exit.map_or_else(|| status.to_owned(), |code| format!("{status} · Exit {code}"));
+        bar = bar.child(text(status).font(k.ty.small_medium).color(color).px(6.0).py(2.0).radius(4.0).fill(fill))
+            .child(text(span(step.end.unwrap_or(s.now_ms) - step.start)).font(k.ty.mono).color(t.text3));
+    }
+    panel = panel.child(bar.child(close));
+    if run {
+        panel = panel.child(col().key(format!("command-{i}")).w_full().max_h(140.0).px(12.0).py(8.0)
+            .fill(t.raised).scroll(ScrollSpec { stick_bottom: false })
+            .child(code(k, &step.command, "bash", t.text).wrap().selectable(true)));
+    } else if !input.is_empty() && input != title {
+        let context_label = if step.kind == Kind::Read {
+            row().grow(1.0).shrink().items_center().gap(6.0)
+                .child(icon(rune_kit::file_icon(input), 14.0).color(t.text2))
+                .child(path_label(k, t, input, true, false, true))
+        } else {
+            text(input.to_owned()).font(k.ty.mono).color(t.text).grow(1.0).shrink().selectable(true).max_lines(2)
+        };
+        let mut context = row().w_full().fill(t.raised).px(12.0).py(6.0).gap(8.0).items_center()
+            .child(context_label.help(input.to_owned()));
+        if let Some(r) = result.filter(|r| !r.range.is_empty()) {
+            context = context.child(text(r.range.clone()).font(k.ty.small).color(t.text2));
+        }
+        if step.kind == Kind::Read && let Some(file) = s.changes.iter().position(|c| c.file == input) {
+            context = context.child(button(k, t, "preview-diff", "Show diff")
+                .on_press(move |s: &mut State, tx: &mut Tx| s.go_to_file(file, tx)));
+        }
+        panel = panel.child(context);
+    }
+    let body = if output.trim().is_empty() {
+        let reason = match step.status {
+            activity::Status::Running => "Waiting for the tool to return…",
+            _ if run => "No output",
+            _ if step.kind == Kind::Read => "File contents weren’t recorded for this read.",
+            _ if !step.detail.is_empty() => &step.detail,
+            _ => "No result was recorded for this step.",
+        };
+        text(reason.to_owned()).font(k.ty.ui).color(t.text2)
+    } else if run && output.contains('\x1b') {
+        let mut log = AnsiLog::new();
+        log.push(output);
+        log.finish();
+        let (plain, style) = log.resolve(&AnsiPalette::from_kit(k));
+        text(plain).font(k.ty.mono).color(t.text).spans(style.spans)
+    } else if git && output.lines().any(|line| line.starts_with("diff --git ")) {
+        code(k, output, "diff", t.text)
+    } else if step.kind == Kind::Read {
+        code(k, output, rune_kit::syntax::lang_for_path(input).unwrap_or("text"), t.text)
+    } else {
+        text(output.to_owned()).font(if run || step.kind == Kind::Search { k.ty.mono } else { k.ty.ui }).color(t.text)
+    };
+    Some(panel.child(col().key(format!("result-{i}-{index}")).w_full().grow(1.0).shrink().padding(12.0)
+        .scroll(ScrollSpec { stick_bottom: run && step.status == activity::Status::Running })
+        .child(body.wrap().selectable(true))))
+}
+
+fn code(k: &Kit, source: &str, lang: &str, ink: Color) -> El {
+    let highlights = Highlighter::builtin().highlight(Some(lang), source);
+    text(source.to_owned()).font(k.ty.mono).color(ink).spans(SyntaxTheme::from_kit(k).spans(&highlights, 0))
 }
 
 /// The current diff source, shown once in the turn selector.
@@ -1296,7 +1365,7 @@ fn key_chip(k: &Kit, t: &Tokens, keys: &str) -> El {
 fn hint_bar(s: &State, k: &Kit, t: &Tokens) -> El {
     let hint = |keys: &str, words: &str| row().gap(4.0).items_center().child(key_chip(k, t, keys)).child(text(words.to_owned()).font(k.ty.small).color(t.text3));
     let split_words = if s.diff.mode() == DiffMode::Split { "Inline" } else { "Side by side" };
-    row()
+    let mut bar = row()
         .key("hints")
         .w_full()
         .h(size::HINTS_H)
@@ -1304,15 +1373,25 @@ fn hint_bar(s: &State, k: &Kit, t: &Tokens) -> El {
         .gap(16.0)
         .items_center()
         .fill(t.nav)
-        .border_sides([1.0, 0.0, 0.0, 0.0], t.border)
-        .child(hint("j k", "File"))
-        .child(hint("n p", "Hunk"))
-        .child(hint("v", "Mark viewed"))
-        .child(hint("s", split_words))
-        .child(hint("m", "Symbols"))
-        .child(hint("f", if s.context_action(s.current_file()) == Some(Context::ChangesOnly) { "Changes only" } else { "Full file" }))
-        .child(hint("t", "Turns"))
-        .child(hint("o", "Output"))
+        .border_sides([1.0, 0.0, 0.0, 0.0], t.border);
+    if let Some(preview) = s.preview {
+        bar = bar.child(hint("Esc", "Back"));
+        if let Preview::Step(i, _) = preview
+            && s.current_activity().and_then(|a| a.steps.get(i)).is_some_and(|step| step.previews.len() > 1) {
+            bar = bar.child(hint("j k", "Result"));
+        }
+    } else {
+        bar = bar.child(hint("j k", "File"))
+            .child(hint("n p", "Hunk"))
+            .child(hint("v", "Mark viewed"))
+            .child(hint("s", split_words))
+            .child(hint("m", "Symbols"))
+            .child(hint("f", if s.context_action(s.current_file()) == Some(Context::ChangesOnly) { "Changes only" } else { "Full file" }));
+    }
+    if s.current_activity().and_then(Activity::last_run).is_some() {
+        bar = bar.child(hint("o", "Output"));
+    }
+    bar.child(hint("t", "Turns"))
         .child(hint(", .", "Width"))
         .child(spacer())
         .child(hint("?", if s.keys_open { "Hide keys" } else { "All keys" }))

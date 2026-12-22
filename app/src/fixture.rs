@@ -1,6 +1,6 @@
 //! Made-up sessions for snapshots and tests, so captures never show real work.
 
-use crate::activity::{Activity, Kind, Status as Step, made_up};
+use crate::activity::{Activity, Kind, ResultPreview, Status as Step, made_up};
 use crate::model::{Change, Session, Status, Turn};
 use crate::state::{Conn, DiffKey, Source, State};
 
@@ -92,6 +92,12 @@ fn turn_three(ending: Ending) -> Activity {
         made_up(Kind::Edit, "Edited fetch.ts", "web/", Step::Done, at(31.0), &["web/fetch.ts"]),
         made_up(Kind::Run, "cargo test retry", "", Step::Running, at(39.0), &[]),
     ];
+    steps[1].previews = steps[1].files.iter().zip([
+        "pub fn delay(attempt: u32, base_ms: u64, max_ms: u64) -> u64 {\n    let factor = 1 << attempt.min(16);\n    (base_ms * factor).min(max_ms)\n}",
+        "export async function fetchWithRetry(url: string) {\n  return fetch(url);\n}",
+        "[retry]\nattempts = 3\nbase_ms = 100",
+        "[retry]\nenabled = true\nmax_ms = 250",
+    ]).map(|(path, text)| ResultPreview { input: path.clone(), range: "From line 12".into(), text: text.into() }).collect();
     steps[2].patches = vec![
         change("config/legacy.toml", Status::Deleted, legacy_patch()),
         change("config/retry.toml", Status::Modified, config_patch()),
@@ -111,7 +117,7 @@ fn turn_three(ending: Ending) -> Activity {
         steps[run].end = Some(at(55.0));
         steps[run].exit = Some(101);
         steps[run].detail = "exit 101".into();
-        steps[run].output = format!("{TEST_RUN}test retry::respects_max_delay ... FAILED\n\nfailures:\n\n---- retry::respects_max_delay stdout ----\nthread 'retry::respects_max_delay' panicked at tests/retry.rs:42:5:\nassertion failed: delay <= Duration::from_secs(5)\n  left: 6000ms\n right: 5000ms\n\ntest result: FAILED. 7 passed; 1 failed; 0 ignored\n");
+        steps[run].output = format!("{TEST_RUN}test retry::respects_max_delay ... \x1b[31mFAILED\x1b[0m\n\nfailures:\n\n---- retry::respects_max_delay stdout ----\nthread 'retry::respects_max_delay' panicked at tests/retry.rs:42:5:\nassertion failed: delay <= Duration::from_secs(5)\n  left: 6000ms\n right: 5000ms\n\ntest result: \x1b[31mFAILED\x1b[0m. 7 passed; 1 failed; 0 ignored\n");
         a.end = Some(at(56.0));
         a.said = "One test fails: jitter can push the delay past the 5 s cap.".into();
     }
@@ -123,7 +129,7 @@ fn turn_three(ending: Ending) -> Activity {
         rerun.output = format!("{TEST_RUN}test retry::respects_max_delay ... ok\n\ntest result: ok. 8 passed; 0 failed; 0 ignored\n");
         steps.push(rerun);
         a.end = Some(at(74.0));
-        a.said = "I capped the delay after adding jitter. All 8 retry tests pass.".into();
+        a.said = "I capped the delay **after adding jitter** in `src/net/backoff.rs`.\n\nAll **8 retry tests** pass, including `respects_max_delay`.".into();
     }
     a.steps = steps;
     a
@@ -134,7 +140,7 @@ pub fn failed(s: &mut State) {
     demo(s);
     s.sessions[0].busy = false;
     s.show_activity(turn_three(Ending::Failed));
-    s.output_open = true;
+    s.toggle_output();
 }
 
 /// The demo after the agent fixed the failure and the tests passed.
@@ -142,6 +148,22 @@ pub fn done(s: &mut State) {
     demo(s);
     s.sessions[0].busy = false;
     s.show_activity(turn_three(Ending::Fixed));
+}
+
+pub fn git(s: &mut State) {
+    demo(s);
+    s.toggle_pin();
+    s.sessions[0].busy = false;
+    let mut a = turn_three(Ending::Fixed);
+    let mut check = made_up(Kind::Run, "git diff -- config/retry.toml", "", Step::Done, a.start + 74_000.0, &[]);
+    check.command = "cd /work/acme-api && git diff -- config/retry.toml".into();
+    check.exit = Some(0);
+    check.output = format!("diff --git a/config/retry.toml b/config/retry.toml\n{}", config_patch());
+    a.end = check.end;
+    a.steps.push(check);
+    a.said = "I checked `config/retry.toml` with `git diff`.".into();
+    s.show_activity(a);
+    s.toggle_output();
 }
 
 /// The demo with Changes as an outline: each file's changed symbols under it. Here the agent

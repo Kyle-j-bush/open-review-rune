@@ -55,6 +55,13 @@ pub enum Picker {
     Turn,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Preview {
+    Reply,
+    /// Timeline row and result within a group of reads or searches.
+    Step(usize, usize),
+}
+
 /// What the diff shows: the folder's uncommitted changes, or turns `a..=b` (oldest-first indices).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Source {
@@ -159,6 +166,7 @@ pub struct State {
     pub source: Source,
     /// The fixed end of a Shift-extended range.
     pub anchor: usize,
+    pub turn_pinned: bool,
     pub changes: Vec<Change>,
     /// Each change's viewed mark, computed once per load.
     marks: Vec<String>,
@@ -188,10 +196,9 @@ pub struct State {
     list_width: f32,
     list_width_preview: Option<f32>,
     list_width_saver: Option<Saver>,
-    /// The command output panel is open.
-    pub output_open: bool,
-    /// The step whose output shows; `None` follows the latest command.
-    pub run_pick: Option<usize>,
+    /// Command to reopen with `o`; defaults to the latest command.
+    run_pick: Option<usize>,
+    pub preview: Option<Preview>,
     /// The selected turns' timeline, once it has loaded for `activity_for`.
     pub activity: Option<Activity>,
     pub activity_for: Option<ActKey>,
@@ -221,6 +228,7 @@ impl State {
             turns_error: None,
             source: Source::Working,
             anchor: 0,
+            turn_pinned: false,
             changes: Vec::new(),
             marks: Vec::new(),
             symbols: Vec::new(),
@@ -243,8 +251,8 @@ impl State {
             list_width: size::LIST_W,
             list_width_preview: None,
             list_width_saver: None,
-            output_open: false,
             run_pick: None,
+            preview: None,
             activity: None,
             activity_for: None,
             activity_error: None,
@@ -450,6 +458,7 @@ impl State {
         self.dirty.activity = false;
         if key != self.activity_asked {
             self.run_pick = None;
+            self.preview = None;
             self.edit_pick = None;
             // The same session keeps its last timeline on screen until the next one arrives.
             let same_session = key.as_ref().zip(self.activity_for.as_ref()).is_some_and(|(a, b)| a.session == b.session);
@@ -491,13 +500,32 @@ impl State {
         on_latest && self.selected().is_some_and(|s| s.busy)
     }
 
-    /// Selecting a command must respect the user's last choice of panel size.
-    pub fn pick_run(&mut self, step: usize) {
-        self.run_pick = Some(step);
+    pub fn toggle_output(&mut self) {
+        if let Some(i) = self.run_pick.or_else(|| self.current_activity()?.last_run()) {
+            self.inspect(i);
+        }
+    }
+
+    pub fn inspect(&mut self, step: usize) {
+        let Some(row) = self.current_activity().and_then(|a| a.steps.get(step)) else { return };
+        if row.kind == Kind::Run {
+            self.run_pick = Some(step);
+        }
+        self.preview = (!matches!(self.preview, Some(Preview::Step(i, _)) if i == step)).then_some(Preview::Step(step, 0));
+    }
+
+    pub fn step_result(&mut self, forward: bool) {
+        let Some(Preview::Step(i, index)) = self.preview else { return };
+        let Some(row) = self.current_activity().and_then(|a| a.steps.get(i)) else { return };
+        let next = if forward { index + 1 } else { index.saturating_sub(1) };
+        if next < row.previews.len() {
+            self.preview = Some(Preview::Step(i, next));
+        }
     }
 
     pub fn pick_edit(&mut self, step: Option<usize>) {
-        self.edit_pick = step.filter(|i| self.edit_pick != Some(*i)
+        let inspecting = self.preview.take().is_some();
+        self.edit_pick = step.filter(|i| (inspecting || self.edit_pick != Some(*i))
             && self.current_activity().is_some_and(|a| a.steps.get(*i).is_some()));
         self.display_changes(None);
     }
@@ -544,6 +572,7 @@ impl State {
             return;
         }
         self.session = Some(id);
+        self.turn_pinned = false;
         self.full_files.clear();
         self.turns.clear();
         self.turns_for = None;
@@ -556,6 +585,7 @@ impl State {
     fn clear_session(&mut self) {
         self.picker = None;
         self.session = None;
+        self.turn_pinned = false;
         self.turns.clear();
         self.turns_for = None;
         self.turns_error = None;
@@ -571,9 +601,23 @@ impl State {
             self.pick_edit(None);
             return;
         }
+        self.turn_pinned = false;
         self.source = source;
         self.clear_changes();
         self.request_diff();
+    }
+
+    pub fn toggle_pin(&mut self) {
+        self.picker = None;
+        let Some(last) = self.turns.len().checked_sub(1) else { return };
+        if self.turn_pinned {
+            self.turn_pinned = false;
+            if self.source != Source::Turns(last, last) {
+                self.click_turn(last, false);
+            }
+        } else {
+            self.turn_pinned = self.source == Source::Turns(last, last);
+        }
     }
 
     /// Plain click picks one turn; Shift-click extends a turn range from its anchor.
@@ -602,6 +646,8 @@ impl State {
     }
 
     fn clear_changes(&mut self) {
+        self.preview = None;
+        self.target = None;
         self.edit_pick = None;
         self.snapshot = Loaded::default();
         self.changes.clear();
@@ -642,7 +688,7 @@ impl State {
     /// Scrolls the diff to `file`'s line `line` (on the old side when `old_side`).
     pub fn jump_to_symbol(&mut self, file: usize, line: u32, old_side: bool, tx: &mut Tx) {
         let side = if old_side { Side::Old } else { Side::New };
-        self.go_to_line(file, LineRef::new(side, line), tx);
+        self.go_to(file, Some(LineRef::new(side, line)), tx);
     }
 
     // ---- where the reader is ----
@@ -667,14 +713,23 @@ impl State {
 
     /// Scrolls `file`'s header to the top and makes it the current file.
     pub fn go_to_file(&mut self, file: usize, tx: &mut Tx) {
-        self.diff.scroll_to_file(file, tx);
-        self.target = Some(Target { file, line: None, seen: false });
+        self.go_to(file, None, tx);
     }
 
-    /// Scrolls to `file`'s line `at` and makes it the current file and line.
-    pub fn go_to_line(&mut self, file: usize, at: LineRef, tx: &mut Tx) {
-        self.diff.scroll_to_line(file, at, tx);
-        self.target = Some(Target { file, line: Some(at), seen: false });
+    fn go_to(&mut self, file: usize, line: Option<LineRef>, tx: &mut Tx) {
+        self.target = Some(Target { file, line, seen: false });
+        if self.preview.take().is_some() {
+            // Rune can only reveal virtual rows once the diff is visible again.
+            tx.after_presented(move |s: &mut State, _, tx| {
+                if s.preview.is_none() && s.target.is_some_and(|t| t.file == file && t.line == line) {
+                    s.go_to(file, line, tx);
+                }
+            });
+        } else if let Some(at) = line {
+            self.diff.scroll_to_line(file, at, tx);
+        } else {
+            self.diff.scroll_to_file(file, tx);
+        }
     }
 
     /// Next or previous file from the current one (`j`/`k`, the toolbar arrows).
@@ -940,6 +995,13 @@ impl State {
                 {
                     self.edit_pick = None;
                 }
+                let unchanged = |i: usize| self.activity.as_ref().and_then(|a| a.steps.get(i))
+                    .zip(activity.steps.get(i)).is_some_and(|(a, b)| a.start == b.start && a.kind == b.kind);
+                self.run_pick = self.run_pick.filter(|&i| unchanged(i));
+                self.preview = self.preview.filter(|&preview| match preview {
+                    Preview::Step(i, _) => unchanged(i),
+                    Preview::Reply => !activity.said.is_empty(),
+                });
                 self.history = history.shared();
                 self.activity = Some(activity);
                 self.activity_for = Some(key);
@@ -996,14 +1058,17 @@ impl State {
         self.turns_for = Some(id.to_owned());
         let find = |id: &Option<String>| id.as_ref().and_then(|id| self.turns.iter().position(|t| &t.id == id));
         let latest = self.turns.len().checked_sub(1);
-        self.source = match (first_load || was_on_latest, latest, ends) {
+        self.source = match (first_load || (was_on_latest && !self.turn_pinned), latest, ends) {
             (true, Some(last), _) => Source::Turns(last, last),
             (true, None, _) => Source::Working,
             (false, _, Some((a, b))) => match (find(&a), find(&b), latest) {
                 (Some(a), Some(b), Some(last)) if grows && a < b => Source::Turns(a, last),
                 (Some(_), Some(b), Some(last)) if grows => Source::Turns(last, b),
                 (Some(a), Some(b), _) => Source::Turns(a, b),
-                _ => latest.map_or(Source::Working, |last| Source::Turns(last, last)),
+                _ => {
+                    self.turn_pinned = false;
+                    latest.map_or(Source::Working, |last| Source::Turns(last, last))
+                }
             },
             (false, _, None) => Source::Working,
         };
@@ -1077,7 +1142,7 @@ impl State {
         self.symbols = loaded.symbols[range].to_vec();
         self.fold_loaded_files();
         // A live refresh keeps you on the file you were reading.
-        if let (Some(file), Some(tx)) = (current, tx)
+        if self.preview.is_none() && let (Some(file), Some(tx)) = (current, tx)
             && let Some(i) = self.changes.iter().position(|c| c == &file).or_else(|| self.changes.iter().position(|c| c.file == file.file))
         {
             self.go_to_file(i, tx);
@@ -1088,7 +1153,7 @@ impl State {
 
     pub fn on_key(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
         if ev.mods.cmd || ev.mods.ctrl || ev.mods.alt {
-            return self.diff.key(ev, tx);
+            return self.preview.is_none() && self.diff.key(ev, tx);
         }
         match &ev.key {
             Key::Up => self.step_turn(true, ev.mods.shift),
@@ -1097,8 +1162,11 @@ impl State {
                 self.keys_open = false;
                 self.picker = None;
             }
+            Key::Escape if self.preview.is_some() => self.preview = None,
             Key::Escape if self.edit_pick.is_some() => self.pick_edit(None),
             Key::Text(t) => match t.as_str() {
+                "j" | "k" if self.preview.is_some() => self.step_result(t == "j"),
+                "v" | "s" | "f" | "n" | "p" | "[" | "]" if self.preview.is_some() => return false,
                 "j" => self.step_file(true, tx),
                 "k" => self.step_file(false, tx),
                 "n" | "]" => self.step_hunk(true, tx),
@@ -1113,7 +1181,7 @@ impl State {
                 "u" if self.working_available() => self.select_source(Source::Working),
                 "a" => self.select_all_turns(),
                 "r" => self.reload(),
-                "o" => self.output_open = !self.output_open,
+                "o" => self.toggle_output(),
                 "t" if self.session.is_some() => self.picker = (self.picker != Some(Picker::Turn)).then_some(Picker::Turn),
                 "b" => self.sidebar.hidden = !self.sidebar.hidden,
                 "d" => self.sidebar.compact = !self.sidebar.compact,
@@ -1128,9 +1196,9 @@ impl State {
                     });
                 }
                 "?" => self.keys_open = !self.keys_open,
-                _ => return self.diff.key(ev, tx),
+                _ => return self.preview.is_none() && self.diff.key(ev, tx),
             },
-            _ => return self.diff.key(ev, tx),
+            _ => return self.preview.is_none() && self.diff.key(ev, tx),
         }
         true
     }
@@ -1364,15 +1432,28 @@ mod tests {
     }
 
     #[test]
-    fn picking_another_command_preserves_output_visibility() {
+    fn one_activity_at_a_time_and_back_to_the_same_diff() {
         let mut s = with_session();
-        s.output_open = true;
-        s.pick_run(2);
-        assert!(s.output_open);
-        s.output_open = false;
-        s.pick_run(5);
-        assert_eq!(s.run_pick, Some(5));
-        assert!(!s.output_open);
+        crate::fixture::demo(&mut s);
+        let changes = s.changes.clone();
+        s.inspect(1);
+        s.step_result(false);
+        assert_eq!(s.preview, Some(Preview::Step(1, 0)));
+        s.step_result(true);
+        assert_eq!(s.preview, Some(Preview::Step(1, 1)));
+        s.preview = Some(Preview::Reply);
+        s.step_result(true);
+        assert_eq!(s.preview, Some(Preview::Reply));
+        s.toggle_output();
+        assert_eq!(s.preview, Some(Preview::Step(5, 0)));
+        s.toggle_output();
+        assert_eq!(s.preview, None);
+        assert_eq!(s.changes, changes);
+        s.pick_edit(Some(2));
+        s.inspect(1);
+        s.pick_edit(Some(2));
+        assert_eq!(s.preview, None);
+        assert_eq!(s.edit_pick, Some(2));
     }
 
     #[test]
@@ -1381,6 +1462,25 @@ mod tests {
         s.apply_turns("ses_1", Ok(turns(3)));
         assert_eq!(s.source, Source::Turns(2, 2));
         assert_eq!(s.diff_key(), Some(DiffKey::Turns { session: "ses_1".into(), from: "msg_2".into(), to: "msg_2".into() }));
+    }
+
+    #[test]
+    fn pin_tracks_the_message_until_following_resumes() {
+        let mut s = with_session();
+        s.apply_turns("ses_1", Ok(turns(3)));
+        s.toggle_pin();
+        let mut moved = turns(4);
+        moved.remove(0);
+        s.apply_turns("ses_1", Ok(moved));
+        assert_eq!(s.source, Source::Turns(1, 1));
+        assert_eq!(s.act_key().unwrap().until.as_deref(), Some("msg_3"));
+        s.toggle_pin();
+        assert_eq!(s.source, Source::Turns(2, 2));
+        s.apply_turns("ses_1", Ok(turns(5)));
+        assert_eq!(s.source, Source::Turns(4, 4));
+        s.toggle_pin();
+        s.click_turn(1, false);
+        assert!(!s.turn_pinned);
     }
 
     #[test]
