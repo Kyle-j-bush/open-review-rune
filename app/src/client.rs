@@ -36,6 +36,20 @@ impl std::fmt::Debug for Endpoint {
 pub struct Event {
     pub kind: String,
     pub session: Option<String>,
+    pub tool: Option<Box<ToolEvent>>,
+}
+
+/// A tool call starting or ending. The start says what it does; a script's end says where it did it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ToolEvent {
+    pub id: String,
+    /// The session's folder.
+    pub root: PathBuf,
+    pub command: String,
+    pub workdir: String,
+    pub folders: Vec<PathBuf>,
+    /// It moved to the background, so this isn't its end.
+    pub background: bool,
 }
 
 fn registration_file() -> Option<PathBuf> {
@@ -208,7 +222,17 @@ fn parse_event(data: &str) -> Option<Event> {
     let root = doc.root();
     let kind = root.get("type")?.as_str()?.to_owned();
     let session = root.pointer("/data/sessionID").and_then(|n| n.as_str()).map(str::to_owned);
-    Some(Event { kind, session })
+    let text = |pointer: &str| root.pointer(pointer).and_then(|n| n.as_str()).unwrap_or_default().to_owned();
+    let tool = kind.starts_with("session.tool.").then(|| Box::new(ToolEvent {
+        id: text("/data/id"),
+        root: text("/location/directory").into(),
+        command: text(if root.pointer("/data/input/code").is_some() { "/data/input/code" } else { "/data/input/command" }),
+        workdir: text("/data/input/workdir"),
+        folders: root.pointer("/data/metadata/toolCalls").and_then(|n| n.iter_array()).into_iter().flatten()
+            .filter_map(|call| call.pointer("/input/workdir")?.as_str().map(PathBuf::from)).collect(),
+        background: text("/data/metadata/status") == "running" || root.pointer("/data/metadata/jobID").is_some(),
+    }));
+    Some(Event { kind, session, tool })
 }
 
 /// Percent-encodes a query value.
@@ -261,7 +285,11 @@ mod tests {
     #[test]
     fn parses_stream_events() {
         let e = parse_event(r#"{"id":"evt_1","type":"session.idle","data":{"sessionID":"ses_1"}}"#).unwrap();
-        assert_eq!(e, Event { kind: "session.idle".into(), session: Some("ses_1".into()) });
+        assert_eq!(e, Event { kind: "session.idle".into(), session: Some("ses_1".into()), tool: None });
+        let e = parse_event(r#"{"type":"session.tool.called","location":{"directory":"/r"},"data":{"sessionID":"ses_1","id":"call_1","input":{"command":"ls","workdir":"../wt"}}}"#).unwrap();
+        assert_eq!(e.tool.as_deref(), Some(&ToolEvent { id: "call_1".into(), root: "/r".into(), command: "ls".into(), workdir: "../wt".into(), ..ToolEvent::default() }));
+        let e = parse_event(r#"{"type":"session.tool.success","data":{"id":"call_1","metadata":{"toolCalls":[{"tool":"read"},{"tool":"shell","input":{"workdir":"/wt"}}]}}}"#).unwrap();
+        assert_eq!(e.tool.map(|t| (t.folders, t.background)), Some((vec!["/wt".into()], false)));
         assert_eq!(parse_event("not json"), None);
     }
 
@@ -274,8 +302,8 @@ mod tests {
             out.extend(events.feed(&line));
         }
         assert_eq!(out, vec![
-            Event { kind: "session.idle".into(), session: Some("ses_1".into()) },
-            Event { kind: "session.created".into(), session: None },
+            Event { kind: "session.idle".into(), session: Some("ses_1".into()), tool: None },
+            Event { kind: "session.created".into(), session: None, tool: None },
         ]);
     }
 

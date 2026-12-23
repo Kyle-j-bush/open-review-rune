@@ -20,7 +20,7 @@ The builds are unsigned. On macOS, right-click → **Open** the first time. On W
 
 ## What you see
 
-- **Projects and sessions** are picked from the top bar, in OpenCode's order. The newest session opens on its own.
+- **Projects and sessions** are picked from the top bar, in OpenCode's order. The newest session opens on its own. Chats in a project's worktrees are listed with the project, with the worktree's folder beside the title.
 - **Activity**: what the agent read, edited and ran, live.
 - **Changes**: the bar under each file’s `+`/`−` counts shows how many lines changed relative to the largest edit. Press `v` to mark the file you're reading viewed; it dims and folds away. The total beside the title says how many files changed; hover it to see how many you've viewed.
 - **Diff**: inline or side by side, with word-level highlights. Each change shows 3 lines around it; click a **Show N unchanged lines** bar to open that range, or **Show full file** in a file's header (`f` for the file you're on) to open them all. **Changes only** folds them again.
@@ -49,7 +49,15 @@ Use the sidebar button or `b` to hide or show **Activity and Changes**. Switchin
 | --- | --- |
 | [![One edit selected](docs/open-review-edit.png)](docs/open-review-edit.png) | [![Two turns selected](docs/open-review-range.png)](docs/open-review-range.png) |
 
-**All changes** or `Esc` goes back to the full turn. If a turn's snapshot is empty (for example, the session edited files outside its folder), Open Review shows **Saved edits**: the patches recorded for each edit, including subagents'. Edits made by shell commands can be missing there.
+**All changes** or `Esc` goes back to the full turn. OpenCode's snapshot of a turn covers the session's own folder and stops when the agent first goes idle. Open Review adds the recorded edits it leaves out, such as a subagent's in a worktree or after you've moved on (**3 files + 5 saved**), under the turn that started them. If the snapshot is empty, it shows just those **Saved edits**. A file OpenCode overwrote whole shows only its new text, marked **Truncated**.
+
+OpenCode doesn't record which files a shell command changed. In worktrees and other repositories, Open Review works it out by matching when each command ran with its own record of the files, Git's commit times and when files were last written. In the session's own folder it reads OpenCode's snapshots of each step. Several changes to one file show as one diff.
+
+- **Keep it open** while agents work in worktrees. It looks at the project's worktrees around each command, and every couple of seconds at those a running command names, so versions that are later overwritten or deleted aren't lost. Changes made while it was closed show only if they were committed or are still there.
+- **Unclear author** on a file means something else could have changed it too, such as another agent working in that worktree at the same moment.
+- A file has two rows if something Open Review couldn't see changed it between two edits.
+
+Those versions are kept on your machine in `worktrees` in the app's data folder (on macOS, `~/Library/Application Support/Open Review`), for 30 days after the last change. Files Git ignores and files over 2 MB are left out. Nothing is written to your repositories.
 
 ## Keys
 

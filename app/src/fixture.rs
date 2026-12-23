@@ -11,7 +11,7 @@ fn now() -> f64 {
 }
 
 fn session(id: &str, title: &str, dir: &str, mins_ago: f64, busy: bool) -> Session {
-    Session { id: id.into(), title: title.into(), directory: dir.into(), workspace: None, updated: now() - mins_ago * MIN, busy }
+    Session { id: id.into(), title: title.into(), directory: dir.into(), root: dir.into(), workspace: None, updated: now() - mins_ago * MIN, busy }
 }
 
 fn change(file: &str, status: Status, patch: String) -> Change {

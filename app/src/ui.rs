@@ -460,17 +460,20 @@ fn picker_menu(s: &State, k: &Kit, t: &Tokens, picker: Picker) -> El {
         // Keep OpenCode's order, using the first session to represent each other project.
         let mut folders = HashSet::new();
         for item in s.sessions.iter().filter(|item| {
-            if project { folders.insert(item.directory.as_str()) } else { item.directory == selected.directory }
+            if project { folders.insert(item.root.as_str()) } else { item.root == selected.root }
         }) {
-            let item = if project && item.directory == selected.directory { selected } else { item };
+            let item = if project && item.root == selected.root { selected } else { item };
             let id = item.id.clone();
-            let name = if project { folder_name(&item.directory) } else { &item.title };
-            let detail = if project { &item.directory } else { &item.title };
+            let name = if project { folder_name(&item.root) } else { &item.title };
+            // A chat in a worktree (or a subfolder) says which one.
+            let place = (!project && item.directory != item.root).then(|| folder_name(&item.directory));
+            let detail = if project { item.root.clone() } else if place.is_some() { format!("{}\n{}", item.title, item.directory) } else { item.title.clone() };
             let current = selected.id == id;
             list = list.child(
                 list_row(format!("pick-{id}"), t, size::ROW_H, if current { Sel::Quiet } else { Sel::None }, false)
-                    .role("button").focusable(true).label(name.to_owned()).help(detail.clone())
+                    .role("button").focusable(true).label(name.to_owned()).help(detail)
                     .child(text(name.to_owned()).font(k.ty.ui).color(t.text).grow(1.0).shrink().max_lines(1))
+                    .children(place.map(|place| text(place.to_owned()).font(k.ty.small).color(t.text3).max_lines(1).max_w(110.0)))
                     .child(text(if current { "✓" } else { "" }).font(k.ty.ui_medium).color(t.accent))
                     .on_press(move |s: &mut State| s.select_session(id.clone())),
             );
@@ -667,7 +670,7 @@ fn breadcrumb(s: &State, k: &Kit, t: &Tokens, inset: f32) -> El {
             .child(icon(&ic::CHEVRON_DOWN, 14.0).color(t.text2))
     };
     crumb = crumb
-        .child(menu(Picker::Project, folder_name(&session.directory), "Switch project"))
+        .child(menu(Picker::Project, folder_name(&session.root), "Switch project"))
         .child(menu(Picker::Session, &session.title, "Switch session"))
         .child(menu(Picker::Turn, &source_title(s), "Choose turn  t"));
     if s.turn_pinned || matches!(s.source, Source::Turns(a, b) if a == b && b + 1 == s.turns.len()) {
@@ -841,7 +844,8 @@ fn step_row(s: &State, k: &Kit, t: &Tokens, a: &Activity, i: usize, step: &Step,
     let row_el = if picked { row_el } else { row_el.help(help) };
     let row_el = row_el.role("button").focusable(true).press_on_return().cursor(Cursor::Pointer);
     match step.kind {
-        _ if !step.patches.is_empty() => row_el
+        // A command shows its output; what it changed is under Changes.
+        _ if !step.patches.is_empty() && step.kind != Kind::Run => row_el
             .label(format!("Show saved edits: {}", step.title))
             .on_press(move |s: &mut State| s.pick_edit(Some(i))),
         Kind::Edit if step.files.len() == 1 && step.status == activity::Status::Done
@@ -941,13 +945,19 @@ fn files_section(s: &State, k: &Kit, t: &Tokens) -> El {
         let (adds, dels) = s.changes.iter().fold((0u32, 0u32), |(a, d), c| (a.saturating_add(c.additions), d.saturating_add(c.deletions)));
         // One edit's patches are few, and the toolbar counts them.
         if s.edit_pick.is_none() {
-            let words = match (s.using_history(), total) {
+            let mut words = match (s.using_history(), total - s.extra) {
                 (true, n) => n.to_string(), // "Saved edits 53"
                 (false, 1) => "1 file".to_owned(),
                 (false, n) => format!("{n} files"),
             };
+            if s.extra > 0 {
+                words.push_str(&format!(" + {} saved", s.extra));
+            }
             header = header.child(tabular(text(words).font(k.ty.small).color(t.text3).max_lines(1)).key("file-count")
-                .help(format!("{} of {total} viewed", s.viewed_count())));
+                .help(match s.extra {
+                    0 => format!("{} of {total} viewed", s.viewed_count()),
+                    _ => format!("{} of {total} viewed\nSaved: edits outside this turn's snapshot, such as in a worktree or by a subagent that kept working", s.viewed_count()),
+                }));
         }
         header = header
             .child(counts(k, t, adds, dels).help("Total lines added and removed"))
@@ -1453,7 +1463,11 @@ fn file_header(s: &State, k: &Kit, t: &Tokens, file: usize, collapsed: bool, fad
         .child(path_label(k, t, &change.file, true, viewed, false).child(note))
         .child(counts(k, t, change.additions, change.deletions));
     if change.truncated {
-        header = header.child(text("Truncated").font(k.ty.small_medium).color(t.text2).px(4.0).radius(4.0).border(1.0, t.border).help("OpenCode sent part of this file"));
+        header = header.child(text("Truncated").font(k.ty.small_medium).color(t.text2).px(4.0).radius(4.0).border(1.0, t.border).help("OpenCode recorded only part of this change"));
+    }
+    if let Some(step) = s.current_activity().and_then(|a| a.steps.iter().find(|step| step.shared.contains(&change.file))) {
+        header = header.child(text("Unclear author").font(k.ty.small_medium).color(t.text2).px(4.0).radius(4.0).border(1.0, t.border)
+            .help(format!("Nothing shows for sure which command changed this. It's under “{}”", step.title)));
     }
     if let Some(action) = s.context_action(file).filter(|_| !collapsed) {
         header = header.child(spacer()).child(context_button(k, t, file, action, s.hidden_lines(file)));

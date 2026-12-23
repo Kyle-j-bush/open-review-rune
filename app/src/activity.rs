@@ -1,12 +1,15 @@
 //! What the agent did in a turn: its prompt and tool calls in order, for the activity timeline.
 
-use std::collections::HashMap;
-use std::sync::{LazyLock, Mutex};
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::{Arc, LazyLock, Mutex};
 
 use rune_json::Node;
 
 use crate::client::{Endpoint, encode};
-use crate::model::Change;
+use crate::model::{Change, is_busy};
+use crate::shell_edits::{self, Call, Snapshots};
+use crate::work::{self, Write, written};
 
 /// Keep the end of command logs and the beginning of other tool results.
 const PREVIEW_BYTES: usize = 16 * 1024;
@@ -53,6 +56,8 @@ pub struct Step {
     pub files: Vec<String>,
     /// Only completed edits with a recorded diff, including those delegated to a child.
     pub patches: Vec<Change>,
+    /// Those of `files` that something else may have changed.
+    pub shared: Vec<String>,
     pub child: Option<String>,
     /// Original shell input, including directory changes and multi-line scripts.
     pub command: String,
@@ -77,6 +82,11 @@ pub struct Activity {
     pub between: Option<&'static str>,
     /// The latest nonempty assistant message in the selection.
     pub said: String,
+    /// Each file's whole change over the turn, and whether part of it came after OpenCode's diff of
+    /// the turn stops.
+    pub saved: Vec<(Change, bool)>,
+    /// Every subagent it called, and theirs: events from these refresh it.
+    pub children: HashSet<String>,
 }
 
 /// The turn's state as the header shows it.
@@ -113,15 +123,16 @@ impl Activity {
 #[derive(Clone, Debug, PartialEq)]
 enum Msg {
     User { id: String, time: f64, text: String },
-    Assistant { time: f64, done: bool, agent: String, model: String, parts: Vec<Part> },
+    Assistant { time: f64, done: Option<f64>, agent: String, model: String, parts: Vec<Part>, snapshots: Option<(String, String)> },
     Idle { time: f64, error: Option<String> },
-    Other { id: String },
+    /// A background command's result is one of these: its job and when it came.
+    Other { id: String, job: Option<(String, f64)> },
 }
 
 impl Msg {
     fn id(&self) -> Option<&str> {
         match self {
-            Msg::User { id, .. } | Msg::Other { id } => Some(id),
+            Msg::User { id, .. } | Msg::Other { id, .. } => Some(id),
             _ => None,
         }
     }
@@ -140,6 +151,7 @@ struct Tool {
     status: String,
     path: String,
     command: String,
+    workdir: String,
     pattern: String,
     description: String,
     files: Vec<String>,
@@ -148,7 +160,14 @@ struct Tool {
     exit: Option<i64>,
     output: String,
     start: f64,
+    /// When it really started. Before that the model was still writing it.
+    ran: f64,
     end: Option<f64>,
+    /// What `execute` ran, and the commands and edits in it: each one's folder and what it does.
+    script: String,
+    nested: Vec<(String, String)>,
+    /// It moved to the background and goes on after `end`.
+    job: Option<String>,
 }
 
 fn s<'a>(node: Node<'a>, pointer: &str) -> &'a str {
@@ -170,6 +189,44 @@ fn tail(text: &str, max: usize) -> String {
     text[at..].to_owned()
 }
 
+/// OpenCode cuts the indentation that all of a recorded patch's lines share. The lines the tool was
+/// given still have it, so this puts it back. `None` if there's nothing to add.
+fn reindented(patch: &str, given: &[&str]) -> Option<String> {
+    if !patch.starts_with("Index: ") {
+        return None;
+    }
+    let indent = |line: &str| line.len() - line.trim_start().len();
+    let mut indents: HashMap<&str, HashSet<&str>> = HashMap::new();
+    for line in given {
+        let (space, text) = line.split_at(indent(line));
+        indents.entry(text).or_default().insert(space);
+    }
+    // Each line says what could be missing in front of it, and most agree on what is.
+    let mut votes: HashMap<&str, usize> = HashMap::new();
+    let start = patch.find("\n@@")? + 1;
+    for line in patch[start..].lines().filter_map(|l| l.strip_prefix(['+', '-', ' '])) {
+        let (space, text) = line.split_at(indent(line));
+        for missing in indents.get(text).filter(|_| !text.is_empty()).into_iter().flatten().filter_map(|full| full.strip_suffix(space)) {
+            *votes.entry(missing).or_default() += 1;
+        }
+    }
+    let (missing, _) = votes.into_iter().max_by_key(|(missing, n)| (*n, std::cmp::Reverse(missing.len())))?;
+    if missing.is_empty() {
+        return None;
+    }
+    let mut out = patch[..start].to_owned();
+    for line in patch[start..].split_inclusive('\n') {
+        if line.starts_with(['+', '-', ' ']) && !line[1..].trim().is_empty() {
+            out.push_str(&line[..1]);
+            out.push_str(missing);
+            out.push_str(&line[1..]);
+        } else {
+            out.push_str(line);
+        }
+    }
+    Some(out)
+}
+
 fn parse_tool(p: Node<'_>) -> Tool {
     let state = p.get("state");
     let input = |key: &str| state.and_then(|st| st.pointer(&format!("/input/{key}"))).and_then(|n| n.as_str()).unwrap_or_default().to_owned();
@@ -187,6 +244,14 @@ fn parse_tool(p: Node<'_>) -> Tool {
         }
     }
     patches.retain(|c| !c.patch.trim().is_empty());
+    let (patch_text, old, new) = (input("patchText"), input("oldString"), input("newString"));
+    let given: Vec<&str> = patch_text.lines().filter_map(|l| l.strip_prefix(['+', '-', ' '])).chain(old.lines()).chain(new.lines()).collect();
+    for change in &mut patches {
+        if let Some(patch) = reindented(&change.patch, &given) {
+            change.patch = patch.into();
+        }
+    }
+    let path = [input("path"), input("filePath")].into_iter().find(|v| !v.is_empty()).unwrap_or_default();
     let mut output = String::new();
     if let Some(content) = state.and_then(|st| st.get("content")).and_then(|n| n.iter_array()) {
         for c in content {
@@ -200,7 +265,22 @@ fn parse_tool(p: Node<'_>) -> Tool {
         output.push_str(s(p, "/state/error"));
     }
     let name = s(p, "/name");
-    if matches!(name, "shell" | "bash") {
+    let (nested, shells, used) = inner_calls(p);
+    let script = input("code");
+    let title = match (shells.as_slice(), used.is_empty()) {
+        ([], true) => "Ran a script".to_owned(),
+        ([], false) => format!("Used {}", used.join(", ")),
+        ([one], _) => command_title(one),
+        ([first, more @ ..], _) => format!("{} (+{} more)", command_title(first), more.len()),
+    };
+    // OpenCode saves no diff for `write`, only what it was given and whether the file was new.
+    if name == "write" && patches.is_empty() && !path.is_empty()
+        && let Some(content) = p.pointer("/state/input/content").and_then(|n| n.as_str())
+    {
+        patches.push(written(&path, content, output.starts_with("Created")));
+    }
+    let ran = matches!(name, "shell" | "bash") || !shells.is_empty();
+    if ran {
         output = tail(&output, PREVIEW_BYTES);
     } else {
         limit_preview(&mut output);
@@ -208,8 +288,9 @@ fn parse_tool(p: Node<'_>) -> Tool {
     Tool {
         name: name.to_owned(),
         status: state.map(|st| s(st, "/status")).unwrap_or_default().to_owned(),
-        path: [input("path"), input("filePath")].into_iter().find(|v| !v.is_empty()).unwrap_or_default(),
-        command: input("command"),
+        path,
+        command: if name == "execute" { shells.join("\n\n") } else { input("command") },
+        workdir: input("workdir"),
         pattern: [input("pattern"), input("query"), input("url")].into_iter().find(|v| !v.is_empty()).unwrap_or_default(),
         description: match name {
             "question" => s(p, "/state/input/questions/0/question").to_owned(),
@@ -221,6 +302,7 @@ fn parse_tool(p: Node<'_>) -> Tool {
                     _ => String::new(),
                 }
             }
+            "execute" => title,
             _ => input("description"),
         },
         files,
@@ -229,8 +311,34 @@ fn parse_tool(p: Node<'_>) -> Tool {
         exit: state.and_then(|st| st.pointer("/metadata/exit")).and_then(|n| n.as_i64()),
         output,
         start: num(p, "/time/created").unwrap_or(0.0),
+        ran: num(p, "/time/ran").or_else(|| num(p, "/time/created")).unwrap_or(0.0),
         end: num(p, "/time/completed"),
+        script,
+        nested,
+        job: ["/state/metadata/jobID", "/state/metadata/shellID"].into_iter().map(|key| s(p, key)).find(|id| !id.is_empty()).map(str::to_owned),
     }
+}
+
+/// What a script ran: its commands and edits with their folders, its commands alone, and the names
+/// of the other tools it used. OpenCode records these once it's done.
+fn inner_calls(p: Node<'_>) -> (Vec<(String, String)>, Vec<String>, Vec<String>) {
+    let (mut nested, mut shells, mut used) = (Vec::new(), Vec::new(), Vec::new());
+    for call in p.pointer("/state/metadata/toolCalls").and_then(|n| n.iter_array()).into_iter().flatten() {
+        let tool = s(call, "/tool");
+        match tool {
+            "shell" | "bash" => {
+                shells.push(s(call, "/input/command").to_owned());
+                nested.push((s(call, "/input/workdir").to_owned(), s(call, "/input/command").to_owned()));
+            }
+            "edit" | "write" => nested.push((String::new(), format!("{tool} {}", s(call, "/input/path")))),
+            "patch" => nested.push((String::new(), s(call, "/input/patchText").to_owned())),
+            _ => {}
+        }
+        if !matches!(tool, "" | "shell" | "bash") && !used.iter().any(|name| name == tool) {
+            used.push(tool.to_owned());
+        }
+    }
+    (nested, shells, used)
 }
 
 fn parse_msg(m: Node<'_>) -> Msg {
@@ -251,7 +359,9 @@ fn parse_msg(m: Node<'_>) -> Msg {
             }
             Msg::Assistant {
                 time,
-                done: num(m, "/time/completed").is_some(),
+                done: num(m, "/time/completed"),
+                snapshots: m.pointer("/snapshot/files").and_then(|f| f.iter_array()).filter(|f| f.clone().next().is_some())
+                    .map(|_| (s(m, "/snapshot/start").to_owned(), s(m, "/snapshot/end").to_owned())).filter(|(a, b)| !a.is_empty() && !b.is_empty()),
                 agent: s(m, "/agent").to_owned(),
                 model: s(m, "/model/id").to_owned(),
                 parts,
@@ -262,7 +372,10 @@ fn parse_msg(m: Node<'_>) -> Msg {
             let why = s(m, "/error/message").lines().next().unwrap_or_default();
             Msg::Idle { time, error: failed.then(|| if why.is_empty() { "The agent stopped with an error".to_owned() } else { why.to_owned() }) }
         }
-        _ => Msg::Other { id: s(m, "/id").to_owned() },
+        _ => Msg::Other {
+            id: s(m, "/id").to_owned(),
+            job: Some(s(m, "/metadata/jobID")).filter(|job| !job.is_empty()).map(|job| (job.to_owned(), time)),
+        },
     }
 }
 
@@ -313,7 +426,9 @@ fn folders(files: &[String]) -> String {
 
 /// A command as people say it: the first line, without a leading `cd somewhere &&`.
 fn command_title(command: &str) -> String {
-    let line = command.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("Command");
+    let lines = || command.lines().map(str::trim).filter(|l| !l.is_empty());
+    // Going somewhere first says little about a command.
+    let line = lines().find(|l| !l.starts_with("cd ") || l.contains(['&', ';'])).or_else(|| lines().next()).unwrap_or("Command");
     let line = match line.strip_prefix("cd ") {
         Some(rest) => rest.split_once("&&").or_else(|| rest.split_once(';')).map_or(line, |(_, after)| after.trim()),
         None => line,
@@ -352,6 +467,7 @@ fn step_from(tool: &Tool, root: &str) -> Step {
         }
         "edit" | "write" | "patch" | "apply_patch" | "multiedit" => (Kind::Edit, named("Edited"), folders(&files)),
         "shell" | "bash" => (Kind::Run, command_title(&tool.command), String::new()),
+        "execute" => (if tool.command.is_empty() { Kind::Other } else { Kind::Run }, tool.description.clone(), String::new()),
         "subagent" | "task" => (Kind::Agent, if tool.description.is_empty() { "Subagent".to_owned() } else { tool.description.clone() }, String::new()),
         "webfetch" | "websearch" | "web_search" | "fetch" => (Kind::Web, if tool.pattern.is_empty() { "Searched the web".to_owned() } else { tool.pattern.clone() }, String::new()),
         "question" => (Kind::Other, "Asked you".to_owned(), String::new()),
@@ -382,7 +498,7 @@ fn step_from(tool: &Tool, root: &str) -> Step {
         let range = if kind == Kind::Read { tool.description.clone() } else { String::new() };
         previews.push(ResultPreview { input, range, text: tool.output.clone() });
     }
-    Step { kind, title, detail, status, start: tool.start, end: tool.end, files, patches, child, command: tool.command.clone(), previews, output, exit: tool.exit }
+    Step { kind, title, detail, status, start: tool.start, end: tool.end, files, patches, shared: Vec::new(), child, command: tool.command.clone(), previews, output, exit: tool.exit }
 }
 
 /// Folds a step into the one before when both are finished reads (or searches).
@@ -441,6 +557,7 @@ fn build(msgs: &[Msg], from: &str, until: Option<&str>, root: &str) -> Activity 
                     end: Some(*time),
                     files: Vec::new(),
                     patches: Vec::new(),
+                    shared: Vec::new(),
                     child: None,
                     command: String::new(),
                     previews: vec![ResultPreview { input: String::new(), range: String::new(), text: text.clone() }],
@@ -474,7 +591,7 @@ fn build(msgs: &[Msg], from: &str, until: Option<&str>, root: &str) -> Activity 
                     limit_preview(&mut reply);
                     a.said = reply;
                 }
-                if !done {
+                if done.is_none() {
                     a.between = match parts.last() {
                         Some(Part::Text(_)) => Some("Writing"),
                         Some(Part::Tool(t)) if !matches!(t.status.as_str(), "running" | "pending") => Some("Thinking"),
@@ -499,127 +616,291 @@ fn build(msgs: &[Msg], from: &str, until: Option<&str>, root: &str) -> Activity 
     a
 }
 
-/// Pages back from the newest message, so the latest turn (the usual pick) is the cheapest.
-fn messages(ep: &Endpoint, session: &str, from: Option<&str>) -> Result<Vec<Msg>, String> {
+/// A session's messages, oldest first. Pages back from the newest, so the latest turn (the usual
+/// pick) is the cheapest. Stops at message `from`, and says where the older ones continue.
+fn messages(ep: &Endpoint, session: &str, from: Option<&str>) -> Result<(Vec<Msg>, Option<String>), String> {
+    let (msgs, next) = pages(ep, session, None, from)?;
+    if let Some(id) = from && !msgs.iter().any(|m| m.id() == Some(id)) {
+        return Err("Turn outside available message history".into());
+    }
+    Ok((msgs, next))
+}
+
+fn pages(ep: &Endpoint, session: &str, cursor: Option<&str>, from: Option<&str>) -> Result<(Vec<Msg>, Option<String>), String> {
     let base = format!("/api/session/{}/message?limit=50", encode(session));
-    let mut path = format!("{base}&order=desc");
+    let mut path = cursor.map_or_else(|| format!("{base}&order=desc"), |c| format!("{base}&cursor={}", encode(c)));
     let mut msgs = Vec::new();
+    let mut rest = None;
     // A cap keeps a very long session (or a server that keeps handing out cursors) bounded.
     for _ in 0..40 {
         let (page, next) = parse_page(&ep.get(&path)?)?;
         let done = page.is_empty() || from.is_some_and(|id| page.iter().any(|m| m.id() == Some(id)));
+        rest = next.filter(|_| !page.is_empty());
         msgs.extend(page);
-        match next {
-            Some(cursor) if !done => path = format!("{base}&cursor={}", encode(&cursor)),
+        match &rest {
+            Some(cursor) if !done => path = format!("{base}&cursor={}", encode(cursor)),
             _ => break,
         }
     }
     msgs.reverse();
-    if let Some(id) = from && !msgs.iter().any(|m| m.id() == Some(id)) {
-        return Err("Turn outside available message history".into());
-    }
-    Ok(msgs)
+    Ok((msgs, rest))
 }
 
-fn child_edits(ep: &Endpoint, parent: &str, child: &str, root: &str) -> Result<Vec<Step>, String> {
-    let body = ep.get(&format!("/api/session/{}", encode(child)))?;
-    let doc = rune_json::parse(&body).map_err(|e| e.to_string())?;
-    if s(doc.root(), "/data/parentID") != parent {
-        return Err("Unrelated session".into());
-    }
-    let dir = s(doc.root(), "/data/location/directory");
-    let mut steps = build(&messages(ep, child, None)?, "", None, dir).steps;
-    steps.retain(|step| step.kind == Kind::Edit && step.status == Status::Done);
-    for step in &mut steps {
-        for file in step.files.iter_mut().chain(step.patches.iter_mut().map(|c| &mut c.file)) {
-            if !file.starts_with('/') && !std::path::Path::new(file).is_absolute() && !dir.is_empty() {
-                *file = relative(&format!("{dir}/{file}"), root);
+/// What part of a session did: its recorded edits, its commands, OpenCode's snapshots around them,
+/// and its calls to subagents.
+#[derive(Debug, Default)]
+struct Work {
+    edits: Vec<Write>,
+    shells: Vec<Call>,
+    snapshots: Vec<Snapshots>,
+    calls: Vec<(String, f64)>,
+}
+
+/// When each background command's result came.
+fn job_ends(msgs: &[Msg]) -> HashMap<String, f64> {
+    msgs.iter().filter_map(|m| match m {
+        Msg::Other { job, .. } => job.clone(),
+        _ => None,
+    }).collect()
+}
+
+fn work_in(msgs: &[Msg], jobs: &HashMap<String, f64>, session: &str, main: bool, dir: &str, root: &str) -> Work {
+    let mut out = Work::default();
+    for m in msgs {
+        let Msg::Assistant { time, parts, done, snapshots, .. } = m else { continue };
+        let first = out.shells.len();
+        for part in parts {
+            let Part::Tool(tool) = part else { continue };
+            if let Some(id) = &tool.child {
+                out.calls.push((id.clone(), tool.start));
+            }
+            if matches!(tool.name.as_str(), "shell" | "bash" | "execute") && let Some(end) = tool.end {
+                let folder = std::path::Path::new(dir);
+                let call = |place: &str, command: &str| Call {
+                    session: session.to_owned(),
+                    main,
+                    start: tool.start,
+                    ran: tool.ran,
+                    end: tool.job.as_ref().and_then(|job| jobs.get(job)).map_or(end, |at| at.max(end)),
+                    dir: folder.join(place),
+                    command: command.to_owned(),
+                    output: tool.output.clone(),
+                };
+                if tool.name == "execute" {
+                    out.shells.push(call("", &tool.script));
+                    out.shells.extend(tool.nested.iter().map(|(place, command)| call(place, command)));
+                } else {
+                    out.shells.push(call(&tool.workdir, &tool.command));
+                }
+            }
+            for mut change in step_from(tool, dir).patches {
+                change.file = placed(&change.file, dir, root);
+                out.edits.push(Write { session: session.to_owned(), call: tool.start, at: tool.ran, change, exact: true, recorded: true, shared: false });
             }
         }
+        if let (Some((from, to)), Some(at)) = (snapshots, done) && out.shells.len() > first {
+            out.snapshots.push(Snapshots { from: from.clone(), to: to.clone(), start: *time, at: *at, calls: out.shells[first..].to_vec() });
+        }
     }
-    Ok(steps)
+    out
 }
 
-/// A finished subagent's edits, as of the newest call to it that a timeline holds.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-struct ChildKey {
-    url: String,
-    parent: String,
-    child: String,
-    newest: u64,
-    root: String,
+/// A path as the session in `root` names it, from a session in `dir`.
+fn placed(file: &str, dir: &str, root: &str) -> String {
+    if file.starts_with('/') || std::path::Path::new(file).is_absolute() || dir.is_empty() {
+        relative(file, root)
+    } else {
+        relative(&format!("{dir}/{file}"), root)
+    }
 }
 
-/// Finished subagents' edits. Without it, every event of a live turn would re-read each
-/// subagent's whole history. A child that runs again is called again, which changes its key.
-static CHILD_EDITS: LazyLock<Mutex<HashMap<ChildKey, Vec<Step>>>> = LazyLock::new(Mutex::default);
-const CHILD_EDITS_MAX: usize = 256;
+/// Finished work by a key that changes when there's more of it. Without it, every event of a live
+/// turn would re-read whole histories.
+static WORK: LazyLock<Mutex<HashMap<String, Arc<Work>>>> = LazyLock::new(Mutex::default);
+const WORK_CACHED: usize = 256;
+/// Subagents read for one timeline, theirs included.
+const CHILDREN_MAX: usize = 64;
 
-fn cached_child_edits(ep: &Endpoint, parent: &str, child: &str, root: &str, key: Option<&ChildKey>) -> Result<Vec<Step>, String> {
-    if let Some(key) = key
-        && let Some(edits) = CHILD_EDITS.lock().ok().and_then(|cache| cache.get(key).cloned())
+fn cached(key: Option<String>, load: impl FnOnce() -> Result<Work, String>) -> Result<Arc<Work>, String> {
+    if let Some(key) = &key
+        && let Some(known) = WORK.lock().ok().and_then(|cache| cache.get(key).cloned())
     {
-        return Ok(edits);
+        return Ok(known);
     }
-    let edits = child_edits(ep, parent, child, root)?;
+    let work = Arc::new(load()?);
     if let Some(key) = key
-        && let Ok(mut cache) = CHILD_EDITS.lock()
+        && let Ok(mut cache) = WORK.lock()
     {
-        if cache.len() >= CHILD_EDITS_MAX {
+        if cache.len() >= WORK_CACHED {
             cache.clear();
         }
-        cache.insert(key.clone(), edits.clone());
+        cache.insert(key, work.clone());
     }
-    Ok(edits)
+    Ok(work)
+}
+
+/// A subagent's work. The call that started one can't say it's done (a background call completes at
+/// once, while its subagent is only starting), so it's kept only while the session is idle.
+fn load_child(ep: &Endpoint, parent: &str, child: &str, root: &str) -> Result<Arc<Work>, String> {
+    let body = ep.get(&format!("/api/session/{}", encode(child)))?;
+    let doc = rune_json::parse(&body).map_err(|e| e.to_string())?;
+    let info = doc.root().get("data").ok_or("OpenCode sent an unexpected reply")?;
+    if s(info, "/parentID") != parent {
+        return Err("Unrelated session".into());
+    }
+    let key = num(info, "/time/updated").filter(|_| !is_busy(info)).map(|updated| format!("{}\n{child}\n{updated}\n{root}", ep.url));
+    cached(key, || {
+        let (msgs, _) = messages(ep, child, None)?;
+        Ok(work_in(&msgs, &job_ends(&msgs), child, false, s(info, "/location/directory"), root))
+    })
+}
+
+/// A session's subagents, theirs included.
+#[derive(Default)]
+struct Family {
+    /// Each member, and the subagent the session itself called to get it.
+    top: HashMap<String, String>,
+    work: Vec<Arc<Work>>,
+}
+
+impl Family {
+    fn add(&mut self, ep: &Endpoint, parent: &str, child: &str, top: &str, root: &str) -> Result<(), String> {
+        self.top.insert(child.to_owned(), top.to_owned());
+        let work = load_child(ep, parent, child, root)?;
+        self.work.push(work.clone());
+        for (id, _) in &work.calls {
+            if self.top.len() < CHILDREN_MAX && !self.top.contains_key(id) {
+                // One that can't be read leaves the others.
+                let _ = self.add(ep, child, id, top, root);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// When OpenCode's diff of the range stops: the first idle after its last prompt. A background
+/// subagent works on past it, and wakes the agent again when it finishes.
+fn diff_end(msgs: &[Msg], until: usize) -> f64 {
+    let last = msgs[..until].iter().rposition(|m| matches!(m, Msg::User { .. })).unwrap_or(0);
+    msgs[last..].iter().find_map(|m| match m {
+        Msg::Idle { time, .. } => Some(*time),
+        _ => None,
+    }).unwrap_or(f64::INFINITY)
 }
 
 pub fn load_activity(ep: &Endpoint, session: &str, from: &str, until: Option<&str>, root: &str) -> Result<Activity, String> {
-    let msgs = messages(ep, session, Some(from))?;
-    let end = until.and_then(|id| msgs.iter().find_map(|m| match m {
-        Msg::User { id: next, time, .. } if next == id => Some(*time),
-        _ => None,
-    })).unwrap_or(f64::INFINITY);
+    let (mut msgs, older) = messages(ep, session, Some(from))?;
+    let first = msgs.iter().position(|m| m.id() == Some(from)).unwrap_or(0);
+    let before: Vec<Msg> = msgs.drain(..first).collect();
+    let end = until.and_then(|id| msgs.iter().position(|m| m.id() == Some(id))).unwrap_or(msgs.len());
+    let cutoff = diff_end(&msgs, end);
     let mut activity = build(&msgs, from, until, root);
-    // Per child: the newest call to it in this timeline, and whether any call still runs.
-    let mut calls: HashMap<&str, (f64, bool)> = HashMap::new();
-    for step in &activity.steps {
-        if let Some(id) = &step.child {
-            let call = calls.entry(id).or_insert((step.start, false));
-            call.0 = call.0.max(step.start);
-            call.1 |= step.status == Status::Running;
+    // Earlier turns say what each file held when this one began. They don't change any more.
+    // Only a background command of theirs can still finish.
+    let mut jobs = job_ends(&msgs);
+    let earlier = cached(Some(format!("{}\n{session}\n{from}\n{root}\n{}", ep.url, jobs.len())), || {
+        let mut all = match &older {
+            Some(cursor) => pages(ep, session, Some(cursor), None)?.0,
+            None => Vec::new(),
+        };
+        all.extend(before);
+        jobs.extend(job_ends(&all));
+        Ok(work_in(&all, &jobs, session, true, root, root))
+    }).unwrap_or_default();
+    let own = Arc::new(work_in(&msgs, &job_ends(&msgs), session, true, root, root));
+
+    let mut family = Family::default();
+    let mut unread: HashMap<String, &str> = HashMap::new();
+    // This turn's subagents first, in case there are too many.
+    let here = activity.steps.iter().filter_map(|step| step.child.clone());
+    let mut wanted: Vec<String> = Vec::new();
+    for id in here.chain(own.calls.iter().chain(&earlier.calls).rev().map(|(id, _)| id.clone())) {
+        if !wanted.contains(&id) {
+            wanted.push(id);
         }
     }
-    let finished: HashMap<String, ChildKey> = calls.into_iter()
-        .filter(|(_, (_, running))| !running)
-        .map(|(id, (newest, _))| (id.to_owned(), ChildKey { url: ep.url.clone(), parent: session.to_owned(), child: id.to_owned(), newest: newest.to_bits(), root: root.to_owned() }))
-        .collect();
-    let mut children = HashMap::new();
-    // A resumed child can belong to several turns. Attribute each edit to just one call.
-    for step in activity.steps.iter_mut().rev() {
-        let Some(id) = &step.child else { continue };
-        if children.len() >= 16 && !children.contains_key(id) {
-            step.detail = "Child history limit reached".into();
+    for id in wanted {
+        if family.top.len() >= CHILDREN_MAX && !family.top.contains_key(&id) {
+            unread.insert(id, "Child history limit reached");
+        } else if !family.top.contains_key(&id) && family.add(ep, session, &id, &id, root).is_err() {
+            unread.insert(id, "Child history unavailable");
+        }
+    }
+
+    // The step each call belongs to. A resumed subagent's work goes to the latest call before it,
+    // which can be past the next prompt.
+    let owner = {
+        let steps: Vec<(Kind, f64, Option<String>)> = activity.steps.iter().map(|s| (s.kind, s.start, s.child.clone())).collect();
+        let (own, earlier, top) = (own.clone(), earlier.clone(), family.top.clone());
+        move |who: &str, call: f64| -> Option<usize> {
+            if who == session {
+                return steps.iter().position(|(kind, start, _)| matches!(kind, Kind::Edit | Kind::Run | Kind::Other) && *start == call);
+            }
+            let top = top.get(who)?;
+            let latest = earlier.calls.iter().chain(&own.calls).filter(|(id, start)| id == top && *start <= call).map(|(_, start)| *start).reduce(f64::max)?;
+            steps.iter().position(|(_, start, child)| child.as_ref() == Some(top) && *start == latest)
+        }
+    };
+    let work = || [&earlier, &own].into_iter().chain(&family.work);
+    let calls: Vec<Call> = work().flat_map(|w| w.shells.iter().cloned()).collect();
+    let folder = std::path::Path::new(root);
+    let mut writes: Vec<Write> = work().flat_map(|w| w.edits.iter().cloned()).collect();
+    let mut found = shell_edits::find(&calls, folder, crate::recorder::store().as_deref(), |c| owner(&c.session, c.start).is_some());
+    // OpenCode's diff of the turn has what commands did in its own folder until it stops, but not
+    // which subagent did it. What others ran meanwhile helps tell.
+    let ours = |s: &Snapshots| s.calls.iter().any(|c| owner(&c.session, c.start).is_some());
+    let theirs: Vec<&Snapshots> = family.work.iter().flat_map(|w| &w.snapshots).filter(|s| ours(s)).collect();
+    let steps: Vec<&Snapshots> = work().flat_map(|w| &w.snapshots)
+        .filter(|s| (s.at > cutoff && ours(s)) || theirs.iter().any(|t| s.start < t.at && t.start < s.at)).collect();
+    if !steps.is_empty() {
+        let edits: Vec<(PathBuf, f64)> = writes.iter().map(|w| (folder.join(&w.change.file), w.at)).collect();
+        found.extend(shell_edits::between_snapshots(&steps, &edits, &shell_edits::snapshot_repos(&project(ep, session)), folder));
+    }
+    for w in &mut found {
+        w.change.file = relative(&w.change.file, root);
+    }
+    writes.extend(found);
+
+    let mut by_step: Vec<Vec<Write>> = vec![Vec::new(); activity.steps.len()];
+    let mut turn: Vec<Write> = Vec::new();
+    for w in work::settle(writes) {
+        if let Some(i) = owner(&w.session, w.call) {
+            by_step[i].push(w.clone());
+            turn.push(w);
+        }
+    }
+    for (step, writes) in activity.steps.iter_mut().zip(by_step) {
+        if let Some(why) = step.child.as_ref().and_then(|id| unread.get(id)) {
+            step.detail = (*why).into();
+        }
+        if writes.is_empty() {
             continue;
         }
-        let (until, result) = children.entry(id.clone()).or_insert_with(|| (end, cached_child_edits(ep, session, id, root, finished.get(id))));
-        let Ok(edits) = result else {
-            step.detail = "Child history unavailable".into();
-            continue;
-        };
-        for edit in edits.iter().filter(|e| e.start >= step.start && e.start < *until) {
-            step.patches.extend_from_slice(&edit.patches);
-            for file in &edit.files {
-                if !step.files.contains(file) {
-                    step.files.push(file.clone());
-                }
+        step.patches = work::net(writes.iter().map(|w| (&w.change, false))).into_iter().map(|(c, _)| c).collect();
+        for w in &writes {
+            if !step.files.contains(&w.change.file) {
+                step.files.push(w.change.file.clone());
+            }
+            if w.shared && !step.shared.contains(&w.change.file) {
+                step.shared.push(w.change.file.clone());
             }
         }
-        *until = step.start;
-        if !step.files.is_empty() {
+        if !matches!(step.kind, Kind::Run | Kind::Other) {
             step.detail = folders(&step.files);
+        } else if step.detail.is_empty() {
+            step.detail = format!("Changed {}", folders(&step.files));
         }
     }
+    activity.saved = work::net(turn.iter().map(|w| (&w.change, w.at > cutoff)));
+    let called: HashSet<&String> = activity.steps.iter().filter_map(|step| step.child.as_ref()).collect();
+    activity.children = family.top.iter().filter(|(_, top)| called.contains(top)).map(|(id, _)| id.clone()).collect();
     Ok(activity)
+}
+
+/// The project a session belongs to, which names its snapshots.
+fn project(ep: &Endpoint, session: &str) -> String {
+    let body = ep.get(&format!("/api/session/{}", encode(session))).unwrap_or_default();
+    rune_json::parse(&body).map(|doc| s(doc.root(), "/data/projectID").to_owned()).unwrap_or_default()
 }
 
 /// `0:51`, `12:03`, `1:02:03`.
@@ -640,6 +921,7 @@ pub fn made_up(kind: Kind, title: &str, detail: &str, status: Status, start: f64
         end: (status != Status::Running).then_some(start + 2_000.0),
         files: files.iter().map(|f| (*f).to_owned()).collect(),
         patches: Vec::new(),
+        shared: Vec::new(),
         child: None,
         command: if kind == Kind::Run { title.to_owned() } else { String::new() },
         previews: if kind == Kind::Prompt {
@@ -718,7 +1000,7 @@ mod tests {
         let mut msgs = page();
         msgs.truncate(3); // up to msg_a2, before the idle marker
         if let Some(Msg::Assistant { done, parts, .. }) = msgs.last_mut() {
-            *done = false;
+            *done = None;
             parts.retain(|p| matches!(p, Part::Tool(_)));
         }
         let a = build(&msgs, "msg_u1", None, "/r");
@@ -788,31 +1070,126 @@ mod tests {
         (Endpoint::local(url), asked)
     }
 
+    fn count(asked: &Mutex<Vec<String>>, start: &str) -> usize {
+        asked.lock().unwrap().iter().filter(|p| p.starts_with(start)).count()
+    }
+
+    const CALL: &str = r#"{"data":[
+        {"id":"msg_a","type":"assistant","time":{"created":20},"content":[
+          {"type":"tool","name":"subagent","state":{"status":"completed","input":{"description":"Fix it"},"metadata":{"sessionID":"ses_c","status":"running"}},"time":{"created":20,"completed":21}}
+        ]},
+        {"id":"msg_u","type":"user","time":{"created":10},"text":"go"}
+    ]}"#;
+
+    /// A background call completes at once, so only the subagent itself says whether it's done.
     #[test]
-    fn a_finished_subagent_is_read_once() {
+    fn a_working_subagent_is_read_again_and_an_idle_one_once() {
+        static READS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let (ep, asked) = serve(|path| match path {
-            p if p.starts_with("/api/session/ses_p/message") => r#"{"data":[
-                {"id":"msg_a","type":"assistant","time":{"created":20},"content":[
-                  {"type":"tool","name":"task","state":{"status":"completed","input":{"description":"Fix it"},"metadata":{"sessionID":"ses_c"}},"time":{"created":20}}
-                ]},
-                {"id":"msg_u","type":"user","time":{"created":10},"text":"go"}
-            ]}"#.to_owned(),
-            "/api/session/ses_c" => r#"{"data":{"parentID":"ses_p","location":{"directory":"/r"}}}"#.to_owned(),
-            p if p.starts_with("/api/session/ses_c/message") => r#"{"data":[
+            p if p.starts_with("/api/session/ses_p/message") => CALL.to_owned(),
+            "/api/session/ses_c" => {
+                let time = if READS.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 { r#"{"updated":22,"busy":21}"# } else { r#"{"updated":40,"busy":21,"idle":40}"# };
+                format!(r#"{{"data":{{"parentID":"ses_p","location":{{"directory":"/r"}},"time":{time}}}}}"#)
+            }
+            // Nothing yet on the first read.
+            p if p.starts_with("/api/session/ses_c/message") && READS.load(std::sync::atomic::Ordering::SeqCst) > 1 => r#"{"data":[
                 {"id":"msg_c","type":"assistant","time":{"created":30},"content":[
                   {"type":"tool","name":"edit","state":{"status":"completed","metadata":{"files":[{"file":"/r/a.rs","patch":"+x","additions":1}]}},"time":{"created":30}}
                 ]}
             ]}"#.to_owned(),
             _ => r#"{"data":[]}"#.to_owned(),
         });
+        let load = || load_activity(&ep, "ses_p", "msg_u", None, "/r").unwrap();
+        assert!(load().steps[1].patches.is_empty());
         for _ in 0..3 {
-            let a = load_activity(&ep, "ses_p", "msg_u", None, "/r").unwrap();
+            let a = load();
             assert_eq!(a.steps[1].patches.len(), 1, "the child's edit is attributed to the call");
             assert_eq!(a.steps[1].files, ["a.rs"]);
+            assert!(a.children.contains("ses_c"));
         }
-        let asked = asked.lock().unwrap();
-        assert_eq!(asked.iter().filter(|p| p.as_str() == "/api/session/ses_c").count(), 1, "asked: {asked:?}");
-        assert_eq!(asked.iter().filter(|p| p.starts_with("/api/session/ses_p/")).count(), 3);
+        assert_eq!(count(&asked, "/api/session/ses_c/message"), 2, "asked: {asked:?}");
+    }
+
+    /// Turn 1 calls a subagent and goes idle at 25. You send turn 2 at 40, and call it again at 60.
+    #[test]
+    fn edits_past_the_next_prompt_belong_to_the_call_and_nested_ones_count() {
+        let (ep, _) = serve(|path| {
+            let call = |id: &str, at: u32| format!(r#"{{"id":"msg_{at}","type":"assistant","time":{{"created":{at}}},"content":[
+                {{"type":"tool","name":"subagent","state":{{"status":"completed","metadata":{{"sessionID":"{id}","status":"running"}}}},"time":{{"created":{at}}}}}]}}"#);
+            let edit = |file: &str, at: u32| format!(r#"{{"id":"msg_{at}","type":"assistant","time":{{"created":{at}}},"content":[
+                {{"type":"tool","name":"edit","state":{{"status":"completed","metadata":{{"files":[{{"file":"{file}","patch":"+x"}}]}}}},"time":{{"created":{at}}}}}]}}"#);
+            let info = |parent: &str| format!(r#"{{"data":{{"parentID":"{parent}","location":{{"directory":"/r"}},"time":{{"updated":70}}}}}}"#);
+            let user = |id: &str, at: u32| format!(r#"{{"id":"{id}","type":"user","time":{{"created":{at}}},"text":"go"}}"#);
+            let page = |newest_first: Vec<String>| format!(r#"{{"data":[{}]}}"#, newest_first.join(","));
+            match path {
+                p if p.starts_with("/api/session/ses_p2/message") => page(vec![call("ses_c2", 60), user("msg_2", 40),
+                    r#"{"id":"msg_i","type":"idle","time":{"created":25}}"#.into(), call("ses_c2", 20), user("msg_1", 10)]),
+                p if p.starts_with("/api/session/ses_c2/message") => page(vec![edit("late.rs", 65), edit("/wt/b.rs", 50), call("ses_n2", 23), edit("a.rs", 22)]),
+                p if p.starts_with("/api/session/ses_n2/message") => page(vec![edit("nested.rs", 24)]),
+                "/api/session/ses_c2" => info("ses_p2"),
+                "/api/session/ses_n2" => info("ses_c2"),
+                _ => page(vec![]),
+            }
+        });
+        let one = load_activity(&ep, "ses_p2", "msg_1", Some("msg_2"), "/r").unwrap();
+        assert_eq!(one.steps[1].files, ["a.rs", "nested.rs", "/wt/b.rs"]);
+        let late: Vec<_> = one.saved.iter().map(|(c, late)| (c.file.as_str(), *late)).collect();
+        assert_eq!(late, [("a.rs", false), ("nested.rs", false), ("/wt/b.rs", true)], "the turn's diff stopped at 25");
+        assert_eq!(one.children.len(), 2);
+        let two = load_activity(&ep, "ses_p2", "msg_2", None, "/r").unwrap();
+        assert_eq!(two.steps[1].files, ["late.rs"], "the second call owns what follows it");
+        assert!(two.saved.iter().all(|(_, late)| !late));
+    }
+
+    #[test]
+    fn a_script_says_what_it_ran_and_a_background_command_ends_with_its_result() {
+        let body = r#"{"data":[
+          {"type":"assistant","time":{"created":1},"content":[
+            {"type":"tool","name":"execute","state":{"status":"completed","input":{"code":"await tools.shell()"},"metadata":{"toolCalls":[
+              {"tool":"shell","status":"completed","input":{"command":"cd /wt\ngit commit -am x","workdir":"/wt"}},
+              {"tool":"write","status":"completed","input":{"path":"/wt/a.rs"}},
+              {"tool":"read","status":"completed","input":{"path":"/wt/b.rs"}}]}},"time":{"created":1,"ran":1.5,"completed":2}},
+            {"type":"tool","name":"execute","state":{"status":"completed","input":{"code":"1"},"metadata":{"toolCalls":[{"tool":"read"},{"tool":"fetch"}]}},"time":{"created":3,"completed":4}},
+            {"type":"tool","name":"shell","state":{"status":"completed","input":{"command":"make"},"metadata":{"status":"running","shellID":"sh_1"}},"time":{"created":5,"completed":6}}
+          ]},
+          {"id":"msg_s","type":"synthetic","metadata":{"source":"shell","jobID":"sh_1"},"time":{"created":60}}
+        ]}"#;
+        let msgs = parse_page(body).unwrap().0;
+        let steps = build(&msgs, "", None, "/r").steps;
+        assert_eq!(steps.iter().map(|s| (s.kind, s.title.as_str())).collect::<Vec<_>>(),
+            [(Kind::Run, "git commit -am x"), (Kind::Other, "Used read, fetch"), (Kind::Run, "make")]);
+        assert_eq!(steps[0].command, "cd /wt\ngit commit -am x");
+        let calls = work_in(&msgs, &job_ends(&msgs), "ses_1", true, "/r", "/r").shells;
+        let seen: Vec<_> = calls.iter().map(|c| (c.dir.to_str().unwrap().trim_end_matches('/'), c.command.as_str(), c.end)).collect();
+        assert_eq!((calls[0].start, calls[0].ran), (1.0, 1.5));
+        assert_eq!(seen, [("/r", "await tools.shell()", 2.0), ("/wt", "cd /wt\ngit commit -am x", 2.0), ("/r", "write /wt/a.rs", 2.0), ("/r", "1", 4.0), ("/r", "make", 60.0)]);
+    }
+
+    #[test]
+    fn recorded_edits_get_their_indentation_back() {
+        let patch = "Index: a\n===\n--- a\n+++ a\n@@ -3,3 +3,4 @@\n if x {\n-    old();\n+    new();\n+\n }\n";
+        let given = ["        if x {", "            old();", "            new();", "", "        }", "}"];
+        assert_eq!(reindented(patch, &given).unwrap(),
+            "Index: a\n===\n--- a\n+++ a\n@@ -3,3 +3,4 @@\n         if x {\n-            old();\n+            new();\n+\n         }\n");
+        assert!(reindented(patch, &["if x {", "    old();", "}"]).is_none(), "nothing was cut");
+        assert!(reindented(patch, &["o"]).is_none(), "nothing to go by");
+    }
+
+    #[test]
+    fn a_write_shows_the_text_it_was_given() {
+        let body = r#"{"data":[{"type":"assistant","content":[
+          {"type":"tool","name":"write","state":{"status":"completed","input":{"path":"/r/new.rs","content":"a\nb\n"},"content":[{"type":"text","text":"Created file successfully: /r/new.rs"}]}},
+          {"type":"tool","name":"write","state":{"status":"completed","input":{"path":"/r/old.rs","content":"c"},"content":[{"type":"text","text":"Wrote file successfully: /r/old.rs"}]}},
+          {"type":"tool","name":"write","state":{"status":"error","input":{"path":"/r/no.rs","content":"d"}}}
+        ]}]}"#;
+        let a = build(&parse_page(body).unwrap().0, "", None, "/r");
+        let new = &a.steps[0].patches[0];
+        assert_eq!((new.file.as_str(), new.additions, new.status, new.truncated), ("new.rs", 2, crate::model::Status::Added, false));
+        assert!(new.patch.ends_with("@@ -0,0 +1,2 @@\n+a\n+b\n"), "{}", new.patch);
+        let old = &a.steps[1].patches[0];
+        assert!(old.truncated && old.status == crate::model::Status::Modified, "what it replaced isn't recorded");
+        assert!(old.patch.ends_with("+c\n\\ No newline at end of file\n"), "{}", old.patch);
+        assert!(a.steps[2].patches.is_empty());
     }
 
     #[test]

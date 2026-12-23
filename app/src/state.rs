@@ -1,7 +1,7 @@
 //! What the app knows and how it reacts: connection, loads, live updates, selection and keys.
 
 use std::collections::HashSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
@@ -12,18 +12,26 @@ use rune_kit::diff::{DiffMode, DiffState, Expand, FileDiff, LineRef, Side, parse
 use crate::activity::{self, Activity, Kind};
 use crate::client::{self, Endpoint, Event};
 use crate::model::{self, Change, Session, Turn};
+use crate::shell_edits::{git, git_root, is_scratch};
 use crate::symbols::{self, SymbolChange};
 use crate::theme::size;
 use crate::update::Update;
 use crate::viewed::{self, Saver, Viewed};
+use crate::work;
 
 /// Live event kinds the app listens for.
 const EVENT_KINDS: &[&str] = &[
     "session.created",
     "session.deleted",
     "session.moved",
+    "session.renamed",
+    "session.inbox.delivered",
     "session.status",
     "session.idle",
+    "session.execution.started",
+    "session.execution.succeeded",
+    "session.execution.failed",
+    "session.execution.interrupted",
     "session.step.ended",
     "session.tool.called",
     "session.tool.success",
@@ -149,12 +157,14 @@ struct Loaded<F = Vec<FileDiff>> {
     /// Each change's changed functions and types, read from its patch.
     pub symbols: Vec<Vec<SymbolChange>>,
     repo: Option<String>,
+    /// Saved edits (by index) that no snapshot of the turn holds, and whether they came after it.
+    extra: Vec<(usize, bool)>,
 }
 
 // Workers send owned files; the UI and Rune can share them without copying hunks.
 impl Loaded {
     fn shared(self) -> Loaded<Rc<Vec<FileDiff>>> {
-        Loaded { files: Rc::new(self.files), changes: self.changes, marks: self.marks, symbols: self.symbols, repo: self.repo }
+        Loaded { files: Rc::new(self.files), changes: self.changes, marks: self.marks, symbols: self.symbols, repo: self.repo, extra: self.extra }
     }
 }
 
@@ -209,7 +219,14 @@ pub struct State {
     folded_at_load: Vec<u32>,
     pub changes_for: Option<DiffKey>,
     snapshot: Loaded<Rc<Vec<FileDiff>>>,
+    /// Each step's saved edits, step after step.
     history: Loaded<Rc<Vec<FileDiff>>>,
+    /// The turn's saved edits, one per file.
+    saved: Loaded<Rc<Vec<FileDiff>>>,
+    /// The snapshot with the saved edits it can't see, when there are any.
+    merged: Option<Loaded<Rc<Vec<FileDiff>>>>,
+    /// How many of `changes`, counted from the end, are saved edits added to the snapshot's.
+    pub extra: usize,
     pub edit_pick: Option<usize>,
     pub diff_loading: bool,
     pub diff_error: Option<String>,
@@ -239,7 +256,7 @@ pub struct State {
     sessions_job: Latest<Answer<Vec<Session>>>,
     turns_job: Latest<(String, Answer<Vec<Turn>>)>,
     diff_job: Latest<(DiffKey, Answer<Loaded>)>,
-    activity_job: Latest<(ActKey, Answer<(Activity, Loaded)>)>,
+    activity_job: Latest<(ActKey, Answer<History>)>,
     live: Option<Receiver<Live>>,
 }
 
@@ -268,6 +285,9 @@ impl State {
             changes_for: None,
             snapshot: Loaded::default(),
             history: Loaded::default(),
+            saved: Loaded::default(),
+            merged: None,
+            extra: 0,
             edit_pick: None,
             diff_loading: false,
             diff_error: None,
@@ -353,7 +373,7 @@ impl State {
     }
 
     /// Hands background jobs the waker and starts watching for OpenCode.
-    pub fn connect(&mut self, waker: Waker) {
+    pub fn connect(&mut self, waker: Waker, record: Option<PathBuf>) {
         self.sessions_job.set_waker(waker.clone());
         self.turns_job.set_waker(waker.clone());
         self.diff_job.set_waker(waker.clone());
@@ -361,7 +381,7 @@ impl State {
         self.map.set_waker(waker.clone());
         let (tx, rx) = channel();
         self.live = Some(rx);
-        spawn_watcher(tx, waker);
+        spawn_watcher(tx, waker, record.and_then(crate::recorder::start));
     }
 
     pub fn check_for_update(&mut self, waker: Waker) {
@@ -499,6 +519,8 @@ impl State {
             }
             self.activity_error = None;
             self.history = Loaded::default();
+            self.saved = Loaded::default();
+            self.merge();
             self.display_changes(None);
         }
         self.activity_asked = key.clone();
@@ -508,7 +530,7 @@ impl State {
         };
         self.activity_job.request((ep, key), |(ep, key)| {
             let answer = activity::load_activity(&ep, &key.session, &key.from, key.until.as_deref(), &key.root)
-                .map(|a| prepare_history(&key.session, a));
+                .map(|a| prepare_history(&key.session, &key.root, a));
             (key, answer)
         });
     }
@@ -517,7 +539,7 @@ impl State {
     pub fn show_activity(&mut self, activity: Activity) {
         let Some(key) = self.act_key() else { return };
         self.activity_asked = Some(key.clone());
-        let answer = prepare_history(&key.session, activity);
+        let answer = prepare_history(&key.session, &key.root, activity);
         self.apply_activity(key, Ok(answer), None);
     }
 
@@ -563,7 +585,7 @@ impl State {
 
     pub fn using_history(&self) -> bool {
         self.edit_pick.is_some() || (matches!(self.source, Source::Turns(..)) && self.snapshot.changes.is_empty()
-            && self.changes_for.is_some() && !self.history.changes.is_empty())
+            && self.changes_for.is_some() && !self.saved.changes.is_empty())
     }
 
     pub fn working_repo(&self) -> Option<&str> {
@@ -678,7 +700,9 @@ impl State {
         self.target = None;
         self.edit_pick = None;
         self.snapshot = Loaded::default();
+        self.merged = None;
         self.changes.clear();
+        self.extra = 0;
         self.marks.clear();
         self.symbols.clear();
         self.map.clear();
@@ -1175,7 +1199,7 @@ impl State {
         let event_session = event.session.as_deref();
         let same_session = event_session == Some(selected.id.as_str());
         let child = event_session.is_some_and(|id| self.current_activity()
-            .is_some_and(|a| a.steps.iter().any(|step| step.child.as_deref() == Some(id))));
+            .is_some_and(|a| a.children.contains(id)));
         let same_folder = event_session
             .and_then(|id| self.sessions.iter().find(|s| s.id == id))
             .is_some_and(|s| s.directory == selected.directory);
@@ -1190,7 +1214,8 @@ impl State {
         let moved = event.kind == "session.moved";
         self.dirty.turns |= same_session && !tool_event;
         self.dirty.activity |= (same_session && (follows_latest || moved)) || child;
-        let diff_event = matches!(event.kind.as_str(), "session.step.ended" | "session.idle" | "session.moved");
+        let diff_event = matches!(event.kind.as_str(), "session.step.ended" | "session.idle" | "session.moved")
+            || event.kind.starts_with("session.execution.");
         let touches_diff = touches_diff && (follows_latest || moved);
         self.dirty.diff |= (touches_diff || child) && diff_event;
     }
@@ -1214,12 +1239,12 @@ impl State {
         }
     }
 
-    fn apply_activity(&mut self, key: ActKey, answer: Answer<(Activity, Loaded)>, mut tx: Option<&mut Tx>) {
+    fn apply_activity(&mut self, key: ActKey, answer: Answer<History>, mut tx: Option<&mut Tx>) {
         if self.act_key().as_ref() != Some(&key) {
             return;
         }
         match answer {
-            Ok((activity, history)) => {
+            Ok((activity, history, saved)) => {
                 // New steps on the timeline already showing grow in at the bottom; a different
                 // timeline (another turn) lands at once.
                 if let Some(tx) = tx.as_deref_mut()
@@ -1241,6 +1266,8 @@ impl State {
                     Preview::Reply => !activity.said.is_empty(),
                 });
                 self.history = history.shared();
+                self.saved = saved.shared();
+                self.merge();
                 self.activity = Some(activity);
                 self.activity_for = Some(key);
                 self.activity_error = None;
@@ -1348,17 +1375,76 @@ impl State {
             Ok(loaded) => loaded,
             Err(e) => {
                 self.diff_error = Some(e);
+                if self.changes_for.as_ref() != Some(&key) {
+                    // Nothing to keep on screen: the saved edits, if any, are better than nothing.
+                    self.snapshot = Loaded::default();
+                    self.merged = None;
+                    self.changes_for = Some(key);
+                    self.display_changes(tx);
+                }
                 return;
             }
         };
         self.diff_error = None;
         self.snapshot = loaded.shared();
+        self.merge();
         self.changes_for = Some(key);
         self.display_changes(tx);
     }
 
+    /// The snapshot covers the session's own folder until the turn's agent first stops. Adds the
+    /// saved edits it can't see: a file it already has goes on from there, others come after.
+    fn merge(&mut self) {
+        self.merged = None;
+        if self.saved.extra.is_empty() || self.snapshot.changes.is_empty() {
+            return;
+        }
+        let (own, saved) = (&self.snapshot, &self.saved);
+        let scope = self.session.as_deref().unwrap_or_default();
+        let mut files: Vec<FileDiff> = own.files.to_vec();
+        let (mut changes, mut marks, mut symbols) = (own.changes.clone(), own.marks.clone(), own.symbols.clone());
+        let mut undone = Vec::new();
+        let mut extra = Vec::new();
+        for &(i, late) in &saved.extra {
+            let c = &saved.changes[i];
+            let Some(at) = own.changes.iter().position(|o| o.file == c.file) else {
+                files.push(saved.files[i].clone());
+                changes.push(c.clone());
+                marks.push(saved.marks[i].clone());
+                symbols.push(saved.symbols[i].clone());
+                extra.push((changes.len() - 1, late));
+                continue;
+            };
+            match work::net([(&own.changes[at], false), (c, false)]).as_slice() {
+                [] => undone.push(at), // Put back later on.
+                [(joined, _)] => {
+                    let mut one = prepare(scope, vec![joined.clone()]);
+                    if let (Some(file), Some(mark), Some(found)) = (one.files.pop(), one.marks.pop(), one.symbols.pop()) {
+                        (files[at], changes[at], marks[at], symbols[at]) = (file, joined.clone(), mark, found);
+                    }
+                }
+                _ => {} // Too big to join: OpenCode's own diff stays.
+            }
+        }
+        undone.sort_unstable();
+        for at in undone.into_iter().rev() {
+            files.remove(at);
+            changes.remove(at);
+            marks.remove(at);
+            symbols.remove(at);
+        }
+        self.merged = Some(Loaded { files: Rc::new(files), changes, marks, symbols, repo: None, extra });
+    }
+
     fn display_changes(&mut self, tx: Option<&mut Tx>) {
-        let loaded = if self.using_history() { &self.history } else { &self.snapshot };
+        let loaded = match &self.merged {
+            _ if self.edit_pick.is_some() => &self.history,
+            _ if self.using_history() => &self.saved,
+            Some(merged) if matches!(self.source, Source::Turns(..)) => merged,
+            _ => &self.snapshot,
+        };
+        // Those the snapshot lacks come after its own.
+        self.extra = loaded.extra.len();
         let range = self.edit_pick.and_then(|i| {
             let steps = &self.activity.as_ref()?.steps;
             let len = steps.get(i)?.patches.len();
@@ -1475,16 +1561,50 @@ fn prepare(scope: &str, changes: Vec<Change>) -> Loaded {
             found
         })
         .collect();
-    Loaded { changes, files, marks, symbols, repo: None }
+    Loaded { changes, files, marks, symbols, repo: None, extra: Vec::new() }
 }
 
-fn prepare_history(session: &str, activity: Activity) -> (Activity, Loaded) {
-    let patches = activity.steps.iter().flat_map(|step| step.patches.iter().cloned()).collect();
-    (activity, prepare(session, patches))
+/// A timeline, each step's edits ready to show, and the whole turn's.
+type History = (Activity, Loaded, Loaded);
+
+fn prepare_history(session: &str, root: &str, activity: Activity) -> History {
+    let patches: Vec<Change> = activity.steps.iter().flat_map(|step| step.patches.iter().cloned()).collect();
+    let saved = if activity.saved.is_empty() { work::net(patches.iter().map(|c| (c, false))) } else { activity.saved.clone() };
+    let (files, late): (Vec<Change>, Vec<bool>) = saved.into_iter().unzip();
+    let unseen = outside_snapshot(Path::new(root), &files);
+    let extra = late.into_iter().zip(&files).enumerate()
+        .filter(|(_, (late, c))| (*late || unseen.contains(&c.file)) && !is_scratch(&Path::new(root).join(&c.file)))
+        .map(|(i, (late, _))| (i, late)).collect();
+    (activity, prepare(session, patches), Loaded { extra, ..prepare(session, files) })
 }
 
-pub(crate) fn git_root(path: &std::path::Path) -> Option<&std::path::Path> {
-    path.ancestors().find(|dir| dir.join(".git").exists())
+/// The files a snapshot of `root` leaves out: those in another checkout (a worktree, another
+/// project) and those Git ignores there.
+fn outside_snapshot(root: &Path, patches: &[Change]) -> HashSet<String> {
+    let Some(repo) = git_root(root) else { return HashSet::new() };
+    let files: HashSet<&str> = patches.iter().map(|c| c.file.as_str()).collect();
+    let (here, elsewhere): (Vec<&str>, Vec<&str>) = files.into_iter()
+        .partition(|file| root.join(file).parent().and_then(git_root) == Some(repo));
+    let mut out: HashSet<String> = elsewhere.into_iter().map(str::to_owned).collect();
+    // Also finds edits in a worktree under an ignored folder that has since been removed.
+    out.extend(git_ignored(root, &here).unwrap_or_default());
+    out
+}
+
+fn git_ignored(root: &Path, files: &[&str]) -> Option<Vec<String>> {
+    use std::io::Write;
+    use std::process::Stdio;
+    if files.is_empty() {
+        return None;
+    }
+    let mut child = git(root).args(["check-ignore", "-z", "--stdin"])
+        .stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().ok()?;
+    let (mut stdin, names) = (child.stdin.take()?, files.join("\0"));
+    // Git answers while it reads, so write from another thread or both pipes can fill up.
+    let writer = std::thread::spawn(move || stdin.write_all(names.as_bytes()));
+    let out = child.wait_with_output().ok()?;
+    let _ = writer.join();
+    Some(out.stdout.split(|b| *b == 0).filter(|name| !name.is_empty()).map(|name| String::from_utf8_lossy(name).into_owned()).collect())
 }
 
 fn working(ep: &Endpoint, session: &str, directory: &str, first: Option<&str>) -> Answer<Loaded> {
@@ -1506,7 +1626,7 @@ fn working(ep: &Endpoint, session: &str, directory: &str, first: Option<&str>) -
 }
 
 /// Watches for OpenCode until the app quits: finds it, streams its events, and retries when it goes away.
-fn spawn_watcher(tx: Sender<Live>, wake: Waker) {
+fn spawn_watcher(tx: Sender<Live>, wake: Waker, recorder: Option<Sender<Event>>) {
     let spawned = std::thread::Builder::new().name("opencode-watch".into()).spawn(move || {
         let send = |message: Live| {
             let ok = tx.send(message).is_ok();
@@ -1533,6 +1653,9 @@ fn spawn_watcher(tx: Sender<Live>, wake: Waker) {
                                 alive = send(Live::Resync);
                             }
                         } else {
+                            if let Some(recorder) = recorder.as_ref().filter(|_| event.tool.is_some()) {
+                                let _ = recorder.send(event.clone());
+                            }
                             alive = send(Live::Event(event));
                         }
                         alive
@@ -1615,7 +1738,7 @@ mod tests {
     }
 
     fn session(id: &str) -> Session {
-        Session { id: id.into(), title: "t".into(), directory: "/r".into(), workspace: None, updated: 0.0, busy: false }
+        Session { id: id.into(), title: "t".into(), directory: "/r".into(), root: "/r".into(), workspace: None, updated: 0.0, busy: false }
     }
 
     fn with_session() -> State {
@@ -1637,7 +1760,7 @@ mod tests {
     }
 
     fn event(kind: &str, session: &str) -> Event {
-        Event { kind: kind.into(), session: Some(session.into()) }
+        Event { kind: kind.into(), session: Some(session.into()), tool: None }
     }
 
     #[test]
@@ -1996,7 +2119,7 @@ mod tests {
                 s.show_changes(key.clone(), vec![]);
             }
             assert!(s.using_history());
-            assert_eq!(s.changes.len(), 3);
+            assert_eq!(s.changes.iter().map(|c| c.file.as_str()).collect::<Vec<_>>(), ["a.rs", "b.rs", "a.rs"], "the second doesn't follow from the first");
             s.pick_edit(Some(1));
             s.show_changes(key, vec![change("snapshot.rs")]);
             s.show_activity(a);
@@ -2007,6 +2130,77 @@ mod tests {
             s.click_turn(0, false);
             assert!(s.changes.is_empty() && s.edit_pick.is_none());
         }
+    }
+
+    /// Edits in a worktree, in an ignored folder or after the turn's diff stopped join the
+    /// snapshot's files. The rest are in the snapshot already, and scratch files stay out.
+    #[test]
+    fn a_snapshot_gains_the_edits_it_cannot_see() -> std::io::Result<()> {
+        let base = std::env::current_dir()?.join("target").join(format!("test-extra-{}", std::process::id()));
+        let (root, tree) = (base.join("repo"), base.join("feature"));
+        std::fs::create_dir_all(&tree)?;
+        std::fs::create_dir_all(&root)?;
+        std::fs::write(tree.join(".git"), "gitdir: elsewhere")?;
+        let init = std::process::Command::new("git").args(["init", "-q"]).current_dir(&root).status()?;
+        assert!(init.success());
+        std::fs::write(root.join(".gitignore"), "/gone/\n")?;
+
+        let mut s = with_session();
+        s.sessions[0].directory = root.to_str().unwrap().into();
+        s.apply_turns("ses_1", Ok(turns(1)));
+        let key = s.diff_key().unwrap();
+        let outside = tree.join("b.rs").to_str().unwrap().to_owned();
+        let scratch = std::env::temp_dir().join("probe.rs").to_str().unwrap().to_owned();
+        let whole = |file: &str, before: &str, after: &str| work::change(file, Some(before), Some(after)).unwrap();
+        let saved = [(change("undone.rs"), false), (change(&outside), false), (change("gone/c.rs"), true), (change(&scratch), true), (whole("a.rs", "b\n", "c\n"), true)];
+        let a = Activity { saved: saved.to_vec(), ..Activity::default() };
+        s.show_activity(a.clone());
+        s.show_changes(key.clone(), vec![whole("a.rs", "a\n", "b\n")]);
+        let files = |s: &State| s.changes.iter().map(|c| c.file.clone()).collect::<Vec<_>>();
+        assert_eq!(files(&s), ["a.rs", &outside, "gone/c.rs"]);
+        assert_eq!(s.changes[0], whole("a.rs", "a\n", "c\n"), "one row, from the first text to the last");
+        assert_eq!((s.extra, s.diff.files().len(), s.symbols.len()), (2, 3, 3));
+        // Either answer can come first, and a live refresh keeps them.
+        s.show_activity(a);
+        s.show_changes(key.clone(), vec![whole("a.rs", "a\n", "b\n"), change("z.rs")]);
+        assert_eq!(files(&s), ["a.rs", "z.rs", &outside, "gone/c.rs"]);
+        s.show_changes(key, vec![whole("a.rs", "c\n", "b\n"), change("z.rs")]);
+        assert_eq!(files(&s), ["z.rs", &outside, "gone/c.rs"], "undone after the snapshot");
+        s.select_source(Source::Working);
+        assert_eq!(s.extra, 0);
+        std::fs::remove_dir_all(base)
+    }
+
+    #[test]
+    fn saved_edits_stand_in_for_a_diff_that_fails() {
+        let mut s = with_session();
+        s.apply_turns("ses_1", Ok(turns(1)));
+        let key = s.diff_key().unwrap();
+        let mut step = activity::made_up(Kind::Edit, "Edited", "", activity::Status::Done, 1.0, &["a.rs"]);
+        step.patches.push(change("a.rs"));
+        s.show_activity(Activity { steps: vec![step], ..Activity::default() });
+        s.apply_diff(key.clone(), Err("OpenCode answered 500".into()), None);
+        assert_eq!(s.changes, [change("a.rs")]);
+        assert!(s.diff_error.is_some(), "and it still says so");
+        s.show_changes(key.clone(), vec![change("b.rs")]);
+        s.apply_diff(key, Err("boom".into()), None);
+        assert_eq!(s.changes, [change("b.rs")], "a failed refresh keeps the diff on screen");
+    }
+
+    #[test]
+    fn a_subagents_events_refresh_the_turn_that_called_it() {
+        let mut s = with_session();
+        s.apply_turns("ses_1", Ok(turns(2)));
+        s.click_turn(0, false);
+        s.show_activity(Activity { children: HashSet::from(["ses_nested".to_owned()]), ..Activity::default() });
+        s.dirty = Dirty::default();
+        s.on_event(&event("session.tool.success", "ses_nested"));
+        assert!(s.dirty.activity && !s.dirty.diff);
+        s.on_event(&event("session.execution.succeeded", "ses_nested"));
+        assert!(s.dirty.diff);
+        s.dirty = Dirty::default();
+        s.on_event(&event("session.tool.success", "ses_stranger"));
+        assert!(!s.dirty.activity);
     }
 
     #[test]
@@ -2063,7 +2257,7 @@ mod tests {
         assert_eq!(s.changes.iter().map(|c| &c.file).collect::<Vec<_>>(), files.iter().collect::<Vec<_>>());
         assert!(s.diff.files().iter().all(|f| !f.hunks.is_empty()));
         println!("Turn {}: {} files in the selected edit", index + 1, files.len());
-        let (_, history) = prepare_history(&session, a);
+        let (_, history, _) = prepare_history(&session, root, a);
         assert!(history.files.iter().all(|f| !f.hunks.is_empty()));
         let git = working(&ep, &session, &old_dir, Some(first)).unwrap();
         assert_eq!(git.repo.as_deref(), Some(root));
@@ -2076,7 +2270,7 @@ mod tests {
     #[ignore]
     fn live_loads_sessions_turns_and_a_diff() {
         let mut s = State::new(Viewed::in_memory());
-        s.connect(std::sync::Arc::new(|| {}));
+        s.connect(std::sync::Arc::new(|| {}), None);
         let start = Instant::now();
         while start.elapsed() < Duration::from_secs(30)
             && (s.changes_for.is_none() && s.diff_error.is_none() || s.activity_for.is_none() && s.activity_error.is_none())

@@ -737,7 +737,7 @@ struct Side {
 }
 
 /// Both versions of a file, rebuilt from its patch, and whether the patch held all of it.
-fn sides(patch: &str) -> (String, String, bool) {
+pub(crate) fn sides(patch: &str) -> (String, String, bool) {
     let (mut old, mut new) = (String::with_capacity(patch.len()), String::with_capacity(patch.len()));
     let mut hunks = 0;
     let mut previous = "";
@@ -773,7 +773,9 @@ fn sides(patch: &str) -> (String, String, bool) {
             new.push('\n');
         }
     }
-    (old, new, hunks == 1)
+    // OpenCode's recorded edits keep four lines after a change, so with that many the file may go on.
+    let after = patch.lines().rev().take_while(|line| line.starts_with(' ')).count();
+    (old, new, hunks == 1 && !(patch.starts_with("Index: ") && after >= 4))
 }
 
 /// `text` with comments and strings blanked, so braces and names in them don't count.
