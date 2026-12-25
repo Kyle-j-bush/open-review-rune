@@ -91,7 +91,7 @@ fn write_atomically(path: &Path, text: &str) {
 }
 
 /// A stable 64-bit FNV-1a hash (std's hasher may change between Rust releases).
-fn fnv(text: &str) -> u64 {
+pub(crate) fn fnv(text: &str) -> u64 {
     text.bytes().fold(0xcbf2_9ce4_8422_2325, |h, b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3))
 }
 

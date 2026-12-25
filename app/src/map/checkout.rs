@@ -92,7 +92,7 @@ pub(super) fn extend(map: &mut Map, root: &Path, changes: &[Change], nodes: &[Ve
         }
     }
     if named.is_empty() { return; }
-    let Some(root) = crate::state::git_root(root).and_then(|root| root.canonicalize().ok()) else { return };
+    let Some(root) = crate::shell_edits::git_root(root).and_then(|root| root.canonicalize().ok()) else { return };
     let Some(names) = files(&root) else { return };
     // shortcut: a bounded scan can miss references; use a persistent index if large checkouts need full coverage.
     let deadline = Instant::now() + Duration::from_millis(600);

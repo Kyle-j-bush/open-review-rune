@@ -11,12 +11,15 @@ mod client;
 mod fixture;
 mod map;
 mod model;
+mod recorder;
+mod shell_edits;
 mod symbols;
 mod state;
 mod theme;
 mod ui;
 mod update;
 mod viewed;
+mod work;
 
 use rune::{App, AppSpec, ColorScheme, KeyEvent, Tx, Waker};
 
@@ -38,7 +41,8 @@ fn setup(s: &mut State, waker: Waker) {
     }
     // Scenes are made-up data; everything else (including a live --snap) connects.
     if !has_arg(&["--scene"]) {
-        s.connect(waker);
+        // A capture leaves nothing behind.
+        s.connect(waker, if is_capture() { None } else { recorder::store() });
     }
 }
 
