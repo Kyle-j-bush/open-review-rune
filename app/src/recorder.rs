@@ -349,6 +349,7 @@ fn forget_old(store: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use crate::client::ToolEvent;
 
     #[test]

@@ -479,6 +479,7 @@ pub fn between_snapshots(steps: &[&Snapshots], edits: &[(PathBuf, f64)], repos: 
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
     fn sh(dir: &Path, script: &str) -> Call {
         let now = crate::state::wall_clock_ms;
         let start = now();
@@ -538,6 +539,7 @@ mod tests {
         std::fs::remove_dir_all(base).unwrap();
     }
 
+    #[cfg(unix)]
     fn base(name: &str) -> PathBuf {
         let base = std::env::current_dir().unwrap().join("target").join(format!("test-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
@@ -546,6 +548,7 @@ mod tests {
     }
 
     /// (file, what it held before, what it held after), relative to the worktree.
+    #[cfg(unix)]
     fn steps(found: &[Write], wt: &Path) -> Vec<(String, String, String)> {
         found.iter().map(|w| {
             let (old, new, _) = crate::map::sides(&w.change.patch);
