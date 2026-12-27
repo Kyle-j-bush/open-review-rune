@@ -22,6 +22,7 @@ pub struct Endpoint {
     pub url: String,
     /// The `Authorization` header value, when the server has a password.
     auth: Option<String>,
+    pid: Option<u32>,
 }
 
 impl std::fmt::Debug for Endpoint {
@@ -39,7 +40,7 @@ pub struct Event {
     pub tool: Option<Box<ToolEvent>>,
 }
 
-/// A tool call starting or ending. The start says what it does; a script's end says where it did it.
+/// A tool call starting, ending or moving to the background.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ToolEvent {
     pub id: String,
@@ -47,7 +48,6 @@ pub struct ToolEvent {
     pub root: PathBuf,
     pub command: String,
     pub workdir: String,
-    pub folders: Vec<PathBuf>,
     /// It moved to the background, so this isn't its end.
     pub background: bool,
 }
@@ -76,7 +76,27 @@ fn parse_registration(raw: &str) -> Result<Endpoint, String> {
         .get("password")
         .and_then(|n| n.as_str())
         .map(|password| format!("Basic {}", base64(format!("opencode:{password}").as_bytes())));
-    Ok(Endpoint { url, auth })
+    let pid = root.get("pid").and_then(|n| n.as_u64()).and_then(|n| u32::try_from(n).ok())
+        .filter(|&p| p > 0 && p <= i32::MAX as u32);
+    if auth.is_some() && pid.is_none() {
+        return Err("OpenCode service file has no valid process ID".into());
+    }
+    Ok(Endpoint { url, auth, pid })
+}
+
+#[cfg(unix)]
+fn running(pid: u32) -> bool {
+    std::process::Command::new("/bin/kill").arg("-0").arg(pid.to_string())
+        .output().is_ok_and(|out| out.status.success())
+}
+
+#[cfg(windows)]
+fn running(pid: u32) -> bool {
+    use std::os::windows::process::CommandExt;
+    let Some(root) = std::env::var_os("SystemRoot") else { return false };
+    std::process::Command::new(PathBuf::from(root).join("System32/tasklist.exe"))
+        .creation_flags(0x0800_0000).args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"])
+        .output().is_ok_and(|out| out.status.success() && String::from_utf8_lossy(&out.stdout).starts_with('"'))
 }
 
 /// `http://<loopback>:<port>` only, so the password never leaves this machine.
@@ -98,20 +118,24 @@ impl Endpoint {
     /// A server without a password at `url` (tests).
     #[cfg(test)]
     pub fn local(url: String) -> Endpoint {
-        Endpoint { url, auth: None }
+        Endpoint { url, auth: None, pid: None }
     }
 
-    fn request(&self, path: &str) -> Request {
+    fn request(&self, path: &str) -> Result<Request, String> {
+        // Cached endpoints outlive discovery, including after a server crash.
+        if self.pid.is_some_and(|pid| !running(pid)) {
+            return Err("OpenCode is not running".into());
+        }
         let request = Request::get(format!("{}{path}", self.url));
-        match &self.auth {
+        Ok(match &self.auth {
             Some(auth) => request.header("Authorization", auth.clone()),
             None => request,
-        }
+        })
     }
 
     /// GETs `path` (starting with `/api/`) and returns the body.
     pub fn get(&self, path: &str) -> Result<String, String> {
-        let request = self.request(path).timeout(Duration::from_secs(20));
+        let request = self.request(path)?.timeout(Duration::from_secs(20));
         let response = client(ClientConfig::new()).send(&request).map_err(|e| format!("Can't reach OpenCode: {e}"))?;
         match response.status() {
             200 => {}
@@ -136,7 +160,10 @@ impl Endpoint {
     /// false, or `lifetime` passes (a bound on a server that stalls without closing). Returns why it ended.
     pub fn stream_events(&self, kinds: &[&str], lifetime: Duration, mut on_event: impl FnMut(Event) -> bool) -> String {
         let query: Vec<String> = kinds.iter().map(|k| format!("types={k}")).collect();
-        let request = self.request(&format!("/api/event?{}", query.join("&"))).header("Accept", "text/event-stream");
+        let request = match self.request(&format!("/api/event?{}", query.join("&"))) {
+            Ok(request) => request,
+            Err(why) => return why,
+        }.header("Accept", "text/event-stream");
         let response = match client(ClientConfig::new().timeout(Some(lifetime))).send(&request) {
             Ok(r) if r.status() == 200 => r,
             Ok(r) => return format!("OpenCode answered {}", r.status()),
@@ -228,8 +255,6 @@ fn parse_event(data: &str) -> Option<Event> {
         root: text("/location/directory").into(),
         command: text(if root.pointer("/data/input/code").is_some() { "/data/input/code" } else { "/data/input/command" }),
         workdir: text("/data/input/workdir"),
-        folders: root.pointer("/data/metadata/toolCalls").and_then(|n| n.iter_array()).into_iter().flatten()
-            .filter_map(|call| call.pointer("/input/workdir")?.as_str().map(PathBuf::from)).collect(),
         background: text("/data/metadata/status") == "running" || root.pointer("/data/metadata/jobID").is_some(),
     }));
     Some(Event { kind, session, tool })
@@ -273,6 +298,17 @@ mod tests {
     }
 
     #[test]
+    fn stale_registration_cannot_authorize_requests() {
+        for pid in ["null", "0", "-1", "4294967296"] {
+            assert!(parse_registration(&format!(r#"{{"url":"http://localhost:1","password":"pw","pid":{pid}}}"#)).is_err());
+        }
+        let mut ep = parse_registration(r#"{"url":"http://localhost:1","password":"pw","pid":2147483647}"#).unwrap();
+        assert!(ep.request("/api/event").is_err());
+        ep.pid = Some(std::process::id());
+        assert!(ep.request("/api/event").is_ok());
+    }
+
+    #[test]
     fn reads_the_registration_file() {
         let ep = parse_registration(r#"{"url":"http://127.0.0.1:4096/","pid":1,"password":"pw"}"#).unwrap();
         assert!(parse_registration(r#"{"url":"http://example.com:80","pid":1}"#).is_err(), "off-machine is refused");
@@ -288,8 +324,8 @@ mod tests {
         assert_eq!(e, Event { kind: "session.idle".into(), session: Some("ses_1".into()), tool: None });
         let e = parse_event(r#"{"type":"session.tool.called","location":{"directory":"/r"},"data":{"sessionID":"ses_1","id":"call_1","input":{"command":"ls","workdir":"../wt"}}}"#).unwrap();
         assert_eq!(e.tool.as_deref(), Some(&ToolEvent { id: "call_1".into(), root: "/r".into(), command: "ls".into(), workdir: "../wt".into(), ..ToolEvent::default() }));
-        let e = parse_event(r#"{"type":"session.tool.success","data":{"id":"call_1","metadata":{"toolCalls":[{"tool":"read"},{"tool":"shell","input":{"workdir":"/wt"}}]}}}"#).unwrap();
-        assert_eq!(e.tool.map(|t| (t.folders, t.background)), Some((vec!["/wt".into()], false)));
+        let e = parse_event(r#"{"type":"session.tool.success","data":{"id":"call_1","metadata":{"status":"running"}}}"#).unwrap();
+        assert!(e.tool.unwrap().background);
         assert_eq!(parse_event("not json"), None);
     }
 

@@ -13,6 +13,13 @@ if [ -x "$root/.build/cargo/bin/cargo" ]; then
 fi
 command -v cargo >/dev/null || { echo "Install Rust using https://rustup.rs and try again." >&2; exit 1; }
 
+if [ "$(uname -s)" = Darwin ]; then
+  # Preserve flag boundaries even when the home directory contains spaces.
+  sep=$(printf '\037')
+  flags=${CARGO_ENCODED_RUSTFLAGS-$(printf '%s' "${RUSTFLAGS-}" | tr ' ' '\037')}
+  export CARGO_ENCODED_RUSTFLAGS="${flags:+$flags$sep}--remap-path-prefix=$HOME=/build"
+fi
+
 # Build from app/ so rustup uses the toolchain pinned in app/rust-toolchain.toml.
 (cd "$root/app" && cargo build --locked --release)
 
@@ -25,6 +32,12 @@ mkdir -p "$out"
 
 case "$(uname -s)" in
   Darwin)
+    if LC_ALL=C grep -aEq '/Users/[^/[:space:]]+/' "$bin/open-review"; then
+      echo "Refusing to package a binary containing a home folder path." >&2
+      exit 1
+    else
+      [ "$?" -eq 1 ] || exit 1
+    fi
     app="$out/Open Review.app"
     mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
     cp "$bin/open-review" "$app/Contents/MacOS/Open Review"
