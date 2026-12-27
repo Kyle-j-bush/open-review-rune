@@ -29,6 +29,7 @@ case "$(uname -s)" in
     mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
     cp "$bin/open-review" "$app/Contents/MacOS/Open Review"
     cp "$root/app/assets/icon.icns" "$app/Contents/Resources/Open Review.icns"
+    cp "$root/LICENSE" "$root/THIRD_PARTY_NOTICES.txt" "$app/Contents/Resources/"
     cat > "$app/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -53,10 +54,14 @@ EOF
     ;;
   Linux)
     # The icon goes along for desktop entries (~/.local/share/icons, a .desktop file).
-    tar -czf "$out/open-review-$version-linux-$arch.tar.gz" -C "$bin" open-review -C "$root/app/assets" icon.png
+    tar -czf "$out/open-review-$version-linux-$arch.tar.gz" \
+      -C "$bin" open-review -C "$root/app/assets" icon.png \
+      -C "$root" LICENSE THIRD_PARTY_NOTICES.txt
     ;;
   MINGW* | MSYS* | CYGWIN*)
-    (cd "$bin" && 7z a -tzip "$out/open-review-$version-windows-$arch.zip" open-review.exe >/dev/null)
+    archive="$out/open-review-$version-windows-$arch.zip"
+    (cd "$bin" && 7z a -tzip "$archive" open-review.exe >/dev/null)
+    (cd "$root" && 7z a -tzip "$archive" LICENSE THIRD_PARTY_NOTICES.txt >/dev/null)
     ;;
   *)
     echo "Unsupported OS: $(uname -s)" >&2
