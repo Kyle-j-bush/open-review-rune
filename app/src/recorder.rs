@@ -13,7 +13,7 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::time::{Duration, Instant, SystemTime};
 
 use crate::client::Event;
-use crate::shell_edits::{Call, changed_at, checkouts, git, git_root, is_scratch};
+use crate::shell_edits::{Call, changed_at, checkouts, git, git_root, is_scratch, only_reads, show_untracked};
 
 /// Untracked files past this aren't source; OpenCode leaves them out too.
 const MAX_FILE: u64 = 2 << 20;
@@ -59,6 +59,7 @@ const WORKTREES: usize = 24;
 
 struct Watch {
     dirs: Vec<PathBuf>,
+    project: PathBuf,
     background: bool,
     until: Instant,
 }
@@ -80,25 +81,30 @@ fn record(store: &Path, rx: &Receiver<Event>) {
         let start = Instant::now();
         running.retain(|_, watch| watch.until > start);
         // One look covers everything that has already happened.
-        let mut look: HashSet<PathBuf> = running.values().flat_map(|w| &w.dirs).cloned().collect();
+        let mut look = HashSet::new();
+        for watch in running.values_mut() {
+            watch.dirs.retain(|dir| belongs_to(&watch.project, dir));
+            look.extend(watch.dirs.iter().cloned());
+        }
         for event in first.into_iter().chain(rx.try_iter()) {
             let called = event.kind == "session.tool.called";
             let Some(tool) = event.tool else { continue };
-            let own = git_root(&tool.root).map(Path::to_owned);
-            let other = |dir: &PathBuf| Some(dir) != own.as_ref() && !is_scratch(dir);
             if called {
-                if tool.command.is_empty() {
+                if only_reads(&tool.command) {
                     continue;
                 }
                 // A script can hide a folder in a variable, so look at the project's worktrees too.
-                look.extend(own.as_deref().map(worktrees).unwrap_or_default().into_iter().filter(other));
+                let Some(own) = git_root(&tool.root) else { continue };
+                let Some(project) = common_dir(own) else { continue };
+                let allowed = worktrees(own, &project);
+                look.extend(allowed.iter().cloned());
                 let call = Call { dir: tool.root.join(&tool.workdir), command: tool.command, ..Call::default() };
-                let dirs: Vec<PathBuf> = checkouts(&call).into_iter().filter(other).collect();
-                look.extend(dirs.iter().cloned());
-                running.insert(tool.id, Watch { dirs, background: false, until: start + LONGEST });
+                let dirs: Vec<PathBuf> = checkouts(&call).into_iter().filter_map(|dir| dir.canonicalize().ok()).filter(|dir| allowed.contains(dir)).collect();
+                running.insert(tool.id, Watch { dirs, project, background: false, until: start + LONGEST });
             } else if let Some(mut watch) = running.remove(&tool.id) {
-                look.extend(own.as_deref().map(worktrees).unwrap_or_default().into_iter().filter(other));
-                look.extend(tool.folders.iter().filter_map(|dir| git_root(dir)).map(Path::to_owned).filter(other));
+                if let Some(own) = git_root(&tool.root) {
+                    look.extend(worktrees(own, &watch.project));
+                }
                 if tool.background {
                     (watch.background, watch.until) = (true, start + QUIET);
                     running.insert(tool.id, watch);
@@ -117,10 +123,35 @@ fn record(store: &Path, rx: &Receiver<Event>) {
     }
 }
 
-/// The project's checkouts, its main one included.
-fn worktrees(dir: &Path) -> Vec<PathBuf> {
-    let list = line(git(dir).args(["worktree", "list", "--porcelain"])).unwrap_or_default();
-    list.lines().filter_map(|l| l.strip_prefix("worktree ")).map(PathBuf::from).filter(|dir| dir.join(".git").exists()).take(WORKTREES).collect()
+pub fn common_dir(dir: &Path) -> Option<PathBuf> {
+    let path = line(git(dir).args(["rev-parse", "--path-format=absolute", "--git-common-dir"]))?;
+    Path::new(&path).canonicalize().ok()
+}
+
+// A registered path may have been replaced by an unrelated checkout.
+fn belongs_to(project: &Path, dir: &Path) -> bool {
+    let dot = dir.join(".git");
+    if dot.is_dir() {
+        return dot.canonicalize().is_ok_and(|path| path == project);
+    }
+    if !dot.is_file() { return false; }
+    let Ok(link) = std::fs::read_to_string(dot) else { return false };
+    let Some(target) = link.trim_end().strip_prefix("gitdir: ") else { return false };
+    dir.join(target).canonicalize().is_ok_and(|path| path.parent() == Some(project.join("worktrees").as_path()))
+}
+
+/// Only the session project's other registered worktrees are eligible.
+pub fn worktrees(dir: &Path, project: &Path) -> HashSet<PathBuf> {
+    let Ok(own) = dir.canonicalize() else { return HashSet::new() };
+    let list = line(git(dir).args(["worktree", "list", "--porcelain", "-z"])).unwrap_or_default();
+    list.split('\0').filter_map(|l| l.strip_prefix("worktree "))
+        .filter_map(|p| Path::new(p).canonicalize().ok())
+        .filter(|p| *p != own && eligible(p) && !is_scratch(p) && belongs_to(project, p))
+        .take(WORKTREES).collect()
+}
+
+fn eligible(dir: &Path) -> bool {
+    std::env::home_dir().and_then(|home| home.canonicalize().ok()).is_some_and(|home| !home.starts_with(dir))
 }
 
 fn home(store: &Path, dir: &Path) -> PathBuf {
@@ -132,7 +163,7 @@ fn home(store: &Path, dir: &Path) -> PathBuf {
 fn shadow(home: &Path, dir: &Path) -> Command {
     let mut git = git(dir);
     git.arg("--git-dir").arg(home).arg("--work-tree").arg(dir)
-        .args(["-c", "core.hooksPath=/dev/null", "-c", "filter.lfs.process=", "-c", "filter.lfs.clean=", "-c", "filter.lfs.required=false"]);
+        .args(["-c", "filter.lfs.process=", "-c", "filter.lfs.clean=", "-c", "filter.lfs.required=false"]);
     git
 }
 
@@ -182,12 +213,21 @@ fn set_up(home: &Path, dir: &Path) -> Option<()> {
 /// Saves every version that appeared in `dir` since the last look. Anything that goes wrong just
 /// leaves a gap: Git's own history still covers what gets committed. Says whether there were any.
 pub fn capture(store: &Path, dir: &Path) -> Option<bool> {
+    if !eligible(&dir.canonicalize().ok()?) { return None; }
     let home = home(store, dir);
     if !home.join("checkout").exists() {
         set_up(&home, dir)?;
     }
     let mut list = shadow(&home, dir);
-    list.args(["ls-files", "-z", "-m", "-d", "-o", "--exclude-standard"]);
+    list.args(["ls-files", "-z", "-m", "-d", "--exclude-standard"]);
+    // The shadow index can still contain files captured before the setting changed.
+    let tracked = if show_untracked(dir) {
+        list.arg("-o");
+        None
+    } else {
+        Some(String::from_utf8(answer(git(dir).args(["ls-files", "-z"]))?).ok()?)
+    };
+    let tracked = tracked.as_deref().map(|names| names.split('\0').collect::<HashSet<_>>());
     let exclude = line(git(dir).args(["rev-parse", "--path-format=absolute", "--git-path", "info/exclude"]))?;
     if Path::new(&exclude).is_file() {
         list.arg(format!("--exclude-from={exclude}"));
@@ -196,6 +236,7 @@ pub fn capture(store: &Path, dir: &Path) -> Option<bool> {
     let files: HashSet<&str> = listed.split('\0')
         // A folder is another repository inside this one.
         .filter(|f| !f.is_empty() && !f.ends_with('/') && !f.contains(['\n', '\t']))
+        .filter(|f| tracked.as_ref().is_none_or(|names| names.contains(f)))
         .filter(|f| dir.join(f).symlink_metadata().map_or(true, |m| m.len() <= MAX_FILE))
         .collect();
     if files.is_empty() {
@@ -309,6 +350,13 @@ fn forget_old(store: &Path) {
 mod tests {
     use super::*;
     use crate::client::ToolEvent;
+
+    #[test]
+    fn never_record_home_or_its_parents() {
+        let home = std::env::home_dir().unwrap().canonicalize().unwrap();
+        assert!(home.ancestors().all(|p| !eligible(p)));
+        assert!(eligible(&home.join("project")));
+    }
 
     /// A command overwrites its own file while it runs, in a worktree its text doesn't name.
     #[test]

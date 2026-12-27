@@ -1635,15 +1635,18 @@ fn spawn_watcher(tx: Sender<Live>, wake: Waker, recorder: Option<Sender<Event>>)
         };
         let mut last_down: Option<String> = None;
         let mut announced: Option<Endpoint> = None;
+        let mut delay = 2;
         loop {
             let started = Instant::now();
-            let why = match client::discover() {
+            let registration = client::discover();
+            let why = match registration.clone() {
                 Ok(ep) => {
                     let mut alive = true;
                     let mut connected = false;
                     let why = ep.stream_events(EVENT_KINDS, STREAM_LIFETIME, |event| {
                         if event.kind == "server.connected" {
                             connected = true;
+                            delay = 2;
                             last_down = None;
                             // A routine reconnect to the same server doesn't need a full reload.
                             if announced.as_ref() != Some(&ep) {
@@ -1677,7 +1680,15 @@ fn spawn_watcher(tx: Sender<Live>, wake: Waker, recorder: Option<Sender<Event>>)
                 }
                 last_down = Some(why);
             }
-            std::thread::sleep(Duration::from_secs(2));
+            let wait = delay;
+            delay = (delay * 2).min(30);
+            for _ in 0..wait / 2 {
+                std::thread::sleep(Duration::from_secs(2));
+                if client::discover() != registration {
+                    delay = 2;
+                    break;
+                }
+            }
         }
     });
     if let Err(e) = spawned {

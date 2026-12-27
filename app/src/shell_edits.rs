@@ -58,7 +58,7 @@ pub fn git(dir: &Path) -> Command {
     // This runs as an agent works: on Windows, don't flash a console each time.
     #[cfg(windows)]
     std::os::windows::process::CommandExt::creation_flags(&mut git, 0x0800_0000);
-    git.current_dir(dir).args(["--no-optional-locks", "-c", "core.fsmonitor=false", "-c", "core.quotePath=false"]).stdin(Stdio::null()).stderr(Stdio::null());
+    git.current_dir(dir).args(["--no-optional-locks", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "-c", "core.quotePath=false"]).stdin(Stdio::null()).stderr(Stdio::null());
     git
 }
 
@@ -116,7 +116,7 @@ fn paths(call: &Call) -> Vec<PathBuf> {
 /// The commits made in a checkout, oldest first, with their times. Merges, rebases and cherry-picks
 /// bring in work done elsewhere, and an amended commit replaces the one before it.
 fn commits(dir: &Path) -> Vec<(String, f64)> {
-    let log = run(dir, &["log", "-g", COMMITS, "--date=unix", "--format=%H%x09%gd%x09%gs"]).unwrap_or_default();
+    let log = run(dir, &["log", "--no-show-signature", "-g", COMMITS, "--date=unix", "--format=%H%x09%gd%x09%gs"]).unwrap_or_default();
     let mut out = Vec::new();
     let mut replaced = false;
     for line in log.lines() {
@@ -164,7 +164,7 @@ fn commit_changes(dir: &Path, hash: &str) -> Arc<Vec<Change>> {
     if let Some(known) = SEEN.lock().ok().and_then(|seen| seen.get(hash).cloned()) {
         return known;
     }
-    let mut args = vec!["show", "--format="];
+    let mut args = vec!["show", "--no-show-signature", "--format="];
     args.extend(DIFF);
     args.push(hash);
     let found = Arc::new(run(dir, &args).map(|diff| changes(&format!("\n{diff}"))).unwrap_or_default());
@@ -201,7 +201,8 @@ fn millis(at: std::time::SystemTime) -> Option<f64> {
 
 /// Uncommitted changes to files `ours` accepts.
 fn uncommitted(dir: &Path, ours: impl Fn(&str, bool) -> bool) -> Vec<Change> {
-    let status = run(dir, &["status", "--porcelain", "-z", "-uall", "--no-renames"]).unwrap_or_default();
+    let untracked = if show_untracked(dir) { "-uall" } else { "-uno" };
+    let status = run(dir, &["status", "--ignore-submodules=all", "--porcelain", "-z", untracked, "--no-renames"]).unwrap_or_default();
     let mut out = Vec::new();
     let mut tracked = Vec::new();
     for entry in status.split('\0').filter(|e| e.len() > 3 && e.is_char_boundary(3)) {
@@ -211,7 +212,7 @@ fn uncommitted(dir: &Path, ours: impl Fn(&str, bool) -> bool) -> Vec<Change> {
         }
         if kind != "?? " {
             tracked.push(file);
-        } else if dir.join(file).metadata().is_ok_and(|m| m.is_file() && m.len() <= MAX_FILE)
+        } else if dir.join(file).symlink_metadata().is_ok_and(|m| m.is_file() && m.len() <= MAX_FILE)
             && let Ok(text) = std::fs::read_to_string(dir.join(file))
             && !text.contains('\0')
         {
@@ -244,6 +245,11 @@ fn removed(call: &Call, paths: &[PathBuf]) -> Option<PathBuf> {
         .find_map(|p| p.ancestors().take_while(|a| !a.exists()).last().map(Path::to_owned))
 }
 
+pub fn show_untracked(dir: &Path) -> bool {
+    let Ok(out) = git(dir).args(["config", "--get", "status.showUntrackedFiles"]).output() else { return false };
+    out.status.code() == Some(1) || (out.status.success() && !String::from_utf8_lossy(&out.stdout).trim().eq_ignore_ascii_case("no"))
+}
+
 /// The checkouts a command names or runs in.
 pub fn checkouts(call: &Call) -> HashSet<PathBuf> {
     paths(call).iter().filter(|p| p.exists()).filter_map(|p| git_root(p)).map(Path::to_owned).collect()
@@ -258,7 +264,7 @@ fn writes(command: &str) -> bool {
 }
 
 /// Commands that only look, so whatever changed meanwhile was someone else.
-fn only_reads(command: &str) -> bool {
+pub fn only_reads(command: &str) -> bool {
     const LOOKS: [&str; 30] = ["cat", "cd", "cut", "diff", "du", "echo", "false", "file", "gh", "grep", "head", "jq", "ls", "nl", "printf", "ps", "pwd", "rg", "sleep",
         "sort", "stat", "tail", "test", "tr", "true", "uniq", "wait", "wc", "which", "tree"];
     const GIT: [&str; 14] = ["blame", "branch", "cat-file", "diff", "fetch", "grep", "log", "ls-files", "merge-base", "push", "remote", "rev-parse", "show", "status"];
@@ -319,12 +325,14 @@ fn best<'a>(calls: impl Iterator<Item = &'a Call>, dir: &Path, file: &str) -> Op
 /// explains comes without a session, to say what the file held.
 pub fn find(calls: &[Call], root: &Path, store: Option<&Path>, wanted: impl Fn(&Call) -> bool) -> Vec<Write> {
     let own = git_root(root);
+    let allowed = own.and_then(|dir| recorder::common_dir(dir).map(|project| recorder::worktrees(dir, &project))).unwrap_or_default();
     let recorded = store.map(recorder::known).unwrap_or_default();
     let mut repos: Vec<(PathBuf, Vec<&Call>, bool)> = Vec::new();
     let mut gone: Vec<(&Call, PathBuf)> = Vec::new();
-    for call in calls {
+    for call in calls.iter().filter(|c| !only_reads(&c.command)) {
         let paths = paths(call);
-        let mut dirs: HashSet<PathBuf> = paths.iter().filter(|p| p.exists()).filter_map(|p| git_root(p)).map(Path::to_owned).collect();
+        let mut dirs: HashSet<PathBuf> = paths.iter().filter(|p| p.exists()).filter_map(|p| git_root(p))
+            .filter_map(|dir| dir.canonicalize().ok()).filter(|dir| allowed.contains(dir)).collect();
         dirs.extend(recorded.iter().filter(|dir| !dir.exists() && paths.iter().any(|p| p.starts_with(dir))).cloned());
         for dir in dirs {
             if Some(dir.as_path()) == own || is_scratch(&dir) {
@@ -366,6 +374,7 @@ pub fn find(calls: &[Call], root: &Path, store: Option<&Path>, wanted: impl Fn(&
                 }
             }
         }
+        if !dir.exists() { continue; }
         for (hash, at) in commits(dir) {
             // Git keeps whole seconds.
             if at < first - 1000.0 {
@@ -413,6 +422,10 @@ pub fn snapshot_repos(project: &str) -> Vec<PathBuf> {
         .into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.join("HEAD").is_file()).collect()
 }
 
+fn snapshot_id(id: &str) -> bool {
+    matches!(id.len(), 40 | 64) && id.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 type Diffs = LazyLock<Mutex<HashMap<(String, String), Arc<Vec<Change>>>>>;
 
 /// What commands changed in the session's own folder, step by step, by absolute path.
@@ -423,11 +436,12 @@ pub fn between_snapshots(steps: &[&Snapshots], edits: &[(PathBuf, f64)], repos: 
     let Some(own) = git_root(root) else { return Vec::new() };
     let mut out: Vec<(Write, u8)> = Vec::new();
     for step in steps {
+        if !snapshot_id(&step.from) || !snapshot_id(&step.to) { continue; }
         let key = (step.from.clone(), step.to.clone());
         let known = SEEN.lock().ok().and_then(|seen| seen.get(&key).cloned());
         let found = known.or_else(|| {
             let found = repos.iter().find_map(|repo| {
-                answer(git(repo).arg("--git-dir").arg(repo).args(["diff-tree", "-r", "-p"]).args(DIFF).args([&step.from, &step.to]))
+                answer(git(repo).arg("--git-dir").arg(repo).args(["diff-tree", "-r", "-p"]).args(DIFF).arg("--end-of-options").args([&step.from, &step.to]))
             })?;
             let found = Arc::new(changes(&format!("\n{found}")));
             if let Ok(mut seen) = SEEN.lock() {
@@ -649,6 +663,35 @@ mod tests {
         let edited = [(root.join("a.txt"), 3.0), (root.join("b.txt"), 3.0)];
         let found = between_snapshots(&[&two], &edited, &[root.join(".git")], &root);
         assert_eq!(found.len(), 1, "an edit explains a.txt, and the command names b.txt");
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn snapshot_ids_are_full_object_names() {
+        for size in [40, 64] {
+            assert!(snapshot_id(&"a".repeat(size)));
+            assert!(!snapshot_id(&"z".repeat(size)));
+        }
+        assert!(!snapshot_id(&"0".repeat(39)));
+        assert!(!snapshot_id("--output=file"));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn only_project_worktrees_and_visible_files_are_recorded() {
+        let base = base("scope");
+        let (root, wt, store) = (base.join("repo"), base.join("wt"), base.join("store"));
+        sh(&root, "git init -q; git commit -qm start --allow-empty; git worktree add -q ../wt -b feature; git init -q ../other");
+        let call = sh(&root, "echo x > ../other/private");
+        assert!(find(&[call], &root, None, |_| true).is_empty());
+        assert_eq!(recorder::worktrees(&root, &recorder::common_dir(&root).unwrap()), HashSet::from([wt.canonicalize().unwrap()]));
+        sh(&wt, "echo x > visible");
+        assert_eq!(recorder::capture(&store, &wt), Some(true));
+        sh(&wt, "git config status.showUntrackedFiles no; echo changed > visible; echo x > private");
+        assert_eq!(recorder::capture(&store, &wt), Some(false));
+        assert!(uncommitted(&wt, |_, _| true).is_empty());
+        sh(&root, "mv ../wt ../moved; git init -q ../wt");
+        assert!(recorder::worktrees(&root, &recorder::common_dir(&root).unwrap()).is_empty());
         std::fs::remove_dir_all(base).unwrap();
     }
 
