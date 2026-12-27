@@ -16,4 +16,4 @@ To run from source with Rust installed, run `sh review.sh` from the repository r
 
 Pick a turn or Shift-click to select a range. Click an activity to inspect a read, edit, or command. Review diffs inline or side by side, open **Map** to explore connections between changed symbols, or open **API review** to inspect changed or removed public signatures. Press `?` for keyboard shortcuts.
 
-[Apache-2.0 license](LICENSE). Rune retains its own license.
+Open Review uses the [Apache-2.0 license](LICENSE). See [third-party notices](THIRD_PARTY_NOTICES.txt) for Rune and other dependencies.
