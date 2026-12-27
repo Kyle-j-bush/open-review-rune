@@ -682,7 +682,7 @@ fn work_in(msgs: &[Msg], jobs: &HashMap<String, f64>, session: &str, main: bool,
                     start: tool.start,
                     ran: tool.ran,
                     end: tool.job.as_ref().and_then(|job| jobs.get(job)).map_or(end, |at| at.max(end)),
-                    dir: folder.join(place),
+                    dir: if place.is_empty() { folder.to_owned() } else { folder.join(place) },
                     command: command.to_owned(),
                     output: tool.output.clone(),
                 };

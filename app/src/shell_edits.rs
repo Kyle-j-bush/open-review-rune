@@ -482,6 +482,8 @@ mod tests {
     fn sh(dir: &Path, script: &str) -> Call {
         let now = crate::state::wall_clock_ms;
         let start = now();
+        // Linux file timestamps can lag the wall clock by a kernel tick.
+        std::thread::sleep(std::time::Duration::from_millis(20));
         let out = Command::new("sh").args(["-ec", script]).current_dir(dir)
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
             .envs([("GIT_AUTHOR_NAME", "t"), ("GIT_AUTHOR_EMAIL", "t@example.com"), ("GIT_COMMITTER_NAME", "t"), ("GIT_COMMITTER_EMAIL", "t@example.com")])
