@@ -50,7 +50,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     let k = theme::kit();
     let t = theme::tokens();
     let mut root = col().w_full().h_full().fill(t.diff);
-    if s.sessions.is_empty() && !matches!(s.conn, Conn::Live(_) | Conn::Demo) {
+    if s.sessions.is_empty() && (s.sessions_loading() || !matches!(s.conn, Conn::Live(_) | Conn::Demo)) {
         root = root.child(not_connected(s, &k, &t));
         if let Some(notice) = update_notice(s, &k, &t) {
             root = root.child(notice);
@@ -73,6 +73,9 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     }
     root = root.child(col().key("main").w_full().grow(1.0).shrink().fill(t.diff)
         .child(now_header(s, &k, &t, width, inset)).child(work));
+    if let Some(why) = s.down() {
+        root = root.child(down_notice(&k, &t, why));
+    }
     if let Some(notice) = update_notice(s, &k, &t) {
         root = root.child(notice);
     }
@@ -271,12 +274,39 @@ fn error_note(k: &Kit, t: &Tokens, words: &str, detail: &str) -> El {
 
 // ---------- not connected ----------
 
+/// What to say where something hasn't arrived: nothing is loading while OpenCode is away.
+fn loading(s: &State, words: &'static str) -> &'static str {
+    if s.down().is_some() { "Waiting for OpenCode" } else { words }
+}
+
+fn down_title(why: &str) -> &'static str {
+    // The plain "not running" reason would just repeat the title.
+    if why == "OpenCode is not running" { "OpenCode not running" } else { "Can't reach OpenCode" }
+}
+
+/// Says the connection is gone while the sessions already loaded stay on screen.
+fn down_notice(k: &Kit, t: &Tokens, why: &str) -> El {
+    row()
+        .key("down-notice")
+        .w_full()
+        .px(12.0)
+        .py(6.0)
+        .gap(8.0)
+        .items_center()
+        .fill(t.nav)
+        .border_sides([1.0, 0.0, 0.0, 0.0], t.border)
+        .help(why.to_owned())
+        .child(icon(&ic::WARNING, 14.0).color(t.danger))
+        .child(text(format!("{}, checking every 2s", down_title(why))).font(k.ty.small_medium).color(t.text2))
+}
+
 fn not_connected(s: &State, k: &Kit, t: &Tokens) -> El {
     let (title, detail) = match &s.conn {
         Conn::Searching => ("Looking for OpenCode", String::new()),
-        // The plain "not running" reason would just repeat the title.
-        Conn::Down(why) if why == "OpenCode is not running" => ("OpenCode not running", String::new()),
-        Conn::Down(why) => ("Can't reach OpenCode", why.clone()),
+        Conn::Down(why) => {
+            let title = down_title(why);
+            (title, if title == "OpenCode not running" { String::new() } else { why.clone() })
+        }
         Conn::Live(_) | Conn::Demo => ("Loading sessions", String::new()),
     };
     let plug = row()
@@ -293,9 +323,11 @@ fn not_connected(s: &State, k: &Kit, t: &Tokens) -> El {
         .gap(8.0)
         .items_center()
         .fill(t.diff)
+        // There is no toolbar here, so this strip is what moves the window.
+        .child(el().key("window-strip").absolute(0.0, 0.0).w_full().h(size::TOOLBAR_H).window_drag())
         .child(plug)
         .child(text(title).font(k.ty.ui_medium).color(t.text))
-        .child(text("Checking every 2s").font(k.ty.small).color(t.text3))
+        .children((!s.sessions_loading()).then(|| text("Checking every 2s").font(k.ty.small).color(t.text3)))
         .child(text(detail).font(k.ty.mono).color(t.text3))
 }
 
@@ -403,7 +435,7 @@ fn turn_list(s: &State, k: &Kit, t: &Tokens) -> El {
     if let Some(error) = &s.turns_error {
         list = list.child(error_note(k, t, "Couldn't load turns", error));
     } else if s.session.is_some() && !s.turns_ready() {
-        list = list.child(note(k, t, "Loading turns"));
+        list = list.child(note(k, t, loading(s, "Loading turns")));
     } else if s.session.is_some() && s.turns.is_empty() {
         list = list.child(note(k, t, "No turns yet"));
     }
@@ -523,7 +555,13 @@ fn headline(a: &Activity, phase: Phase) -> String {
             None => "Failed".to_owned(),
         },
         Phase::Done => "Done".to_owned(),
+        Phase::Unknown => "Last seen running".to_owned(),
     }
+}
+
+/// The phase to show: a turn that was running when OpenCode went away is neither live nor done.
+fn phase_of(s: &State, a: &Activity) -> Phase {
+    if s.down().is_some() && s.busy_on_latest() && a.end.is_none() { Phase::Unknown } else { a.phase(s.live_now()) }
 }
 
 /// When the timeline last moved, for a turn that stopped without an idle marker.
@@ -578,7 +616,7 @@ fn stages(a: &Activity, live: bool, now: f64) -> Vec<(&'static str, f64, Tone)> 
         };
         let tone = match (step.kind, step.status) {
             (_, activity::Status::Failed) => Tone::Bad,
-            (_, activity::Status::Running) => Tone::Live,
+            (_, activity::Status::Running) if live => Tone::Live,
             (Kind::Run, _) => Tone::Good,
             (Kind::Edit, _) => Tone::Soft,
             _ => Tone::Quiet,
@@ -631,6 +669,7 @@ fn status_glyph_for(t: &Tokens, phase: Phase, size: f32) -> El {
             .help("Agent working"),
         Phase::Failed => slot.child(icon(&ic::CIRCLE_X, size).color(t.deleted)).help("Failed"),
         Phase::Done => slot.child(icon(&ic::CIRCLE_CHECK, size).color(t.added)).help("Done"),
+        Phase::Unknown => slot.child(icon(&ic::WARNING, size).color(t.text3)).help("Status unknown"),
     }
 }
 
@@ -717,13 +756,18 @@ fn now_header(s: &State, k: &Kit, t: &Tokens, width: f32, inset: f32) -> El {
         .border_sides([0.0, 0.0, 1.0, 0.0], t.border).child(breadcrumb(s, k, t, inset));
     if s.session.is_none() { return header; }
     let Some(a) = s.shown_activity() else {
+        if let Some(error) = s.turns_failed() {
+            return header.child(row().w_full().h(30.0).gap(8.0).items_center()
+                .child(text("Couldn't load turns").font(k.ty.small_medium).color(t.danger).help(error.to_owned()))
+                .child(button(k, t, "header-retry", "Retry").help("Retry  r").on_press(|s: &mut State| s.reload())));
+        }
         let words = if s.activity_error.is_some() { "Couldn't load activity" }
             else if s.turns_ready() && s.turns.is_empty() { "No turns yet" }
-            else { "Loading activity" };
+            else { loading(s, "Loading activity") };
         return header.child(label(k, t, words));
     };
     let live = s.live_now();
-    let phase = a.phase(live);
+    let phase = phase_of(s, a);
     let facts = [a.agent.as_str(), a.model.as_str()].into_iter().filter(|x| !x.is_empty()).collect::<Vec<_>>().join("  ·  ");
     let mut title = k.ty.ui_medium;
     title.size = 15.0;
@@ -732,9 +776,11 @@ fn now_header(s: &State, k: &Kit, t: &Tokens, width: f32, inset: f32) -> El {
     header.child(row().w_full().h(30.0).pl(4.0).gap(10.0).items_center()
         .child(status_glyph_for(t, phase, 16.0))
         .child(text(action.clone()).font(title).color(t.text).max_lines(1).shrink().help(a.error.clone().unwrap_or(action)))
-        .child(text(activity::clock(elapsed(a, live, s.now_ms))).font(k.ty.mono).color(t.text2).help(if live { "Elapsed" } else { "Total time" }))
+        .child(text(activity::clock(elapsed(a, live, s.now_ms))).font(k.ty.mono).color(t.text2).help(match phase { Phase::Running => "Elapsed", Phase::Unknown => "Time at the last update", _ => "Total time" }))
         .child(text(facts.clone()).font(k.ty.small).color(t.text3).max_lines(1).shrink().help(facts))
         .child(spacer())
+        .children(s.refresh_error().map(|error| text("Out of date").font(k.ty.small_medium).color(t.danger)
+            .key("out-of-date").help(format!("Refresh failed, r retries\n{error}"))))
         .child(stage_bar(k, t, a, live, s.now_ms, (width * 0.4).min(480.0))))
 }
 
@@ -762,6 +808,7 @@ fn focus_step(a: &Activity, phase: Phase) -> Option<usize> {
         Phase::Running => a.steps.iter().rposition(|x| x.status == activity::Status::Running),
         Phase::Failed => a.steps.iter().rposition(|x| x.kind == Kind::Run && x.status == activity::Status::Failed),
         Phase::Done => a.last_run().filter(|&i| a.steps[i + 1..].iter().all(|x| x.kind != Kind::Edit)),
+        Phase::Unknown => None,
     }
 }
 
@@ -798,7 +845,7 @@ fn step_row(s: &State, k: &Kit, t: &Tokens, a: &Activity, i: usize, step: &Step,
     let tint = if failed { t.deleted } else if focus || picked { ink } else if step.kind == Kind::Prompt { t.text2 } else { t.text3 };
     let glyph = if focus && phase == Phase::Done && step.kind == Kind::Run { &ic::CIRCLE_CHECK } else { step_icon(step) };
     let mut glyph = icon(glyph, 14.0).color(tint);
-    if step.status == activity::Status::Running {
+    if step.status == activity::Status::Running && s.down().is_none() {
         glyph = glyph.cycle(PULSE);
     }
     let rail = col()
@@ -893,13 +940,17 @@ fn activity_section(s: &State, k: &Kit, t: &Tokens) -> El {
     // Sticks to the bottom so a live timeline follows the newest step.
     let mut list = col().key("activity-list").w_full().grow(1.0).shrink().px(4.0).pb(8.0).scroll(ScrollSpec { stick_bottom: true });
     match (a, &s.activity_error) {
+        (None, _) if s.turns_failed().is_some() => {
+            let note = error_note(k, t, "Couldn't load turns", s.turns_failed().unwrap_or_default());
+            list = list.child(col().key("activity-turns-error").w_full().child(note));
+        }
         (None, Some(error)) => list = list.child(error_note(k, t, "Couldn't load activity", error)),
-        (None, None) if s.act_key().is_some() => list = list.child(note(k, t, "Loading activity")),
+        (None, None) if s.act_key().is_some() => list = list.child(note(k, t, loading(s, "Loading activity"))),
         (None, None) if s.session.is_some() && s.turns_ready() => list = list.child(note(k, t, "No turns yet")),
         (None, None) => {}
         (Some(a), _) => {
             let live = s.live_now();
-            let phase = a.phase(live);
+            let phase = phase_of(s, a);
             let focus = focus_step(a, phase);
             let between = a.between.filter(|_| live);
             let stopped = a.error.as_deref().filter(|_| !live);
@@ -928,7 +979,13 @@ fn activity_section(s: &State, k: &Kit, t: &Tokens) -> El {
                 .virtual_row_heights(|s: &State, i| s.shown_activity().and_then(|a| a.steps.get(i)).map_or(STEP_H, step_height)));
         }
     }
-    col().key("activity").w_full().child(header).child(list)
+    // A new turn's timeline can't arrive while OpenCode is away: say whose this still is.
+    let held = (s.down().is_some() && s.activity_is_stale()).then(|| row().key("activity-held").w_full().px(12.0).pb(4.0)
+        .child(text("Earlier timeline, waiting for OpenCode").font(k.ty.small).color(t.text3).max_lines(1).shrink()));
+    let stale = s.refresh_error().map(|error| row().key("activity-stale").w_full().px(12.0).pb(4.0).gap(8.0).items_center()
+        .child(text("Refresh failed, may be out of date").font(k.ty.small).color(t.danger).help(error.to_owned()).max_lines(1).grow(1.0).shrink())
+        .child(button(k, t, "activity-retry", "Retry").help("Retry  r").on_press(|s: &mut State| s.reload())));
+    col().key("activity").w_full().child(header).children(held).children(stale).child(list)
 }
 
 fn files_section(s: &State, k: &Kit, t: &Tokens) -> El {
@@ -966,6 +1023,10 @@ fn files_section(s: &State, k: &Kit, t: &Tokens) -> El {
     }
 
     let mut list = col().key(format!("file-list-{:?}", s.edit_pick)).w_full().grow(1.0).shrink().px(4.0).pb(8.0).scroll(ScrollSpec { stick_bottom: false });
+    // Uncommitted files can load while the turns don't, so this sits above them too.
+    if let Some(error) = s.turns_failed() {
+        list = list.child(col().key("changes-turns-error").w_full().child(error_note(k, t, "Couldn't load turns", error)));
+    }
     if let Some(step) = s.edit_pick.and_then(|i| s.current_activity()?.steps.get(i)) {
         for file in &step.files {
             if !step.patches.iter().any(|c| &c.file == file) {
@@ -973,7 +1034,7 @@ fn files_section(s: &State, k: &Kit, t: &Tokens) -> El {
                     .child(path_label(k, t, file, false, false, true)).child(label(k, t, "No saved diff")));
             }
         }
-    } else if total == 0 || s.diff_error.is_some() {
+    } else if s.diff_error.is_some() || total == 0 && s.turns_failed().is_none() {
         list = list.child(changes_status(s, k, t));
     }
     if s.symbol_map && total > 0 && s.symbols.iter().all(Vec::is_empty) {
@@ -1006,10 +1067,13 @@ fn changes_status(s: &State, k: &Kit, t: &Tokens) -> El {
     if let Some(error) = &s.diff_error {
         return error_note(k, t, "Couldn't load changes", error);
     }
+    if let Some(error) = s.turns_failed() {
+        return error_note(k, t, "Couldn't load turns", error);
+    }
     let waiting = matches!(s.source, Source::Turns(..)) && s.current_activity().is_none() && s.activity_error.is_none();
     let words = match (s.diff_loading || waiting || s.changes_for.is_none(), s.source) {
         _ if s.session.is_none() => "Select a session",
-        (true, _) => "Loading changes",
+        (true, _) => loading(s, "Loading changes"),
         (false, Source::Working) => "No uncommitted changes",
         (false, Source::Turns(a, b)) if a == b => "No recorded changes in this turn",
         (false, Source::Turns(..)) => "No recorded changes in these turns",
@@ -1548,6 +1612,97 @@ fn keys_panel(k: &Kit, t: &Tokens) -> El {
 
 #[cfg(test)]
 mod tests {
+    fn laid_out(s: State) -> rune::Runtime<State> {
+        let mut rt = rune::Runtime::new(s, view, (1360.0, 860.0), rune::Env { system_dark: false, scale: 1.0 });
+        rt.frame(1.0 / 60.0);
+        rt
+    }
+
+    fn demo() -> State {
+        let mut s = State::new(crate::viewed::Viewed::in_memory());
+        crate::fixture::demo(&mut s);
+        s
+    }
+
+    #[test]
+    fn sessions_still_on_their_way_show_as_loading_on_a_movable_window() {
+        let mut s = State::new(crate::viewed::Viewed::in_memory());
+        s.conn = Conn::Live(crate::client::Endpoint::local("http://127.0.0.1:1".into()));
+        assert!(laid_out(s).find("not-connected").is_some());
+        let mut s = State::new(crate::viewed::Viewed::in_memory());
+        s.conn = Conn::Live(crate::client::Endpoint::local("http://127.0.0.1:1".into()));
+        s.sessions_loaded = true;
+        assert!(laid_out(s).find("not-connected").is_none(), "an empty list that arrived");
+    }
+
+    #[test]
+    fn the_top_of_a_screen_without_a_toolbar_drags_the_window() {
+        for conn in [Conn::Searching, Conn::Down("OpenCode is not running".into())] {
+            let mut s = State::new(crate::viewed::Viewed::in_memory());
+            s.conn = conn;
+            let mut rt = laid_out(s);
+            rt.pointer_down(600.0, size::TOOLBAR_H / 2.0);
+            rt.pointer_move(640.0, size::TOOLBAR_H);
+            assert!(rt.take_titlebar_action().is_some());
+        }
+    }
+
+    #[test]
+    fn a_lost_connection_is_shown_over_what_was_loaded() {
+        assert!(laid_out(demo()).find("down-notice").is_none());
+        let mut s = demo();
+        s.conn = Conn::Down("OpenCode is not running".into());
+        assert!(phase_of(&s, s.shown_activity().unwrap()) == Phase::Unknown, "neither running nor done");
+        let rt = laid_out(s);
+        assert!(rt.find("down-notice").is_some() && rt.find("activity-list").is_some());
+    }
+
+    #[test]
+    fn failed_turns_offer_retry_outside_the_turn_menu() {
+        let mut s = demo();
+        s.turns_for = None;
+        s.turns.clear();
+        s.source = Source::Working;
+        // The uncommitted diff loaded fine, so there are still files to list.
+        assert!(!s.changes.is_empty());
+        s.turns_error = Some("timed out".into());
+        let rt = laid_out(s);
+        for key in ["header-retry", "activity-turns-error", "changes-turns-error"] {
+            assert!(rt.find(key).is_some(), "{key}");
+        }
+    }
+
+    #[test]
+    fn a_failed_load_of_a_new_turn_replaces_the_held_timeline_with_retry() {
+        let mut s = demo();
+        s.source = Source::Turns(1, 1);
+        assert!(s.activity_is_stale(), "the old timeline is held while the next loads");
+        s.activity_error = Some("timed out".into());
+        assert!(s.shown_activity().is_none());
+        assert!(laid_out(s).find("retry").is_some());
+    }
+
+    #[test]
+    fn nothing_claims_to_load_while_disconnected() {
+        let mut s = demo();
+        s.source = Source::Turns(1, 1);
+        s.conn = Conn::Down("OpenCode is not running".into());
+        assert_eq!(loading(&s, "Loading activity"), "Waiting for OpenCode");
+        s.activity_error = Some("refused".into());
+        assert!(s.shown_activity().is_some(), "what was on screen stays");
+        let rt = laid_out(s);
+        assert!(rt.find("activity-held").is_some() && rt.find("step-0").is_some());
+    }
+
+    #[test]
+    fn a_failed_refresh_marks_the_timeline_still_on_screen() {
+        let mut s = demo();
+        assert!(s.refresh_error().is_none());
+        s.activity_error = Some("timed out".into());
+        let rt = laid_out(s);
+        assert!(rt.find("out-of-date").is_some() && rt.find("activity-retry").is_some());
+    }
+
     use super::*;
 
     #[test]

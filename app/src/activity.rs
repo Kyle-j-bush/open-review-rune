@@ -95,6 +95,8 @@ pub enum Phase {
     Running,
     Failed,
     Done,
+    /// It was running when OpenCode went away.
+    Unknown,
 }
 
 impl Activity {
