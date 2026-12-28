@@ -642,6 +642,8 @@ const SEEN_CACHED: usize = 4;
 /// The most messages one read takes, so a very long session (or a server that keeps handing
 /// out cursors) stays bounded.
 const MESSAGES_MAX: usize = 2000;
+/// How far back a selected turn is looked for.
+const MESSAGES_SEARCHED: usize = 50_000;
 
 /// A session's messages, oldest first. Pages back from the newest, so the latest turn (the usual
 /// pick) is the cheapest. Stops at message `from`, and says where the older ones continue.
@@ -678,7 +680,10 @@ fn pages(ep: &Endpoint, session: &str, cursor: Option<&str>, from: Option<&str>,
     // Newest first until the end.
     let mut msgs: Vec<Msg> = Vec::new();
     let mut rest = None;
-    while msgs.len() < MESSAGES_MAX {
+    // Looking for a turn goes much further back, or an old one in a long session would have no
+    // activity.
+    let max = if from.is_some() { MESSAGES_SEARCHED } else { MESSAGES_MAX };
+    while msgs.len() < max {
         let (page, next) = parse_page(&crate::model::get_messages(ep, &base, cursor.as_deref(), &mut limit, &mut largest)?)?;
         let empty = page.is_empty();
         rest = next.filter(|_| !empty);
@@ -1209,6 +1214,24 @@ mod tests {
             assert!(a.children.contains("ses_c"));
         }
         assert_eq!(count(&asked, "/api/session/ses_c/message"), 2, "asked: {asked:?}");
+    }
+
+    #[test]
+    fn a_turn_far_back_in_a_long_session_still_has_activity() {
+        let (ep, _) = serve(|path| {
+            let page: u32 = path.rsplit_once("cursor=").map_or(0, |(_, n)| n.parse().unwrap());
+            if !path.starts_with("/api/session/ses_long/message") {
+                r#"{"data":[]}"#.to_owned()
+            } else if page < 45 {
+                let later: Vec<String> = (0..50).map(|i| 3000 - page * 50 - i)
+                    .map(|n| format!(r#"{{"id":"msg_{n}","type":"user","time":{{"created":{n}}},"text":"later"}}"#)).collect();
+                format!(r#"{{"cursor":{{"next":"{}"}},"data":[{}]}}"#, page + 1, later.join(","))
+            } else {
+                r#"{"data":[{"id":"msg_first","type":"user","time":{"created":1},"text":"first"}]}"#.to_owned()
+            }
+        });
+        let a = load_activity(&ep, "ses_long", "msg_first", Some("msg_751"), "/r").unwrap();
+        assert_eq!(a.steps.iter().map(|s| s.title.as_str()).collect::<Vec<_>>(), ["first"]);
     }
 
     /// Turn 1 calls a subagent and goes idle at 25. You send turn 2 at 40, and call it again at 60.
