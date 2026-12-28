@@ -3,7 +3,7 @@ name: Release
 # Builds, tests and packages Open Review (app/) on macOS, Linux and Windows, all free
 # GitHub-hosted runners. Runs on `v*` tags, which also publish a GitHub release, or by hand
 # (Actions → Release → Run workflow), which only uploads the packages as artifacts.
-# Clippy isn't repeated here: ci.yml already lints every commit before it reaches main.
+# release.sh waits for CI on the exact main commit before tagging it.
 on:
   push:
     tags: ["v*"]
@@ -31,7 +31,7 @@ jobs:
             os: macos-15
             artifact: macos-arm64
           - name: Linux (x86_64)
-            os: ubuntu-latest
+            os: ubuntu-24.04
             artifact: linux-x86_64
           - name: Windows (x86_64)
             os: windows-latest
@@ -56,7 +56,7 @@ jobs:
       # holds the workspace, the toolchain and the Cargo cache instead.
       - name: Dev Drive (Windows)
         if: runner.os == 'Windows'
-        uses: samypr100/setup-dev-drive@v4
+        uses: samypr100/setup-dev-drive@562171fe8df7401fdf582d766cd3b6ab80d5b1a0 # v4
         with:
           drive-size: 10GB
           workspace-copy: true
@@ -68,11 +68,17 @@ jobs:
       - uses: ./.github/actions/rust
         with:
           workspace: ${{ env.DEV_DRIVE_WORKSPACE || github.workspace }}/app
-          key: ${{ matrix.artifact }}
+          key: ${{ matrix.artifact }}-${{ matrix.os }}
 
       - name: Build and package
         working-directory: ${{ env.DEV_DRIVE_WORKSPACE || github.workspace }}
         run: sh package.sh
+
+      - name: Verify Ubuntu 24.04 glibc compatibility
+        if: runner.os == 'Linux'
+        run: |
+          tar -xOf dist/open-review-*-linux-x86_64.tar.gz open-review > "$RUNNER_TEMP/open-review"
+          sh check-linux-glibc.sh "$RUNNER_TEMP/open-review"
 
       # Same profile as the build above, so only the test harness compiles.
       - name: Test

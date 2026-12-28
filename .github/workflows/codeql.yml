@@ -4,7 +4,7 @@ name: CodeQL
 # scanning. Free for public repositories.
 #
 # The Rust scan takes 4–5 minutes, most of a pull request's CI time, so pull requests run it only
-# when they change what it guards: the network client, dependencies, the toolchain or the build
+# when they change what it guards: network and Git code, dependencies, the toolchain or the build
 # script. Add the `full-ci` label to scan any other pull request. Every push to main, the weekly
 # run and manual runs scan everything, so nothing reaches a release unscanned.
 on:
@@ -44,9 +44,9 @@ jobs:
           FULL: ${{ contains(github.event.pull_request.labels.*.name, 'full-ci') }}
         run: |
           if [ -z "$PR" ] || [ "$FULL" = true ]; then printf 'rust=true\nactions=true\n' >> "$GITHUB_OUTPUT"; exit 0; fi
-          files=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR/files" --paginate --jq '.[].filename')
+          files=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR/files" --paginate --jq '.[] | (.filename, (.previous_filename // empty))')
           has() { printf '%s\n' "$files" | grep -Eq "$1" && echo true || echo false; }
-          echo "rust=$(has '^(app/src/client\.rs|app/Cargo\.(toml|lock)|app/rust-toolchain\.toml|app/build\.rs|\.github/workflows/codeql\.yml)$')" >> "$GITHUB_OUTPUT"
+          echo "rust=$(has '^(app/src/(client|update|recorder|shell_edits|map/checkout)\.rs|app/Cargo\.(toml|lock)|app/rust-toolchain\.toml|app/build\.rs|\.github/workflows/codeql\.yml)$')" >> "$GITHUB_OUTPUT"
           echo "actions=$(has '^\.github/')" >> "$GITHUB_OUTPUT"
 
   # Two named jobs instead of a matrix, so a skipped job still reports under its real name.

@@ -1,8 +1,8 @@
 version: 2
 updates:
-  # Rust crates for Open Review. Rune is pinned to a git rev; bump it on purpose, together.
+  # Rune is pinned to a git rev; bump it on purpose, together.
   - package-ecosystem: cargo
-    directory: /app
+    directories: ["/app", "/docs/rune/code"]
     schedule:
       interval: weekly
     groups:

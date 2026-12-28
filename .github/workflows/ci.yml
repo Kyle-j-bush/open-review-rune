@@ -23,8 +23,8 @@ env:
   CARGO_PROFILE_DEV_DEBUG: "0"
 
 jobs:
-  # Pull requests that don't touch the app or CI skip the Rust jobs. Skipped jobs count as
-  # passed for required checks, so docs-only changes merge in seconds.
+  # Pull requests run the Rust jobs only for the app or CI, and build the examples when
+  # the Rune docs, the app's dependency pins or the toolchain change.
   changes:
     name: Changes
     runs-on: ubuntu-latest
@@ -33,19 +33,18 @@ jobs:
       pull-requests: read
     outputs:
       rust: ${{ steps.filter.outputs.rust }}
+      examples: ${{ steps.filter.outputs.examples }}
     steps:
       - id: filter
         env:
           GH_TOKEN: ${{ github.token }}
           PR: ${{ github.event.pull_request.number }}
         run: |
-          if [ -z "$PR" ]; then echo "rust=true" >> "$GITHUB_OUTPUT"; exit 0; fi
-          files=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR/files" --paginate --jq '.[].filename')
-          if printf '%s\n' "$files" | grep -Eq '^(app/|\.github/(actions/|workflows/ci\.yml))'; then
-            echo "rust=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "rust=false" >> "$GITHUB_OUTPUT"
-          fi
+          if [ -z "$PR" ]; then printf 'rust=true\nexamples=true\n' >> "$GITHUB_OUTPUT"; exit 0; fi
+          files=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR/files" --paginate --jq '.[] | (.filename, (.previous_filename // empty))')
+          has() { printf '%s\n' "$files" | grep -Eq "$1" && echo true || echo false; }
+          echo "rust=$(has '^(app/|\.github/(actions/|workflows/ci\.yml$))')" >> "$GITHUB_OUTPUT"
+          echo "examples=$(has '^(docs/rune/|app/(Cargo\.(toml|lock)|rust-toolchain\.toml)$|\.github/(actions/|workflows/ci\.yml$))')" >> "$GITHUB_OUTPUT"
 
   public:
     name: Public repo rules
@@ -57,6 +56,8 @@ jobs:
           persist-credentials: false
       - run: sh check-public.sh
       - run: sh test-check-public.sh
+      - name: Test CI and release scripts
+        run: sh test-ci-release.sh
 
   # The HTTPS client builds native TLS code, so each target is checked on its own OS.
   clippy-native:
@@ -109,3 +110,20 @@ jobs:
       - name: Test
         working-directory: app
         run: cargo test --locked --config 'profile.dev.package."*".opt-level=0'
+
+  examples:
+    name: Rune docs examples
+    needs: changes
+    if: needs.changes.outputs.examples == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/rust
+        with:
+          workspace: docs/rune/code
+      - name: Build and test examples
+        working-directory: docs/rune/code
+        run: cargo test --locked --examples --config 'profile.dev.package."*".opt-level=0'
