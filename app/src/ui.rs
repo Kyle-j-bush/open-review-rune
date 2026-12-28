@@ -503,7 +503,7 @@ fn picker_menu(s: &State, k: &Kit, t: &Tokens, picker: Picker) -> El {
             let current = selected.id == id;
             list = list.child(
                 list_row(format!("pick-{id}"), t, size::ROW_H, if current { Sel::Quiet } else { Sel::None }, false)
-                    .role("button").focusable(true).label(name.to_owned()).help(detail)
+                    .role("button").focusable(true).press_on_return().label(name.to_owned()).help(detail)
                     .child(text(name.to_owned()).font(k.ty.ui).color(t.text).grow(1.0).shrink().max_lines(1))
                     .children(place.map(|place| text(place.to_owned()).font(k.ty.small).color(t.text3).max_lines(1).max_w(110.0)))
                     .child(text(if current { "✓" } else { "" }).font(k.ty.ui_medium).color(t.accent))
@@ -522,6 +522,9 @@ fn picker_menu(s: &State, k: &Kit, t: &Tokens, picker: Picker) -> El {
         .fill(t.raised)
         .border(1.0, t.border)
         .child(list);
+    // Keep focus in the menu, or Tab reaches the review's controls behind it. The Turn menu is
+    // left open to the keys.
+    let card = if picker == Picker::Turn { card } else { card.modal(true, |s: &mut State| s.picker = None) };
     col().key("picker-layer").absolute(0.0, 0.0).w_full().h_full().child(backdrop).child(card)
 }
 
@@ -1090,7 +1093,7 @@ fn file_group(s: &State, k: &Kit, t: &Tokens, i: usize, change: &Change, largest
     let sel = if current && symbols::selected(at, i, symbols).is_none() { Sel::Strong } else { Sel::None };
     col()
         .w_full()
-        .child(file_row(s, k, t, i, change, sel, current, !symbols.is_empty(), largest))
+        .child(col().key("file-head").w_full().child(file_row(s, k, t, i, change, sel, current, !symbols.is_empty(), largest)))
         .children(symbols::rows(k, t, i, change, symbols, at))
 }
 
@@ -1758,7 +1761,7 @@ mod tests {
     const FRAME: f64 = 1.0 / 60.0;
 
     fn patch(old: &str, new: &str) -> String {
-        format!("@@ -1,3 +1,3 @@\n pub fn run() {{\n-    {old}\n+    {new}\n }}\n")
+        format!("--- a/f.rs\n+++ b/f.rs\n@@ -1,3 +1,3 @@\n pub fn run() {{\n-    {old}\n+    {new}\n }}\n")
     }
 
     /// The demo with `files` changed files (one changed function each) and `steps` finished steps.
@@ -1916,5 +1919,133 @@ mod tests {
         rt.key(press(rune::Key::Enter));
         settle(&mut rt);
         assert!(rt.state.current_line().is_some_and(|(file, _)| file > 60), "pressed {:?}", rt.state.current_line());
+    }
+
+    fn press(rt: &mut rune::Runtime<State>, key: rune::Key) {
+        rt.key(rune::KeyEvent { key, mods: rune::Mods::default() });
+        settle(rt);
+    }
+
+    fn type_key(rt: &mut rune::Runtime<State>, key: &str) {
+        press(rt, rune::Key::Text(key.into()));
+    }
+
+    /// The whole file row is inside the Changes pane.
+    fn listed(rt: &rune::Runtime<State>, i: usize) -> bool {
+        let rect = |key: &str| rt.presented(key).map(|p| p.0);
+        rect(&file_key(i)).zip(rect("files")).is_some_and(|([_, y, _, h], [_, top, _, height])| {
+            y >= top && y + h <= top + height + 0.5
+        })
+    }
+
+    #[test]
+    fn moving_between_files_keeps_the_current_row_in_view() {
+        for outline in [false, true] {
+            let mut rt = long_lists(100, 1, outline);
+            rt.on_key = Some(|s, ev, tx| s.on_key(ev, tx));
+            for i in 1..40 {
+                type_key(&mut rt, "j");
+                assert!(rt.state.current_file() == i && listed(&rt, i), "outline {outline}: j to {i}");
+            }
+            for i in (30..39).rev() {
+                type_key(&mut rt, "k");
+                assert!(listed(&rt, i), "outline {outline}: k to {i}");
+            }
+            // Past the built rows, as when `v` skips a long run of viewed files.
+            rt.update(|s, tx| s.go_to_file(90, tx));
+            settle(&mut rt);
+            assert!(listed(&rt, 90), "outline {outline}: an unbuilt row");
+            type_key(&mut rt, "v");
+            assert!(rt.state.current_file() == 91 && listed(&rt, 91), "outline {outline}: v");
+        }
+    }
+
+    #[test]
+    fn an_open_session_menu_takes_the_review_keys() {
+        for (picker, opener, second) in [
+            (Picker::Project, "project-picker-button", "ses_demo4"),
+            (Picker::Session, "session-picker-button", "ses_demo2"),
+        ] {
+            let mut rt = long_lists(3, 1, false);
+            rt.on_key = Some(|s, ev, tx| s.on_key(ev, tx));
+            click(&mut rt, opener);
+            assert_eq!(rt.state.picker, Some(picker));
+            let (source, session) = (rt.state.source, rt.state.session.clone());
+            for key in ["v", "j", "a", "m", "b"] {
+                type_key(&mut rt, key);
+            }
+            // The menu opens on its first row; Down, Down, Up ends on the second.
+            for key in [rune::Key::Down, rune::Key::Down, rune::Key::Up] {
+                press(&mut rt, key);
+            }
+            assert_eq!((rt.state.source, rt.state.current_file(), rt.state.viewed_count()), (source, 0, 0));
+            assert_eq!((rt.state.picker, rt.state.sidebar_hidden), (Some(picker), false));
+            assert_eq!(rt.state.session, session);
+            press(&mut rt, rune::Key::Enter);
+            assert_eq!(rt.state.picker, None, "{picker:?}: Enter picks");
+            assert_eq!(rt.state.session.as_deref(), Some(second));
+        }
+    }
+
+    #[test]
+    fn tab_stays_in_an_open_session_menu() {
+        let shift_tab = |rt: &mut rune::Runtime<State>, shift: bool| {
+            rt.key(rune::KeyEvent { key: rune::Key::Tab, mods: rune::Mods { shift, ..rune::Mods::default() } });
+            settle(rt);
+        };
+        for opener in ["project-picker-button", "session-picker-button"] {
+            for shift in [false, true] {
+                for presses in 1..8 {
+                    let mut rt = long_lists(3, 1, false);
+                    rt.on_key = Some(|s, ev, tx| s.on_key(ev, tx));
+                    click(&mut rt, opener);
+                    let source = rt.state.source;
+                    for _ in 0..presses {
+                        shift_tab(&mut rt, shift);
+                    }
+                    press(&mut rt, rune::Key::Enter);
+                    // Enter picked a row of the menu, so it closed; nothing behind it was pressed.
+                    assert_eq!(rt.state.picker, None, "{opener}, shift {shift}, {presses} tabs");
+                    // Another session opens on its uncommitted changes; a turn step would be neither.
+                    assert!(!rt.state.sidebar_hidden);
+                    assert!(rt.state.source == source || rt.state.source == Source::Working);
+                }
+            }
+        }
+        let mut rt = long_lists(3, 1, false);
+        rt.on_key = Some(|s, ev, tx| s.on_key(ev, tx));
+        click(&mut rt, "session-picker-button");
+        press(&mut rt, rune::Key::Escape);
+        assert_eq!(rt.state.picker, None);
+    }
+
+    #[test]
+    fn hunk_steps_and_a_reopened_list_keep_the_current_row_in_view() {
+        let mut rt = long_lists(100, 1, false);
+        rt.on_key = Some(|s, ev, tx| s.on_key(ev, tx));
+        for (key, end) in [("n", 39), ("p", 10)] {
+            for _ in 0..100 {
+                if rt.state.current_file() == end {
+                    break;
+                }
+                type_key(&mut rt, key);
+                let at = rt.state.current_file();
+                assert!(listed(&rt, at), "{key}: at {at}");
+            }
+            assert_eq!(rt.state.current_file(), end, "{key}");
+        }
+        for reopen in ["b", "m"] {
+            type_key(&mut rt, "b");
+            for _ in 0..30 {
+                type_key(&mut rt, "j");
+            }
+            if reopen == "m" {
+                // Opening the Map and closing it brings the list back too.
+                type_key(&mut rt, "m");
+            }
+            type_key(&mut rt, reopen);
+            let at = rt.state.current_file();
+            assert!(!rt.state.sidebar_hidden && listed(&rt, at), "reopened with {reopen} at {at}");
+        }
     }
 }
