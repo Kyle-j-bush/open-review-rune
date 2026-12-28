@@ -282,7 +282,7 @@ mod tests {
     use super::*;
 
     fn sym(name: &str, delta: Delta, public: bool, line: u32, old_side: bool) -> SymbolChange {
-        SymbolChange { name: name.into(), kind: Kind::Function, delta, public, old: None, new: None, line, old_side }
+        SymbolChange { name: name.into(), of: String::new(), kind: Kind::Function, delta, public, old: None, new: None, line, old_side }
     }
 
     #[test]

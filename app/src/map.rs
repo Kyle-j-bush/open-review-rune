@@ -252,7 +252,9 @@ fn merge(first: &SymbolChange, last: &SymbolChange) -> Option<SymbolChange> {
         _ if first.old.is_some() && last.new.is_some() && first.old != last.new => Delta::Signature,
         _ => Delta::Body,
     };
-    Some(SymbolChange { delta, old: first.old.clone(), public: first.public || last.public, ..last.clone() })
+    // Keep the label that says which one it is, if either needed it.
+    let name = if first.name.len() > last.name.len() { &first.name } else { &last.name }.clone();
+    Some(SymbolChange { name, delta, old: first.old.clone(), public: first.public || last.public, ..last.clone() })
 }
 
 /// A file as it was before its first patch and after its last.
@@ -290,6 +292,11 @@ pub fn last_line(change: &Change, line: u32, old_side: bool) -> Option<u32> {
     let symbol = symbols(&side, lang).into_iter().find(|s| s.line == line)?;
     let above = side.text.get(..symbol.text.end)?.trim_end().bytes().filter(|b| *b == b'\n').count();
     Some(line.max(u32::try_from(above).ok()? + 1))
+}
+
+/// A name without what tells its repeats apart: `E::from` for `E::from (2)`.
+fn bare(name: &str) -> &str {
+    name.split_once(" (").map_or(name, |(name, _)| name)
 }
 
 /// What linking needs to know about an item.
@@ -336,20 +343,20 @@ fn uses_of(x: &Symbol, side: &Side, lang: Lang) -> Uses {
 /// `item` as its whole file shows it.
 fn node(s: &Source, item: &Item, last: usize) -> Option<Node> {
     let c = &item.change;
-    let wanted = c.name.replace('.', "::");
-    let named = |list: &[Symbol]| {
-        list.iter().position(|x| x.name == wanted).or_else(|| {
-            // Go methods: the outline leaves the receiver out.
-            let mut ends = list.iter().enumerate().filter(|(_, x)| s.lang == Lang::Go && x.name.rsplit("::").next() == Some(&wanted));
-            ends.next().filter(|_| ends.next().is_none()).map(|(i, _)| i)
-        })
-    };
+    let full = c.name.replace('.', "::");
+    // Without what tells namesakes apart, which the outline and this scan may do differently.
+    let wanted = bare(&full).to_owned();
+    let named = |list: &[Symbol]| list.iter().position(|x| x.name == full).or_else(|| list.iter().position(|x| x.name == wanted));
     // By line where the lines agree, else by name.
     let now = if c.old_side { None } else {
         s.now.iter().position(|x| item.patch == last && x.line == c.line).or_else(|| named(&s.now))
     }.map(|i| &s.now[i]);
     let was = if c.delta == Delta::Added { None } else {
-        now.and_then(|n| s.was.iter().position(|x| x.name == n.name)).or_else(|| named(&s.was))
+        now.and_then(|n| {
+            // A namesake added above shifts the numbers, so the same header counts first.
+            s.was.iter().position(|x| bare(&x.name) == bare(&n.name) && x.sig == n.sig)
+                .or_else(|| s.was.iter().position(|x| x.name == n.name))
+        }).or_else(|| named(&s.was))
     }.map(|i| &s.was[i]);
     let known = now.or(was)?;
     let open = |x: Option<&Symbol>| x.map(|x| x.sig.starts_with("pub"));
@@ -411,16 +418,17 @@ fn nodes_from_parts<'a>(patches: impl Iterator<Item = &'a Change>, items: &[Item
     let lang = lang?;
     Some(items.iter().map(|item| {
         let c = &item.change;
-        let used = uses.get(&c.name);
+        let key = crate::symbols::code_key(bare(&c.name), &c.of);
+        let used = uses.get(&key);
         let names = |i: usize| used.into_iter().flatten().filter(|(_, x)| x[i]).map(|(r, _)| (r.clone(), 0)).collect();
         let open = |there: bool, sig: &Option<String>| there.then(|| sig.as_ref().map_or(c.public, |s| s.starts_with("pub")));
         Some(Node {
             lang,
-            name: c.name.replace('.', "::"),
+            name: bare(&c.name).replace('.', "::"),
             scanned: String::new(),
             open: [open(c.delta != Delta::Added, &c.old), open(c.delta != Delta::Removed, &c.new)],
             uses: [names(0), names(1)],
-            test: tests.contains(&c.name),
+            test: tests.contains(&key),
             doc: None,
         })
     }).collect())
@@ -454,21 +462,49 @@ pub fn build_in(changes: &[Change], symbols: &[Vec<SymbolChange>], root: Option<
         let sum = |f: fn(&Change) -> u32| at.iter().map(|&i| f(&changes[i])).fold(0, u32::saturating_add);
         let (additions, deletions) = (sum(|c| c.additions), sum(|c| c.deletions));
         files.push(FileChange { patch: last, path: path.to_owned(), status, additions, deletions, card: None, partial: at.iter().any(|&i| changes[i].truncated) });
-        let mut names: Vec<&str> = Vec::new();
-        let mut seen: HashMap<&str, (&SymbolChange, Item)> = HashMap::new();
+        // Name, trait, and for an overload its signature.
+        let mut names: Vec<(&str, &str, &str)> = Vec::new();
+        let mut seen: HashMap<(&str, &str, &str), (&SymbolChange, Item)> = HashMap::new();
         for (patch, c) in at.iter().flat_map(|&i| symbols.get(i).into_iter().flatten().map(move |c| (i, c))) {
             if c.kind == Kind::Module && matches!(c.name.as_str(), "tests" | "test") {
                 continue; // Its functions are counted as tests.
             }
             let item = Item { patch, change: c.clone(), doc: None, unclear: false };
-            seen.entry(&c.name).and_modify(|x| x.1 = item.clone()).or_insert_with(|| { names.push(&c.name); (c, item) });
+            let mut key = (c.plain_name(), c.of.as_str(), "");
+            // Removing a signature other than the one just added is another overload going, not
+            // the addition taken back.
+            if c.delta == Delta::Removed
+                && let Some(old) = c.old.as_deref()
+                && seen.get(&key).is_some_and(|(first, last)| first.delta == Delta::Added && last.change.new.as_deref().is_some_and(|new| new != old))
+            {
+                key.2 = old;
+            }
+            seen.entry(key).and_modify(|x| x.1 = item.clone()).or_insert_with(|| { names.push(key); (c, item) });
         }
         let mut items: Vec<Item> = names.into_iter().filter_map(|n| {
-            let (first, item) = seen.remove(n)?;
+            let (first, item) = seen.remove(&n)?;
             // One patch says it best: its delta sees more than the two signatures do.
             let change = if at.len() == 1 { item.change } else { merge(first, &item.change)? };
             Some(Item { patch: item.patch, change, doc: None, unclear: false })
         }).collect();
+        // Patches that each showed only their own trait's method gave both the plain name.
+        let mut shown: HashMap<String, usize> = HashMap::new();
+        for item in &items {
+            *shown.entry(item.change.plain_name().to_owned()).or_default() += 1;
+        }
+        let mut taken: HashSet<String> = HashSet::new();
+        for c in items.iter_mut().map(|item| &mut item.change) {
+            if shown[c.plain_name()] > 1 && !c.of.is_empty() && c.plain_name() == c.name {
+                c.name = crate::symbols::code_key(&c.name, &c.of);
+            }
+            // Every row has its own name.
+            let plain = c.name.clone();
+            let mut n = 1;
+            while !taken.insert(c.name.clone()) {
+                n += 1;
+                c.name = format!("{plain} ({n})");
+            }
+        }
         let whole = source(&changes[first], &changes[last]);
         let mut found: Vec<Option<Node>> = match &whole {
             Some(s) => items.iter().map(|item| node(s, item, last)).collect(),
@@ -1184,7 +1220,9 @@ fn scan(s: &Side, lang: Lang, range: Range<usize>, owner: &str, test: bool, star
             (true, _) => close(code, end),
             _ => end,
         };
-        let is_test = test || marked_test || (lang == Lang::Python && base.starts_with("test_")) || (lang == Lang::Go && base.starts_with("Test"));
+        // Go's tests take a `*testing.T`; `TestConnection()` is an ordinary function.
+        let go_test = || base.starts_with("Test") && s.text.get(start..end).is_some_and(|sig| sig.contains("testing."));
+        let is_test = test || marked_test || (lang == Lang::Python && base.starts_with("test_")) || (lang == Lang::Go && go_test());
         if container && body {
             let inner = if owner.is_empty() || (lang == Lang::Rust && w == "impl") { base } else { format!("{owner}::{base}") };
             let from = end + 1;
@@ -1363,6 +1401,34 @@ mod tests {
     }
 
     #[test]
+    fn a_repeated_name_links_from_the_declaration_that_changed() {
+        let was = " impl From<X> for E {\n     fn from(v: X) -> E { E }\n }\n";
+        let map = mapped(&[change("a.rs", &format!("@@ -1,3 +1,7 @@\n+fn wrap() {{}}\n+impl From<Y> for E {{\n+    fn from(v: Y) -> E {{ wrap() }}\n+}}\n{was}"))]);
+        assert_eq!(uses(&map), [("E::from (From<Y>)", "wrap", Link::Added)]);
+    }
+
+    #[test]
+    fn patches_that_each_show_one_trait_keep_both_methods() {
+        let added = change("a.rs", "@@ -20,0 +21,3 @@\n+impl From<Y> for E {\n+    fn from(v: Y) -> E { E }\n+}\n");
+        let removed = change("a.rs", "@@ -1,3 +0,0 @@\n-impl From<X> for E {\n-    fn from(v: X) -> E { E }\n-}\n");
+        let map = mapped(&[added, removed]);
+        // `E` is the outline's row for the `impl` lines themselves.
+        let got: Vec<_> = map.cards[0].items.iter().filter(|i| i.change.name != "E").map(|i| (i.change.name.as_str(), i.change.delta)).collect();
+        assert_eq!(got, [("E::from (From<Y>)", Delta::Added), ("E::from (From<X>)", Delta::Removed)]);
+    }
+
+    #[test]
+    fn removing_one_overload_does_not_take_back_another() {
+        let added = change("a.ts", "@@ -20,0 +21 @@\n+export function parse(x: boolean): void;\n");
+        let removed = change("a.ts", "@@ -1 +0,0 @@\n-export function parse(x: string): void;\n");
+        let map = mapped(&[added.clone(), removed]);
+        let got: Vec<_> = map.cards[0].items.iter().map(|i| (i.change.name.as_str(), i.change.delta)).collect();
+        assert_eq!(got, [("parse", Delta::Added), ("parse (2)", Delta::Removed)]);
+        let undone = change("a.ts", "@@ -21 +20,0 @@\n-export function parse(x: boolean): void;\n");
+        assert!(mapped(&[added, undone]).cards.is_empty());
+    }
+
+    #[test]
     fn links_say_which_uses_are_new_dropped_or_kept() {
         let map = mapped(&[
             change("a.rs", "--- a/a.rs\n+++ b/a.rs\n@@ -1,9 +1,10 @@\n pub struct Wait {\n     base: u32,\n+    jitter: f32,\n }\n impl Wait {\n-    pub fn pause(&self) -> u32 { self.base }\n+    pub fn pause(&self, roll: f32) -> u32 { self.base }\n     // fn ghost() {}\n     pub fn same(&self) -> &str { \"fn fake() {\" }\n }\n-pub fn gone() {}\n"),
@@ -1382,7 +1448,7 @@ mod tests {
             change("a.py", "@@ -1,5 +1,5 @@\n class A:\n     def one(self):\n-        return 1\n+        return helper()\n def helper():\n-    return 2\n+    return 3\n"),
             change("a.go", "@@ -1,6 +1,6 @@\n func (c *Conn) Dial(url string) error {\n-\treturn nil\n+\treturn open(url)\n }\n func open(url string) error {\n-\treturn nil\n+\treturn errBad\n }\n"),
         ]);
-        assert_eq!(uses(&map), [("Client.send", "wait", Link::Added), ("A.one", "helper", Link::Added), ("Dial", "open", Link::Added)]);
+        assert_eq!(uses(&map), [("Client.send", "wait", Link::Added), ("A.one", "helper", Link::Added), ("Conn.Dial", "open", Link::Added)]);
     }
 
     #[test]
