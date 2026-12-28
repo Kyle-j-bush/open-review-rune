@@ -29,10 +29,18 @@ runs:
         toolchain=$(rustup show active-toolchain | cut -d ' ' -f 1)
         echo "RUSTUP_TOOLCHAIN=$toolchain" >> "$GITHUB_ENV"
 
+    # aws-lc-sys records its sources by Windows 8.3 short names. Those change when the cache restores
+    # folders in another order, so Cargo rebuilt it on every run. Long names stay the same.
+    - name: Turn off short file names (Windows)
+      if: runner.os == 'Windows'
+      shell: pwsh
+      run: fsutil 8dot3name set 1
+
     # Only main saves caches. Pull requests and tags restore main's, so they don't evict it
     # from the 10 GB Actions cache with copies nobody else can read.
     - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       with:
         workspaces: ${{ inputs.workspace }}
-        key: ${{ inputs.key }}
+        # The Windows suffix starts a cache that was built with long names.
+        key: ${{ inputs.key }}${{ runner.os == 'Windows' && '-long-names' || '' }}
         save-if: ${{ github.ref == 'refs/heads/main' }}
