@@ -1,6 +1,6 @@
 //! What the app knows and how it reacts: connection, loads, live updates, selection and keys.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
@@ -1587,27 +1587,37 @@ impl State {
         let (mut changes, mut marks, mut symbols) = (own.changes.clone(), own.marks.clone(), own.symbols.clone());
         let mut undone = Vec::new();
         let mut extra = Vec::new();
+        // The row of each file that its next saved edit goes on from.
+        let mut rows: HashMap<&str, usize> = own.changes.iter().enumerate().map(|(i, c)| (c.file.as_str(), i)).collect();
         for &(i, late) in &saved.extra {
             let c = &saved.changes[i];
-            let Some(at) = own.changes.iter().position(|o| o.file == c.file) else {
-                files.push(saved.files[i].clone());
-                changes.push(c.clone());
-                marks.push(saved.marks[i].clone());
-                symbols.push(saved.symbols[i].clone());
-                extra.push((changes.len() - 1, late));
-                continue;
-            };
-            match work::net([(&own.changes[at], false), (c, false)]).as_slice() {
-                [] => undone.push(at), // Put back later on.
-                [(joined, _)] => {
-                    let mut one = prepare(scope, vec![joined.clone()]);
-                    if let (Some(file), Some(mark), Some(found)) = (one.files.pop(), one.marks.pop(), one.symbols.pop()) {
-                        (files[at], changes[at], marks[at], symbols[at]) = (file, joined.clone(), mark, found);
+            if let Some(&at) = rows.get(c.file.as_str()) {
+                match work::net([(&changes[at], false), (c, false)]).as_slice() {
+                    [] => {
+                        // Put back later on.
+                        undone.push(at);
+                        rows.remove(c.file.as_str());
+                        continue;
                     }
+                    [(joined, _)] => {
+                        let mut one = prepare(scope, vec![joined.clone()]);
+                        if let (Some(file), Some(mark), Some(found)) = (one.files.pop(), one.marks.pop(), one.symbols.pop()) {
+                            (files[at], changes[at], marks[at], symbols[at]) = (file, joined.clone(), mark, found);
+                        }
+                        continue;
+                    }
+                    // Changed in between by something else, or too big: it gets a row of its own.
+                    _ => {}
                 }
-                _ => {} // Too big to join: OpenCode's own diff stays.
             }
+            rows.insert(&c.file, changes.len());
+            extra.push((changes.len(), late));
+            files.push(saved.files[i].clone());
+            changes.push(c.clone());
+            marks.push(saved.marks[i].clone());
+            symbols.push(saved.symbols[i].clone());
         }
+        extra.retain(|(at, _)| !undone.contains(at));
         undone.sort_unstable();
         for at in undone.into_iter().rev() {
             files.remove(at);
@@ -1625,8 +1635,8 @@ impl State {
             Some(merged) if matches!(self.source, Source::Turns(..)) => merged,
             _ => &self.snapshot,
         };
-        // Those the snapshot lacks come after its own.
-        self.extra = loaded.extra.len();
+        // Those the snapshot lacks come after its own. Saved edits alone are all one kind.
+        self.extra = if self.using_history() { 0 } else { loaded.extra.len() };
         let range = self.edit_pick.and_then(|i| {
             let steps = &self.activity.as_ref()?.steps;
             let len = steps.get(i)?.patches.len();
@@ -2809,6 +2819,39 @@ mod tests {
         let (_, _, saved) = prepare_history("ses_1", base.to_str().unwrap(), activity, Some(&store));
         assert_eq!(saved.extra, [(0, false)]);
         std::fs::remove_dir_all(base)
+    }
+
+    #[test]
+    fn saved_edits_alone_are_counted_once() {
+        let mut s = with_session();
+        s.apply_turns("ses_1", Ok(turns(1)));
+        let key = s.diff_key().unwrap();
+        s.show_activity(Activity { saved: vec![(change("a.rs"), true)], ..Activity::default() });
+        s.show_changes(key, vec![]);
+        assert!(s.using_history());
+        assert_eq!((s.changes.len(), s.extra), (1, 0));
+    }
+
+    #[test]
+    fn merging_keeps_every_saved_edit_that_doesnt_join() {
+        let whole = |file: &str, before: &str, after: &str| work::change(file, Some(before), Some(after)).unwrap();
+        let (own, other) = (whole("a.rs", "a\n", "b\n"), whole("b.rs", "a\n", "b\n"));
+        let back = whole("a.rs", "b\n", "a\n");
+        let apart = whole("b.rs", "x\n", "y\n");
+        let mut s = with_session();
+        s.apply_turns("ses_1", Ok(turns(1)));
+        let key = s.diff_key().unwrap();
+        // Something else changed each file in between, so neither pair of saved rows follows on.
+        let saved = [&back, &back, &apart].map(|c| (c.clone(), true));
+        s.show_activity(Activity { saved: saved.to_vec(), ..Activity::default() });
+        s.show_changes(key.clone(), vec![own, other.clone()]);
+        assert_eq!(s.changes, [other.clone(), back, apart.clone()], "put back, then put back again");
+        assert_eq!((s.extra, s.diff.files().len()), (2, 3));
+        // A row of its own can be joined and undone like any other.
+        let saved = [apart, whole("b.rs", "y\n", "x\n")].map(|c| (c, true));
+        s.show_activity(Activity { saved: saved.to_vec(), ..Activity::default() });
+        s.show_changes(key, vec![other.clone()]);
+        assert_eq!((s.changes.clone(), s.extra), (vec![other], 0));
     }
 
     #[test]
