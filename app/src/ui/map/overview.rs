@@ -135,7 +135,8 @@ fn tile_key(file: usize) -> String {
 fn tile(s: &State, k: &Kit, t: &Tokens, map: &Map, i: usize, [w, h]: [f32; 2], on: bool) -> El {
     let f = &map.files[i];
     let card = f.card.and_then(|c| map.cards.get(c));
-    let (gone, viewed) = (f.status == Status::Deleted, s.is_viewed(f.patch));
+    let patch = if s.map.stale { s.file_by_path(&f.path) } else { Some(f.patch) };
+    let (gone, viewed) = (f.status == Status::Deleted, patch.is_some_and(|i| s.is_viewed(i)));
     let (word, fill) = match f.status {
         Status::Added => ("Added", t.added_bg),
         Status::Deleted => ("Deleted", t.deleted_bg),
