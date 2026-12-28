@@ -80,26 +80,36 @@ fn parse_projects(body: &str) -> HashMap<String, String> {
 }
 
 /// `projects` maps project IDs to their folders; a session in an unknown one stands on its own.
-pub fn parse_sessions(body: &str, projects: &HashMap<String, String>) -> Result<Vec<Session>, String> {
-    let doc = rune_json::parse(body).map_err(|e| format!("Bad session list: {e}"))?;
-    let mut out = Vec::new();
-    for s in data_array(doc.root())? {
-        let is_child = s.get("parentID").is_some_and(|p| !p.is_null());
-        let (Some(id), Some(directory)) = (str_at(s, "/id"), str_at(s, "/location/directory")) else { continue };
-        if is_child {
-            continue;
-        }
-        out.push(Session {
-            id: id.to_owned(),
-            title: str_at(s, "/title").filter(|t| !t.trim().is_empty()).unwrap_or("Untitled").to_owned(),
-            directory: directory.to_owned(),
-            root: str_at(s, "/projectID").and_then(|id| projects.get(id)).map_or(directory, String::as_str).to_owned(),
-            workspace: str_at(s, "/location/workspaceID").map(str::to_owned),
-            updated: num_at(s, "/time/updated").or_else(|| num_at(s, "/time/created")).unwrap_or(0.0),
-            busy: is_busy(s),
-        });
+fn parse_session(s: Node<'_>, projects: &HashMap<String, String>) -> Option<Session> {
+    if s.get("parentID").is_some_and(|p| !p.is_null()) {
+        return None;
     }
-    Ok(out)
+    let (id, directory) = (str_at(s, "/id")?, str_at(s, "/location/directory")?);
+    Some(Session {
+        id: id.to_owned(),
+        title: str_at(s, "/title").filter(|t| !t.trim().is_empty()).unwrap_or("Untitled").to_owned(),
+        directory: directory.to_owned(),
+        root: str_at(s, "/projectID").and_then(|id| projects.get(id)).map_or(directory, String::as_str).to_owned(),
+        workspace: str_at(s, "/location/workspaceID").map(str::to_owned),
+        updated: num_at(s, "/time/updated").or_else(|| num_at(s, "/time/created")).unwrap_or(0.0),
+        busy: is_busy(s),
+    })
+}
+
+/// One page of the session list.
+struct Page {
+    sessions: Vec<Session>,
+    next: Option<String>,
+    /// The server sent no rows at all, not merely none that were kept.
+    empty: bool,
+}
+
+fn parse_sessions(body: &str, projects: &HashMap<String, String>) -> Result<Page, String> {
+    let doc = rune_json::parse(body).map_err(|e| format!("Bad session list: {e}"))?;
+    let root = doc.root();
+    let mut empty = true;
+    let sessions = data_array(root)?.inspect(|_| empty = false).filter_map(|s| parse_session(s, projects)).collect();
+    Ok(Page { sessions, next: str_at(root, "/cursor/next").map(str::to_owned), empty })
 }
 
 /// Returns this page's turns and the next page's cursor.
@@ -150,12 +160,69 @@ pub fn parse_changes(body: &str) -> Result<Vec<Change>, String> {
     Ok(out)
 }
 
-/// The newest top-level sessions, newest first.
-pub fn load_sessions(ep: &Endpoint) -> Result<Vec<Session>, String> {
-    // Without `parentID=null`, subagents fill the limit and push chats off the end.
-    let sessions = ep.get("/api/session?limit=200&order=desc&parentID=null")?;
+/// A session list, as far as it could be loaded.
+#[derive(Debug)]
+pub struct Listed {
+    pub sessions: Vec<Session>,
+    /// Why the list may be missing sessions.
+    pub error: Option<String>,
+    /// The kept session, when the server says it no longer exists.
+    pub gone: Option<String>,
+}
+
+/// A backstop against a server that hands out new cursors forever: 200,000 sessions.
+const MAX_PAGES: usize = 1000;
+
+/// Every top-level session, newest first. `keep` (the one on screen) is asked for by ID when the
+/// pages miss it, so only a session the server no longer has drops out. Fails only when nothing
+/// could be listed; a later failure keeps what loaded and says why in [`Listed::error`].
+pub fn load_sessions(ep: &Endpoint, keep: Option<&str>) -> Result<Listed, String> {
     let projects = ep.get("/api/project").map(|body| parse_projects(&body)).unwrap_or_default();
-    parse_sessions(&sessions, &projects)
+    let base = "/api/session?limit=200";
+    let (mut sessions, mut error, mut gone) = (Vec::new(), None, None);
+    let mut cursors = std::collections::HashSet::new();
+    // Without `parentID=null`, subagents fill the pages. The cursor keeps both filters.
+    let mut path = format!("{base}&order=desc&parentID=null");
+    loop {
+        let page = match ep.get(&path).and_then(|body| parse_sessions(&body, &projects)) {
+            Ok(page) => page,
+            Err(e) if cursors.is_empty() => return Err(e),
+            Err(e) => {
+                error = Some(e);
+                break;
+            }
+        };
+        sessions.extend(page.sessions);
+        let Some(cursor) = page.next else { break };
+        let next = format!("{base}&cursor={}", encode(&cursor));
+        // An empty page pointing at itself is the end.
+        if page.empty && next == path {
+            break;
+        }
+        path = next;
+        if !cursors.insert(cursor) || cursors.len() >= MAX_PAGES {
+            error = Some("OpenCode's session list never ended".to_owned());
+            break;
+        }
+    }
+    // Activity between two requests can list a session on both pages.
+    let mut seen = std::collections::HashSet::new();
+    sessions.retain(|s: &Session| seen.insert(s.id.clone()));
+    if let Some(id) = keep.filter(|id| !seen.contains(*id)) {
+        match ep.get(&format!("/api/session/{}", encode(id))).and_then(|body| parse_one(&body, id, &projects)) {
+            Ok(session) => sessions.push(session),
+            Err(e) if e == crate::client::NOT_FOUND => gone = Some(id.to_owned()),
+            Err(e) => error = Some(e),
+        }
+    }
+    Ok(Listed { sessions, error, gone })
+}
+
+/// The reply to asking for session `id`; anything but that session is an error.
+fn parse_one(body: &str, id: &str, projects: &HashMap<String, String>) -> Result<Session, String> {
+    let doc = rune_json::parse(body).map_err(|e| format!("Bad session: {e}"))?;
+    doc.root().get("data").and_then(|s| parse_session(s, projects)).filter(|s| s.id == id)
+        .ok_or_else(|| "OpenCode sent an unexpected reply".to_owned())
 }
 
 /// Every turn of `session`, oldest first, in the server's order.
@@ -208,7 +275,7 @@ mod tests {
             {"id":"ses_c","title":"  ","location":{"directory":"/s"},"time":{"created":3}},
             {"id":"ses_d","title":"Done","location":{"directory":"/s"},"time":{"created":3,"busy":6,"idle":9}}
         ]}"#;
-        let s = parse_sessions(body, &HashMap::new()).unwrap();
+        let s = parse_sessions(body, &HashMap::new()).unwrap().sessions;
         assert_eq!(s.len(), 3);
         assert!(!s[2].busy, "went idle after it went busy");
         assert!(s[0].busy && s[0].updated == 5.0);
@@ -223,9 +290,102 @@ mod tests {
             {"id":"ses_b","projectID":"p","location":{"directory":"/elsewhere/feature"}},
             {"id":"ses_c","projectID":"global","location":{"directory":"/notes"}},
             {"id":"ses_d","projectID":"new","location":{"directory":"/new"}}
-        ]}"#, &projects).unwrap();
+        ]}"#, &projects).unwrap().sessions;
         assert_eq!(s.iter().map(|s| s.root.as_str()).collect::<Vec<_>>(), ["/r", "/r", "/notes", "/new"]);
         assert_eq!(s[1].directory, "/elsewhere/feature");
+    }
+
+    /// A server that answers each request in turn with `replies`, returning the paths it was asked.
+    fn serve(replies: Vec<(u16, String)>) -> (Endpoint, std::thread::JoinHandle<Vec<String>>) {
+        use std::io::{BufRead, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        // A request that never comes fails the test instead of hanging it.
+        listener.set_nonblocking(true).unwrap();
+        let ep = Endpoint::local(format!("http://{}", listener.local_addr().unwrap()));
+        let server = std::thread::spawn(move || {
+            replies.into_iter().map(|(status, body)| {
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+                let mut stream = loop {
+                    match listener.accept() {
+                        Ok((stream, _)) => break stream,
+                        Err(e) => assert!(std::time::Instant::now() < deadline, "no request came: {e}"),
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                };
+                stream.set_nonblocking(false).unwrap();
+                let mut lines = std::io::BufReader::new(stream.try_clone().unwrap()).lines().map(Result::unwrap);
+                let request = lines.next().unwrap();
+                lines.find(String::is_empty);
+                write!(stream, "HTTP/1.1 {status} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+                request.split(' ').nth(1).unwrap().to_owned()
+            }).collect()
+        });
+        (ep, server)
+    }
+
+    fn listed(id: &str) -> String {
+        format!(r#"{{"id":"{id}","location":{{"directory":"/r"}}}}"#)
+    }
+
+    fn page(ids: &[&str], next: &str) -> (u16, String) {
+        let data: Vec<_> = ids.iter().map(|id| listed(id)).collect();
+        (200, format!(r#"{{"data":[{}],"cursor":{{{next}}}}}"#, data.join(",")))
+    }
+
+    fn ids(listed: &Listed) -> Vec<&str> {
+        listed.sessions.iter().map(|s| s.id.as_str()).collect()
+    }
+
+    fn one(id: &str) -> (u16, String) {
+        (200, format!(r#"{{"data":{}}}"#, listed(id)))
+    }
+
+    #[test]
+    fn sessions_are_paged_and_the_kept_one_is_asked_for() {
+        let child = r#"{"data":[{"id":"ses_child","parentID":"ses_1"}],"cursor":{"next":"c3"}}"#;
+        let (ep, server) = serve(vec![
+            (200, "[]".into()),
+            page(&["ses_1", "ses_2"], r#""next":"c 2""#),
+            (200, child.into()),
+            page(&[], r#""next":"c4""#),
+            page(&["ses_2", "ses_3"], r#""next":"c5""#),
+            page(&[], r#""next":"c5""#),
+            one("ses_old"),
+        ]);
+        let list = load_sessions(&ep, Some("ses_old")).unwrap();
+        assert_eq!(ids(&list), ["ses_1", "ses_2", "ses_3", "ses_old"]);
+        assert_eq!((list.error, list.gone), (None, None));
+        let asked = server.join().unwrap();
+        let cursors: Vec<_> = asked[2..6].iter().map(|path| path.rsplit('=').next().unwrap()).collect();
+        assert_eq!(cursors, ["c%202", "c3", "c4", "c5"]);
+        assert_eq!(asked[6], "/api/session/ses_old");
+    }
+
+    #[test]
+    fn a_list_that_stops_early_says_so_and_keeps_what_loaded() {
+        for last in [(500, "{}".to_owned()), page(&["ses_2"], r#""next":"c2""#)] {
+            let (ep, server) = serve(vec![(200, "[]".into()), page(&["ses_1"], r#""next":"c2""#), last]);
+            let list = load_sessions(&ep, None).unwrap();
+            assert!(ids(&list)[0] == "ses_1" && list.error.is_some(), "{list:?}");
+            server.join().unwrap();
+        }
+        let (ep, server) = serve(vec![(200, "[]".into()), (500, "{}".into())]);
+        assert!(load_sessions(&ep, None).is_err(), "nothing listed at all");
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn only_a_session_the_server_lost_is_gone() {
+        let lookups = [(404, "{}".to_owned()), (500, "{}".into()), (200, r#"{"data":null}"#.into()),
+            (200, r#"{"data":{"id":"ses_old"}}"#.into()), one("ses_other")];
+        for (i, reply) in lookups.into_iter().enumerate() {
+            let (ep, server) = serve(vec![(200, "[]".into()), page(&["ses_1"], ""), reply]);
+            let list = load_sessions(&ep, Some("ses_old")).unwrap();
+            assert_eq!(ids(&list), ["ses_1"]);
+            assert_eq!(list.gone.as_deref(), (i == 0).then_some("ses_old"));
+            assert_eq!(list.error.is_none(), i == 0, "not knowing is reported: {list:?}");
+            assert_eq!(server.join().unwrap()[2], "/api/session/ses_old");
+        }
     }
 
     #[test]

@@ -15,6 +15,7 @@ const MAX_BODY: usize = 64 << 20;
 /// Largest live event accepted; bigger ones are skipped, not buffered.
 const MAX_EVENT: usize = 1 << 20;
 pub const LOCATION_CHANGE: &str = "Turn range spans a location change";
+pub const NOT_FOUND: &str = "OpenCode answered 404";
 
 /// Where and how to reach a running OpenCode server.
 #[derive(Clone, PartialEq, Eq)]
@@ -150,6 +151,7 @@ impl Endpoint {
                 return Err("OpenCode answered 400".into());
             }
             401 => return Err("OpenCode refused the password".to_owned()),
+            404 => return Err(NOT_FOUND.into()),
             status => return Err(format!("OpenCode answered {status}")),
         }
         let body = response.read_to_end_limited(MAX_BODY).map_err(|e| format!("Response cut off: {e}"))?;
