@@ -104,6 +104,13 @@ pub(super) fn extend(map: &mut Map, root: &Path, changes: &[Change], nodes: &[Ve
     let passed: &HashMap<&str, HashSet<String>> = &renamed.iter().map(|(path, names)| (path.as_str(), (*names).clone())).collect();
     let user_paths: Vec<String> = map.users.iter().map(|u| in_repo(root, &folder, &u.path)).collect();
     let shown: Vec<String> = map.cards.iter_mut().zip(full).map(|(c, full)| std::mem::replace(&mut c.path, full)).collect();
+    let named: HashMap<_, _> = named.into_iter().map(|(key, list): (_, Vec<(At, &Node)>)| {
+        let mut group = Named::default();
+        for (at, n) in list {
+            group.add(at, n, &map.cards[at.0].path);
+        }
+        (key, group)
+    }).collect();
     // shortcut: a bounded scan can miss references; use a persistent index if large checkouts need full coverage.
     let deadline = Instant::now() + Duration::from_millis(600);
     let mut budget = 12 << 20;
@@ -130,7 +137,7 @@ pub(super) fn extend(map: &mut Map, root: &Path, changes: &[Change], nodes: &[Ve
         for x in &defs {
             if remaining == 0 || Instant::now() > deadline { break; }
             let short = short_name(&x.name);
-            if named.get(&(lang, short)).is_some_and(|v| v.iter().any(|((c, _), _)| map.cards[*c].path == path)) { continue; }
+            if named.get(&(lang, short)).is_some_and(|v| v.has_file(path)) { continue; }
             if !x.test && !named.contains_key(&(lang, short)) && let Some(callers) = wanted.get(&(lang, short)) {
                 for &(at, r) in callers {
                     if remaining == 0 || Instant::now() > deadline { break; }
@@ -154,7 +161,7 @@ pub(super) fn extend(map: &mut Map, root: &Path, changes: &[Change], nodes: &[Ve
             let mut hits = BTreeMap::new();
             for (r, &line) in &uses {
                 let Some(targets) = named.get(&(lang, short_name(r))) else { continue };
-                if shadow.contains(r.as_str()) && !targets.iter().any(|((c, _), _)| map.cards[*c].path == path) { continue; }
+                if shadow.contains(r.as_str()) && !targets.has_file(path) { continue; }
                 match find(r, &uses, &place, targets, &map.cards, 1) {
                     Found::One((c, i)) => {
                         let home = &map.cards[c].path;
@@ -170,7 +177,7 @@ pub(super) fn extend(map: &mut Map, root: &Path, changes: &[Change], nodes: &[Ve
                             map.cards[c].items[i].unclear = true;
                         }
                     }
-                    Found::Unclear(any) => for (c, i) in any { map.cards[c].items[i].unclear = true; },
+                    Found::Unclear(local, pool) => for (c, i) in targets.unclear(local, pool) { map.cards[c].items[i].unclear = true; },
                     Found::None => {}
                 }
             }

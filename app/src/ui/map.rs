@@ -9,7 +9,7 @@
 mod api;
 mod overview;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::rc::Rc;
 
 use rune::{Color, El, GrowthSpec, Key, Latest, Phase as DragPhase, ScrollSpec, Tx, Waker, col, el, icon, row, text};
@@ -49,6 +49,9 @@ const ROW_LIMIT: usize = 6;
 const NOTE_LIMIT: usize = 3;
 /// Rows each list in the details shows before "N more".
 const REF_LIMIT: usize = 30;
+/// A card with more lines than this builds only those near the canvas.
+const CULL_AT: usize = 60;
+const CULL_OVERSCAN: f32 = 600.0;
 const MIN_SCALE: f32 = 0.4;
 const MAX_SCALE: f32 = 1.5;
 /// Beside the diff, fitting stops here so names stay readable: two columns of cards fit, and the
@@ -86,7 +89,7 @@ pub struct MapView {
     /// The cards on the canvas; empty while the list shows.
     shown: Vec<usize>,
     /// What each of those says about its file, by card.
-    notes: Rc<BTreeMap<usize, Evidence>>,
+    notes: Rc<BTreeMap<usize, Rc<Evidence>>>,
     graph: NodeGraphState,
     /// Different cards are on the canvas, so the camera has to find them.
     unfitted: bool,
@@ -298,7 +301,7 @@ impl MapView {
             self.pick = None;
             self.preview = None;
         }
-        self.notes = Rc::new(self.shown.iter().map(|&c| (c, evidence(&map, c, focus == Some(c)))).collect());
+        self.notes = Rc::new(self.shown.iter().map(|&c| (c, Rc::new(evidence(&map, c, focus == Some(c))))).collect());
         let camera = self.graph.viewport_snapshot();
         self.graph = graph(&map, &self.shown, &self.notes, focus, self.pick);
         if self.shown.is_empty() {
@@ -464,7 +467,7 @@ fn pick_on(pick: Option<At>, c: usize) -> Option<usize> {
     pick.filter(|p| p.0 == c).map(|p| p.1)
 }
 
-fn graph(map: &Map, shown: &[usize], notes: &BTreeMap<usize, Evidence>, focus: Option<usize>, pick: Option<At>) -> NodeGraphState {
+fn graph(map: &Map, shown: &[usize], notes: &BTreeMap<usize, Rc<Evidence>>, focus: Option<usize>, pick: Option<At>) -> NodeGraphState {
     let slot: BTreeMap<usize, usize> = shown.iter().enumerate().map(|(i, &c)| (c, i)).collect();
     // On a focused canvas, only the picked file's links.
     let edges: Vec<_> = map.edges.iter()
@@ -475,6 +478,23 @@ fn graph(map: &Map, shown: &[usize], notes: &BTreeMap<usize, Evidence>, focus: O
     let mut pairs: Vec<_> = edges.iter().map(|e| (slot[&e.from.0], slot[&e.to.0])).collect();
     pairs.sort_unstable();
     pairs.dedup();
+    // A folded row's lines, and every line past the limit, join the cards' headers. The picked
+    // symbol's own lines always show which rows they join.
+    let whole = edges.len() > LINK_LIMIT;
+    let rows: BTreeMap<usize, Vec<usize>> = shown.iter().map(|&c| (c, shown_rows(&map.cards[c], focus == Some(c), pick_on(pick, c)).0)).collect();
+    let listed: HashSet<At> = rows.iter().flat_map(|(&c, rows)| rows.iter().map(move |&i| (c, i))).collect();
+    let end = |(c, i): At, own: bool| {
+        let row = (own || !whole) && listed.contains(&(c, i));
+        (c, if row { i.to_string() } else { String::new() })
+    };
+    let mut lines = BTreeMap::new();
+    for e in edges {
+        let own = pick.is_some_and(|p| e.from == p || e.to == p);
+        lines.entry((own, end(e.from, own), end(e.to, own))).and_modify(|x| if *x != e.link { *x = Link::Same }).or_insert(e.link);
+    }
+    // Rows get ports only where a line ends, so a card with thousands of symbols doesn't build
+    // thousands of them.
+    let ends: HashSet<(usize, &str)> = lines.keys().flat_map(|(_, a, b)| [a, b]).map(|(c, id)| (*c, id.as_str())).collect();
     let mut g = NodeGraphState::new().with_allow_cycles(true).with_allow_parallel_edges(true);
     let hidden = PortStyle::new().with_radius(0.5).with_hit_size(1.0);
     for ((&c, at), &h) in shown.iter().zip(place(&heights, &pairs)).zip(&heights) {
@@ -482,8 +502,11 @@ fn graph(map: &Map, shown: &[usize], notes: &BTreeMap<usize, Evidence>, focus: O
         let mut node = GraphNode::new(c.to_string(), card.path.clone(), at).size(CARD_W, h).draggable(false).selectable(false);
         let mut ports = vec![(String::new(), HEAD_H / 2.0)];
         let mut y = rows_top(&notes[&c]);
-        for i in shown_rows(card, focus == Some(c), pick_on(pick, c)).0 {
-            ports.push((i.to_string(), y + ROW_H / 2.0));
+        for &i in &rows[&c] {
+            let id = i.to_string();
+            if ends.contains(&(c, id.as_str())) {
+                ports.push((id, y + ROW_H / 2.0));
+            }
             y += item_h(&card.items[i]);
         }
         for (id, y) in ports {
@@ -493,18 +516,6 @@ fn graph(map: &Map, shown: &[usize], notes: &BTreeMap<usize, Evidence>, focus: O
             }
         }
         g.add_node(node);
-    }
-    // A folded row's lines, and every line past the limit, join the cards' headers. The picked
-    // symbol's own lines always show which rows they join.
-    let whole = edges.len() > LINK_LIMIT;
-    let end = |(c, i): At, own: bool| {
-        let row = (own || !whole) && shown_rows(&map.cards[c], focus == Some(c), pick_on(pick, c)).0.contains(&i);
-        (c, if row { i.to_string() } else { String::new() })
-    };
-    let mut lines = BTreeMap::new();
-    for e in edges {
-        let own = pick.is_some_and(|p| e.from == p || e.to == p);
-        lines.entry((own, end(e.from, own), end(e.to, own))).and_modify(|x| if *x != e.link { *x = Link::Same }).or_insert(e.link);
     }
     for (n, ((own, (a, from), (b, to)), link)) in lines.into_iter().enumerate() {
         let mut edge = GraphEdge::new(n.to_string(), PortEndpoint::new(a.to_string(), format!("out{from}")), PortEndpoint::new(b.to_string(), format!("in{to}")));
@@ -712,8 +723,54 @@ fn note_row(k: &Kit, t: &Tokens, key: String, note: &LinkNote) -> El {
         .on_press(move |s: &mut State, tx: &mut Tx| press_symbol(s, at, to, tx))
 }
 
+type Build = Box<dyn FnOnce() -> El>;
+
+/// Stands in for a card's lines outside the canvas, so one with thousands of symbols only builds
+/// those in view. The first and last lines stay, where Tab and Shift+Tab come in, and so do the
+/// line with keyboard focus and the ones next to it.
+struct Window {
+    /// Top and bottom of what's in view, from the card's top.
+    view: [f32; 2],
+    lines: Vec<(String, f32, Build)>,
+}
+
+impl Window {
+    fn add(&mut self, key: String, h: f32, build: impl FnOnce() -> El + 'static) {
+        self.lines.push((key, h, Box::new(build)));
+    }
+
+    fn finish(self, y: f32, mut out: El) -> El {
+        let keep: Vec<bool> = if self.lines.len() <= CULL_AT {
+            vec![true; self.lines.len()]
+        } else {
+            let focused: Vec<bool> = self.lines.iter().map(|(key, ..)| rune::runtime::focus_target_key_matches(|k| k.ends_with(key.as_str()))).collect();
+            let mut top = y;
+            self.lines.iter().enumerate().map(|(i, &(_, h, _))| {
+                let seen = top + h >= self.view[0] && top <= self.view[1];
+                top += h;
+                seen || i == 0 || i + 1 == focused.len() || focused[i.saturating_sub(1)..(i + 2).min(focused.len())].contains(&true)
+            }).collect()
+        };
+        let mut gap = 0.0;
+        for ((_, h, build), keep) in self.lines.into_iter().zip(keep) {
+            if keep {
+                if gap > 0.0 {
+                    out = out.child(el().w_full().h(std::mem::take(&mut gap)));
+                }
+                out = out.child(build());
+            } else {
+                gap += h;
+            }
+        }
+        if gap > 0.0 {
+            out = out.child(el().w_full().h(gap));
+        }
+        out
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
-fn card_el(k: &Kit, t: &Tokens, c: usize, card: &Card, notes: &Evidence, all: bool, current: bool, here: Option<Here>, pick: Option<usize>) -> El {
+fn card_el(k: &Kit, t: &Tokens, c: usize, card: &Card, notes: &Rc<Evidence>, all: bool, current: bool, here: Option<Here>, pick: Option<usize>, view: [f32; 2]) -> El {
     let path = card.path.clone();
     let (rows, more) = shown_rows(card, all, pick);
     // One selection: a symbol takes it from its file, as in Changes.
@@ -741,17 +798,26 @@ fn card_el(k: &Kit, t: &Tokens, c: usize, card: &Card, notes: &Evidence, all: bo
     // A removed file is an outline of what was there.
     let frame = col().w_full().h_full().radius(8.0).fill(t.list);
     let frame = if gone { frame.border(1.0, t.deleted).border_dash(4.0, 4.0) } else { frame.border(1.0, t.border) };
-    let mut out = frame.child(head).child(row().key(format!("map-summary-{c}")).w_full().h(SUMMARY_H).pl(30.0).pr(10.0).items_center()
+    let out = frame.child(head).child(row().key(format!("map-summary-{c}")).w_full().h(SUMMARY_H).pl(30.0).pr(10.0).items_center()
         .child(text(notes.summary.clone()).font(k.ty.small).color(t.text2).max_lines(1).shrink()));
-    for (i, note) in notes.links.iter().enumerate() {
-        out = out.child(note_row(k, t, format!("map-note-{c}-{i}"), note));
+    let mut lines = Window { view, lines: Vec::new() };
+    let (kit, tok) = (k, t);
+    let (k, t) = (k.clone(), *t);
+    for i in 0..notes.links.len() {
+        let key = format!("map-note-{c}-{i}");
+        let (k, notes, key_) = (k.clone(), notes.clone(), key.clone());
+        lines.add(key, NOTE_H, move || note_row(&k, &t, key_, &notes.links[i]));
     }
     if notes.more > 0 {
-        out = out.child(more_row(k, t, format!("map-more-links-{c}"), plural(notes.more, "more link", "more links"), &card.path).h(NOTE_H));
+        let (k, path, words) = (k.clone(), card.path.clone(), plural(notes.more, "more link", "more links"));
+        lines.add(format!("map-more-links-{c}"), NOTE_H, move || more_row(&k, &t, format!("map-more-links-{c}"), words, &path).h(NOTE_H));
     }
     for i in rows {
-        out = out.child(item_row(k, t, c, i, &card.path, &card.items[i], picked == Some(i)));
+        let (k, path, item) = (k.clone(), card.path.clone(), card.items[i].clone());
+        lines.add(format!("map-item-{c}-{i}"), item_h(&item), move || item_row(&k, &t, c, i, &path, &item, picked == Some(i)));
     }
+    let mut out = lines.finish(HEAD_H + SUMMARY_H, out);
+    let (k, t) = (kit, tok);
     if more > 0 {
         out = out.child(more_row(k, t, format!("map-more-{c}"), format!("{more} more"), &card.path));
     }
@@ -1073,6 +1139,8 @@ pub fn pane(s: &State, area: [f32; 2], k: &Kit, t: &Tokens) -> El {
     }
     let notes = s.map.notes.clone();
     let (focus, pick) = (s.map.focus.clone(), s.map.pick);
+    // Panning rebuilds the view, and the margin covers what moves before it does.
+    let [_, top, _, height] = s.map.graph.visible_world_rect(canvas_size(area, &s.map), CULL_OVERSCAN);
     let [w, h] = pane_size(area, &s.map);
     let about = pick.and_then(|at| details(s, k, t, &map, at, w >= size::LIST_WIDE_W)).map(|d| d.h(details_h(h)));
     let (kit, tok) = (k.clone(), *t);
@@ -1086,9 +1154,10 @@ pub fn pane(s: &State, area: [f32; 2], k: &Kit, t: &Tokens) -> El {
             l.danger = tok.deleted;
         })
         .node_view(move |node, _, _| {
+            let view = [top - node.position[1], top + height - node.position[1]];
             let c = node.id.as_str().parse::<usize>().unwrap_or(usize::MAX);
             map.cards.get(c).zip(notes.get(&c)).map_or_else(el, |(card, notes)| {
-                card_el(&kit, &tok, c, card, notes, focus.as_ref() == Some(&card.path), current.as_ref() == Some(&card.path), here, pick_on(pick, c))
+                card_el(&kit, &tok, c, card, notes, focus.as_ref() == Some(&card.path), current.as_ref() == Some(&card.path), here, pick_on(pick, c), view)
             })
         })
         .build(&s.map.graph, canvas_size(area, &s.map), k);
@@ -1352,6 +1421,40 @@ mod tests {
         assert_eq!((rt.state.current_line().map(|(_, at)| at.line), rt.state.map.pick), (Some(10), Some(deliver)));
         press(&mut rt, text_key("j"));
         assert!(rt.state.map.pick.is_none(), "another file, other details");
+    }
+
+    #[test]
+    fn a_focused_card_with_thousands_of_symbols_builds_only_those_in_view() {
+        let n = 2000;
+        let body: String = (0..n).map(|i| format!("+pub fn f_{i}() {{}}\n")).collect();
+        let mut rt = opened(crate::fixture::linked, View::Map);
+        let key = rt.state.diff_key().expect("a turn");
+        rt.state.show_changes(key, vec![Change { file: "src/big.rs".into(), patch: format!("@@ -0,0 +1,{n} @@\n{body}").into(), additions: n, deletions: 0, status: crate::model::Status::Added, truncated: false }]);
+        let (changes, symbols) = (rt.state.changes.clone(), rt.state.symbols.clone());
+        rt.state.map.map = Some(Rc::new(crate::map::build(&changes, &symbols)));
+        rt.state.map.set_focus(Some("src/big.rs".into()), &mut Tx::default());
+        rt.state.map.graph.measure_viewport([800.0, 640.0], FIT_PAD, MIN_SCALE, MAX_SCALE);
+        rt.state.map.graph.fit_graph(&mut Tx::default());
+        rt.invalidate();
+        settle(&mut rt);
+        let built = |rt: &rune::Runtime<State>| (0..n as usize).filter(|i| rt.find(&format!("map-item-0-{i}")).is_some()).collect::<Vec<_>>();
+        let first = built(&rt);
+        assert!(!first.is_empty() && first.len() < 300, "built {}", first.len());
+        assert_eq!(first.last(), Some(&(n as usize - 1)), "where Shift+Tab comes in");
+        // Tab goes past the rows built at first.
+        rt.on_key = Some(|s, ev, tx| s.on_key(ev, tx));
+        for _ in 0..first.len() + 40 {
+            key_in(&mut rt, rune::Key::Tab);
+        }
+        assert!(focused_label(&rt).is_some_and(|l| l.starts_with("src/big.rs,")), "{:?}", focused_label(&rt));
+        // Panning brings in the rest.
+        rt.state.map.graph.reveal_node(&"0".into(), &mut Tx::default());
+        let (x, y) = rt.find("map-canvas").expect("the canvas");
+        for _ in 0..10 {
+            rt.wheel(x, y, -2000.0);
+            settle(&mut rt);
+        }
+        assert_ne!(built(&rt), first);
     }
 
     #[test]

@@ -1101,17 +1101,36 @@ fn files_section(s: &State, k: &Kit, t: &Tokens) -> El {
     if total > 0 {
         let largest = s.changes.iter().map(|c| c.additions as f32 + c.deletions as f32).fold(1.0, f32::max);
         let (row_k, row_t) = (k.clone(), *t);
-        // One row per file, its outline inside. Only the rows near the view are built.
+        let outline = Rc::new(symbols::Outline::new(&s.changes, |i| if s.symbol_map { file_symbols(s, i) } else { &[] }));
+        let at = s.current_line().filter(|_| s.preview.is_none());
+        let on = at.and_then(|(file, _)| Some((file, symbols::selected(at, file, file_symbols(s, file))?))).filter(|_| s.symbol_map);
+        let (keys, heights) = (outline.clone(), outline.clone());
+        // One row per file and per symbol. Only the rows near the view are built.
         list = list.child(col().key("file-rows").w_full().growth(GrowthSpec::default())
             .virtual_rows(
-                total,
+                outline.rows(),
                 size::FILE_ROW_H,
-                |_: &State, i| format!("file-group-{i}").into(),
-                move |s: &State, i| s.changes.get(i).map_or_else(el, |change| file_group(s, &row_k, &row_t, i, change, largest)),
+                move |_: &State, i| match keys.line(i) {
+                    symbols::Line::File(file) => format!("file-group-{file}"),
+                    symbols::Line::Note(file) => format!("symbol-note-{file}"),
+                    symbols::Line::Symbol(file, n) => format!("symbol-{file}-{n}"),
+                }.into(),
+                move |s: &State, i| match outline.line(i) {
+                    symbols::Line::File(file) => s.changes.get(file).map_or_else(el, |change| file_group(s, &row_k, &row_t, file, change, on, largest)),
+                    symbols::Line::Note(_) => symbols::note_row(&row_k, &row_t),
+                    symbols::Line::Symbol(file, n) => {
+                        let list = file_symbols(s, file);
+                        s.changes.get(file).zip(list.get(n)).map_or_else(el, |(change, c)| {
+                            symbols::symbol_row(&row_k, &row_t, file, n, change, c, on == Some((file, n)), n + 1 == list.len(), outline.digits(file))
+                        })
+                    }
+                },
             )
-            .virtual_row_heights(|s: &State, i| {
-                let outline = s.changes.get(i).filter(|_| s.symbol_map).map_or(0.0, |c| symbols::rows_height(c, file_symbols(s, i)));
-                size::FILE_ROW_H + outline
+            .virtual_row_heights(move |s: &State, i| match heights.line(i) {
+                symbols::Line::File(_) => size::FILE_ROW_H,
+                symbols::Line::Note(_) => symbols::note_height(),
+                symbols::Line::Symbol(file, n) => s.changes.get(file).zip(file_symbols(s, file).get(n))
+                    .map_or(0.0, |(change, c)| symbols::Shape::of(c, change.status == Status::Added).height()),
             }));
     }
     let mut pane = col().key("files").w_full().grow(1.0).shrink().min_h(120.0).child(header);
@@ -1133,7 +1152,7 @@ fn changes_status(s: &State, k: &Kit, t: &Tokens) -> El {
         return note(k, t, "No turns yet");
     }
     let waiting = matches!(s.source, Source::Turns(..)) && s.current_activity().is_none() && s.activity_error.is_none();
-    let words = match (s.diff_loading || waiting || s.changes_for.is_none(), s.source) {
+    let words = match (s.diff_loading || s.merging || waiting || s.changes_for.is_none(), s.source) {
         _ if s.session.is_none() => "Select a session",
         (true, _) => loading(s, "Loading changes"),
         (false, Source::Working) => "No uncommitted changes",
@@ -1143,17 +1162,13 @@ fn changes_status(s: &State, k: &Kit, t: &Tokens) -> El {
     note(k, t, words)
 }
 
-/// A file in Changes, with its symbols under it while the outline is on.
-fn file_group(s: &State, k: &Kit, t: &Tokens, i: usize, change: &Change, largest: f32) -> El {
+/// A file's row in Changes. `on` is the symbol row holding the selection.
+fn file_group(s: &State, k: &Kit, t: &Tokens, i: usize, change: &Change, on: Option<(usize, usize)>, largest: f32) -> El {
     let current = s.preview.is_none() && i == s.current_file();
-    let symbols = if s.symbol_map { file_symbols(s, i) } else { &[] };
-    let at = s.current_line().filter(|_| s.preview.is_none());
+    let children = s.symbol_map && !file_symbols(s, i).is_empty();
     // Only the target is filled: a selected symbol takes it, and its file keeps medium weight.
-    let sel = if current && symbols::selected(at, i, symbols).is_none() { Sel::Strong } else { Sel::None };
-    col()
-        .w_full()
-        .child(col().key("file-head").w_full().child(file_row(s, k, t, i, change, sel, current, !symbols.is_empty(), largest)))
-        .children(symbols::rows(k, t, i, change, symbols, at))
+    let sel = if current && on.is_none_or(|(file, _)| file != i) { Sel::Strong } else { Sel::None };
+    col().w_full().child(col().key("file-head").w_full().child(file_row(s, k, t, i, change, sel, current, children, largest)))
 }
 
 fn file_row_key(i: usize, path: &str) -> String {
@@ -2010,9 +2025,14 @@ mod tests {
         rt.invalidate();
         settle(&mut rt);
         let s = &rt.state;
+        let height = |key: String| rt.presented(&key).map(|p| p.0[3]);
+        assert_eq!(height("symbol-note-1".into()), Some(symbols::note_height()));
         for i in 0..3 {
-            let want = size::FILE_ROW_H + symbols::rows_height(&s.changes[i], file_symbols(s, i));
-            assert_eq!(rt.presented(&format!("file-group-{i}")).map(|p| p.0[3]), Some(want), "file {i}");
+            assert_eq!(height(format!("file-group-{i}")), Some(size::FILE_ROW_H), "file {i}");
+            for (n, c) in file_symbols(s, i).iter().enumerate() {
+                let want = symbols::Shape::of(c, s.changes[i].status == crate::model::Status::Added).height();
+                assert_eq!(height(format!("symbol-{i}-{n}")), Some(want), "symbol {i} {n}");
+            }
         }
         for (i, step) in s.activity.iter().flat_map(|a| &a.steps).enumerate() {
             assert_eq!(rt.presented(&format!("step-{i}")).map(|p| p.0[3]), Some(step_height(step)), "step {i}");
@@ -2040,6 +2060,29 @@ mod tests {
         rt.invalidate();
         settle(&mut rt);
         assert_eq!(rt.find("step-0"), first);
+    }
+
+    #[test]
+    fn a_file_with_thousands_of_symbols_builds_only_those_in_view() {
+        let mut rt = long_lists(2, 1, true);
+        let n = 3000;
+        let body: String = (0..n).map(|i| format!("+pub fn f_{i}() {{}}\n")).collect();
+        let change = Change { file: "src/big.rs".into(), patch: format!("@@ -0,0 +1,{n} @@\n{body}").into(), additions: n, deletions: 0, status: crate::model::Status::Added, truncated: false };
+        rt.state.show_changes(rt.state.diff_key().expect("a turn"), vec![change]);
+        rt.invalidate();
+        settle(&mut rt);
+        let key = |i: usize| format!("symbol-0-{i}");
+        let rows = built(&rt, n as usize, key);
+        assert!(rows.first() == Some(&0) && rows.len() < 100, "built {}", rows.len());
+        let (x, y) = rt.find(&key(3)).expect("a row");
+        rt.wheel(x, y, -1_000_000.0);
+        settle(&mut rt);
+        let rows = built(&rt, n as usize, key);
+        assert!(rows.last() == Some(&(n as usize - 1)) && rows.len() < 100, "built {}", rows.len());
+        click(&mut rt, &key(n as usize - 1));
+        assert_eq!(rt.state.current_line().map(|(_, at)| at.line), Some(n));
+        // Its file's row is thousands of rows up: the pressed row wins.
+        assert!(rt.find(&key(n as usize - 1)).is_some() && rt.presented("files").zip(rt.presented(&key(n as usize - 1))).is_some_and(|(pane, row)| row.0[1] >= pane.0[1] && row.0[1] + row.0[3] <= pane.0[1] + pane.0[3] + 0.5));
     }
 
     /// Tab reaches symbol rows that weren't built when it started.

@@ -175,6 +175,50 @@ impl Loaded {
     }
 }
 
+/// Adds the saved edits the snapshot can't see: a file it already has goes on from there, others
+/// come after. Runs on a worker, and prepares every file again rather than have the UI thread copy
+/// what's parsed. `extra` says which of `saved` those are, as in [`Loaded::extra`].
+fn merge_saved(scope: &str, own: Vec<Change>, saved: Vec<Change>, extra: Vec<(usize, bool)>) -> Loaded {
+    let mut changes = own;
+    let mut undone = Vec::new();
+    let mut added = Vec::new();
+    // The row of each file that its next saved edit goes on from.
+    let mut rows: HashMap<String, usize> = changes.iter().enumerate().map(|(i, c)| (c.file.clone(), i)).collect();
+    for (i, late) in extra {
+        let c = &saved[i];
+        if let Some(&at) = rows.get(&c.file) {
+            match work::net([(&changes[at], false), (c, false)]).as_slice() {
+                [] => {
+                    // Put back later on.
+                    undone.push(at);
+                    rows.remove(&c.file);
+                    continue;
+                }
+                [(joined, _)] => {
+                    changes[at] = joined.clone();
+                    continue;
+                }
+                // Changed in between by something else, or too big: it gets a row of its own.
+                _ => {}
+            }
+        }
+        rows.insert(c.file.clone(), changes.len());
+        added.push((changes.len(), late));
+        changes.push(c.clone());
+    }
+    added.retain(|(at, _)| !undone.contains(at));
+    undone.sort_unstable();
+    for at in undone.into_iter().rev() {
+        changes.remove(at);
+    }
+    Loaded { extra: added, ..prepare(scope, changes) }
+}
+
+fn parse(c: &Change) -> FileDiff {
+    parse_folded(&c.patch, CONTEXT_LINES).into_iter().next()
+        .unwrap_or_else(|| FileDiff::between(Some(c.file.clone()), Some(c.file.clone()), "", ""))
+}
+
 enum Live {
     Up(Endpoint),
     /// The same server again, after a routine reconnect.
@@ -239,6 +283,11 @@ pub struct State {
     saved: Loaded<Rc<Vec<FileDiff>>>,
     /// The snapshot with the saved edits it can't see, when there are any.
     merged: Option<Loaded<Rc<Vec<FileDiff>>>>,
+    /// Builds `merged` off the UI thread once `connect` hands it a waker; scenes and tests merge at once.
+    merge_job: Latest<Loaded>,
+    merge_on_worker: bool,
+    /// The worker is merging.
+    pub merging: bool,
     /// How many of `changes`, counted from the end, are saved edits added to the snapshot's.
     pub extra: usize,
     pub edit_pick: Option<usize>,
@@ -312,6 +361,9 @@ impl State {
             history: Loaded::default(),
             saved: Loaded::default(),
             merged: None,
+            merge_job: Latest::default(),
+            merge_on_worker: false,
+            merging: false,
             extra: 0,
             edit_pick: None,
             diff_loading: false,
@@ -410,6 +462,8 @@ impl State {
         self.diff_job.set_waker(waker.clone());
         self.activity_job.set_waker(waker.clone());
         self.map.set_waker(waker.clone());
+        self.merge_job.set_waker(waker.clone());
+        self.merge_on_worker = true;
         let (tx, rx) = channel();
         self.live = Some(rx);
         let (nudge, nudged) = channel();
@@ -775,6 +829,7 @@ impl State {
         self.edit_pick = None;
         self.snapshot = Loaded::default();
         self.merged = None;
+        self.cancel_merge();
         self.changes.clear();
         self.extra = 0;
         self.marks.clear();
@@ -1257,6 +1312,7 @@ impl State {
             changed = true;
             self.apply_activity(key, answer, Some(tx));
         }
+        changed |= self.finish_merge(Some(tx));
         let first_map = self.map.map.is_none();
         if self.map.poll(tx) {
             changed = true;
@@ -1561,6 +1617,7 @@ impl State {
                     // Nothing to keep on screen: the saved edits, if any, are better than nothing.
                     self.snapshot = Loaded::default();
                     self.merged = None;
+                    self.cancel_merge();
                     self.changes_for = Some(key);
                     self.display_changes(tx);
                 }
@@ -1575,60 +1632,46 @@ impl State {
     }
 
     /// The snapshot covers the session's own folder until the turn's agent first stops. Adds the
-    /// saved edits it can't see: a file it already has goes on from there, others come after.
+    /// saved edits it can't see (see [`merge_saved`]). Until a worker's answer arrives, the last
+    /// merge stays.
     fn merge(&mut self) {
-        self.merged = None;
         if self.saved.extra.is_empty() || self.snapshot.changes.is_empty() {
+            self.cancel_merge();
+            self.merged = None;
             return;
         }
-        let (own, saved) = (&self.snapshot, &self.saved);
-        let scope = self.session.as_deref().unwrap_or_default();
-        let mut files: Vec<FileDiff> = own.files.to_vec();
-        let (mut changes, mut marks, mut symbols) = (own.changes.clone(), own.marks.clone(), own.symbols.clone());
-        let mut undone = Vec::new();
-        let mut extra = Vec::new();
-        // The row of each file that its next saved edit goes on from.
-        let mut rows: HashMap<&str, usize> = own.changes.iter().enumerate().map(|(i, c)| (c.file.as_str(), i)).collect();
-        for &(i, late) in &saved.extra {
-            let c = &saved.changes[i];
-            if let Some(&at) = rows.get(c.file.as_str()) {
-                match work::net([(&changes[at], false), (c, false)]).as_slice() {
-                    [] => {
-                        // Put back later on.
-                        undone.push(at);
-                        rows.remove(c.file.as_str());
-                        continue;
-                    }
-                    [(joined, _)] => {
-                        let mut one = prepare(scope, vec![joined.clone()]);
-                        if let (Some(file), Some(mark), Some(found)) = (one.files.pop(), one.marks.pop(), one.symbols.pop()) {
-                            (files[at], changes[at], marks[at], symbols[at]) = (file, joined.clone(), mark, found);
-                        }
-                        continue;
-                    }
-                    // Changed in between by something else, or too big: it gets a row of its own.
-                    _ => {}
-                }
-            }
-            rows.insert(&c.file, changes.len());
-            extra.push((changes.len(), late));
-            files.push(saved.files[i].clone());
-            changes.push(c.clone());
-            marks.push(saved.marks[i].clone());
-            symbols.push(saved.symbols[i].clone());
+        // Patches are shared, so sending them copies no text.
+        let scope = self.session.clone().unwrap_or_default();
+        let input = (scope, self.snapshot.changes.clone(), self.saved.changes.clone(), self.saved.extra.clone());
+        if self.merge_on_worker {
+            self.merging = true;
+            self.merge_job.request(input, |(scope, own, saved, extra)| merge_saved(&scope, own, saved, extra));
+        } else {
+            let (scope, own, saved, extra) = input;
+            self.merged = Some(merge_saved(&scope, own, saved, extra).shared());
         }
-        extra.retain(|(at, _)| !undone.contains(at));
-        undone.sort_unstable();
-        for at in undone.into_iter().rev() {
-            files.remove(at);
-            changes.remove(at);
-            marks.remove(at);
-            symbols.remove(at);
-        }
-        self.merged = Some(Loaded { files: Rc::new(files), changes, marks, symbols, repo: None, extra });
+    }
+
+    fn cancel_merge(&mut self) {
+        self.merge_job.cancel();
+        self.merging = false;
+    }
+
+    /// Takes the worker's merge, if it has landed.
+    fn finish_merge(&mut self, tx: Option<&mut Tx>) -> bool {
+        let Some(merged) = self.merge_job.take() else { return false };
+        self.merging = false;
+        self.merged = Some(merged.shared());
+        self.display_changes(tx);
+        true
     }
 
     fn display_changes(&mut self, tx: Option<&mut Tx>) {
+        // Until the first merge lands, the snapshot alone would lack the saved edits, even ones
+        // already listed: leave the list as it is.
+        if self.merging && self.merged.is_none() && self.edit_pick.is_none() && matches!(self.source, Source::Turns(..)) {
+            return;
+        }
         let loaded = match &self.merged {
             _ if self.edit_pick.is_some() => &self.history,
             _ if self.using_history() => &self.saved,
@@ -1813,13 +1856,7 @@ pub fn wall_clock_ms() -> f64 {
 
 /// Parses and folds each patch and computes its viewed mark. Runs on a worker thread.
 fn prepare(scope: &str, changes: Vec<Change>) -> Loaded {
-    let files: Vec<_> = changes
-        .iter()
-        .map(|c| match parse_folded(&c.patch, CONTEXT_LINES).into_iter().next() {
-            Some(file) => file,
-            None => FileDiff::between(Some(c.file.clone()), Some(c.file.clone()), "", ""),
-        })
-        .collect();
+    let files: Vec<_> = changes.iter().map(parse).collect();
     // An incomplete diff cannot distinguish a new edit from the one already reviewed.
     let marks = changes.iter().zip(&files).map(|(c, file)| {
         (!c.truncated && !file.binary && !file.hunks.is_empty()).then(|| viewed::mark(scope, &c.file, &c.patch))
@@ -2829,6 +2866,56 @@ mod tests {
         s.show_changes(key, vec![]);
         assert!(s.using_history());
         assert_eq!((s.changes.len(), s.extra), (1, 0));
+    }
+
+    #[test]
+    fn merging_on_a_worker_keeps_the_last_merge_until_the_new_one_lands() {
+        let change = |file: &str| work::change(file, None, Some("a\n")).unwrap();
+        let mut s = State::new(Viewed::in_memory());
+        crate::fixture::demo(&mut s);
+        s.merge_job.set_waker(std::sync::Arc::new(|| {}));
+        s.merge_on_worker = true;
+        let key = s.diff_key().unwrap();
+        s.show_changes(key.clone(), vec![change("own.rs")]);
+        s.saved = Loaded { extra: vec![(0, false)], ..prepare("", vec![change("saved.rs")]) }.shared();
+        let land = |s: &mut State| {
+            let started = Instant::now();
+            loop {
+                if s.finish_merge(None) {
+                    break;
+                }
+                assert!(started.elapsed() < Duration::from_secs(10), "no merge");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        };
+        s.merge();
+        assert!(s.merged.is_none(), "nothing merged on this thread");
+        land(&mut s);
+        assert_eq!((s.changes.len(), s.extra, s.diff.files().len()), (2, 1, 2));
+        // A newer snapshot waits for its merge rather than dropping the saved file meanwhile.
+        s.show_changes(key.clone(), vec![change("own.rs"), change("more.rs")]);
+        assert_eq!(s.changes.len(), 2);
+        land(&mut s);
+        assert_eq!((s.changes.len(), s.extra), (3, 1));
+        // Saved edits on their own (no snapshot yet) stay listed while their first merge with one runs.
+        s.show_changes(key.clone(), Vec::new());
+        assert_eq!((s.using_history(), s.changes.len()), (true, 1));
+        s.show_changes(key.clone(), vec![change("own.rs")]);
+        assert_eq!(s.changes.iter().map(|c| c.file.as_str()).collect::<Vec<_>>(), ["saved.rs"]);
+        land(&mut s);
+        assert_eq!(s.changes.iter().map(|c| c.file.as_str()).collect::<Vec<_>>(), ["own.rs", "saved.rs"]);
+        // And a first load shows the whole list at once.
+        s.clear_changes();
+        s.saved = Loaded { extra: vec![(0, false)], ..prepare("", vec![change("saved.rs")]) }.shared();
+        s.show_changes(key.clone(), vec![change("own.rs")]);
+        assert!(s.changes.is_empty() && s.merging);
+        land(&mut s);
+        assert_eq!(s.changes.len(), 2);
+        // A merge under way for a selection that's gone is dropped.
+        s.merge();
+        s.clear_changes();
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(!s.finish_merge(None) && !s.merging && s.merged.is_none() && s.changes.is_empty());
     }
 
     #[test]

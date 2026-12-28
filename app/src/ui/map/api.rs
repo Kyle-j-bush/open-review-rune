@@ -2,7 +2,6 @@
 //! across the selected changes, with the words that differ marked. What may break is a guess from
 //! the declaration alone, so it says "may".
 
-use std::ops::Range;
 use std::rc::Rc;
 
 use rune::{Color, El, GrowthSpec, ScrollSpec, TextHighlight, Tx, col, el, row, text};
@@ -51,56 +50,7 @@ pub fn reveal(s: &State, tx: &mut Tx) {
     }
 }
 
-/// Names and numbers whole, everything else a character at a time.
-fn tokens(sig: &str) -> Vec<Range<usize>> {
-    let mut out: Vec<Range<usize>> = Vec::new();
-    let mut in_word = false;
-    for (i, c) in sig.char_indices() {
-        let word = c.is_alphanumeric() || c == '_';
-        match out.last_mut() {
-            Some(last) if word && in_word => last.end = i + c.len_utf8(),
-            _ => out.push(i..i + c.len_utf8()),
-        }
-        in_word = word;
-    }
-    out
-}
-
-/// The parts of each signature the other doesn't have.
-fn changed_words(old: &str, new: &str) -> [Vec<Range<usize>>; 2] {
-    let (a, b) = (tokens(old), tokens(new));
-    if a.len() * b.len() > 250_000 {
-        let (a, b) = rune_kit::diff::word_diff(old, new);
-        return [a.into_iter().collect(), b.into_iter().collect()];
-    }
-    // Longest common subsequence, from the end so the walk below goes forward.
-    let mut best = vec![vec![0u32; b.len() + 1]; a.len() + 1];
-    for i in (0..a.len()).rev() {
-        for j in (0..b.len()).rev() {
-            best[i][j] = if old[a[i].clone()] == new[b[j].clone()] { best[i + 1][j + 1] + 1 } else { best[i + 1][j].max(best[i][j + 1]) };
-        }
-    }
-    let mut out = [Vec::new(), Vec::new()];
-    let mark = |ranges: &mut Vec<Range<usize>>, at: &Range<usize>| match ranges.last_mut() {
-        Some(last) if last.end == at.start => last.end = at.end,
-        _ => ranges.push(at.clone()),
-    };
-    let (mut i, mut j) = (0, 0);
-    while i < a.len() || j < b.len() {
-        if i < a.len() && j < b.len() && old[a[i].clone()] == new[b[j].clone()] {
-            (i, j) = (i + 1, j + 1);
-        } else if j == b.len() || (i < a.len() && best[i + 1][j] >= best[i][j + 1]) {
-            mark(&mut out[0], &a[i]);
-            i += 1;
-        } else {
-            mark(&mut out[1], &b[j]);
-            j += 1;
-        }
-    }
-    out
-}
-
-fn change_row(k: &Kit, t: &Tokens, at: At, path: &str, item: &Item, on: bool) -> El {
+fn change_row(k: &Kit, t: &Tokens, map: &Map, at: At, path: &str, item: &Item, on: bool) -> El {
     let c = &item.change;
     let removed = c.delta == Delta::Removed;
     let (glyph, ink) = if removed {
@@ -119,10 +69,7 @@ fn change_row(k: &Kit, t: &Tokens, at: At, path: &str, item: &Item, on: bool) ->
             .child(text(symbols::change_words(c.delta)).font(k.ty.small).color(ink).max_lines(1))
             .child(spacer())
             .child(tabular(text(place).font(k.ty.small).color(t.text3).max_lines(1))));
-    let [old_words, new_words] = match (&c.old, &c.new) {
-        (Some(old), Some(new)) if !removed => changed_words(old, new),
-        _ => Default::default(),
-    };
+    let [old_words, new_words] = map.words.get(&at).cloned().unwrap_or_default();
     let new = c.new.as_ref().filter(|_| !removed);
     for (sig, words, sign, ink, fill, mark) in [
         (c.old.as_ref(), old_words, "−", t.deleted, t.deleted_bg, t.deleted_word),
@@ -180,26 +127,10 @@ pub fn pane(s: &State, k: &Kit, t: &Tokens, map: Rc<Map>) -> El {
                     .child(text(name.to_owned()).font(k.ty.ui_medium).color(t.text2).max_lines(1))
                     .child(text(dir.to_owned()).font(k.ty.small).color(t.text3).max_lines(1).shrink().elide_middle())
             }
-            Some(&Line::Change(at)) => map.item(at).map_or_else(el, |item| change_row(&k, &t, at, &map.cards[at.0].path, item, is_here(item, here))),
+            Some(&Line::Change(at)) => map.item(at).map_or_else(el, |item| change_row(&k, &t, &map, at, &map.cards[at.0].path, item, is_here(item, here))),
             None => el(),
         },
     );
     col().key("map-api").w_full().grow(1.0).shrink().child(head)
         .child(super::super::arrows_within(col().key("map-api-list").w_full().grow(1.0).min_h(0.0).px(4.0).pb(8.0).scroll(ScrollSpec { stick_bottom: false }).child(rows), "map-api-list"))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn only_the_words_that_differ_are_marked() {
-        let (old, new) = ("pub fn next(&mut self) -> Duration", "pub fn next(&mut self, roll: f32) -> Option<Duration>");
-        let [a, b] = changed_words(old, new);
-        assert!(a.is_empty(), "{a:?}");
-        assert_eq!(b.iter().map(|r| &new[r.clone()]).collect::<String>(), ", roll: f32Option<>");
-        let [a, b] = changed_words("fn load(id: u32)", "fn load(id: u64)");
-        assert_eq!([a, b].concat(), [12..15, 12..15], "a type's whole name, not its digits");
-        changed_words("fn é(ü: u8)", "fn è(ü: u16)"); // cuts between characters
-    }
 }
