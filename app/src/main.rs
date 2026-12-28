@@ -11,6 +11,7 @@ mod client;
 mod fixture;
 mod map;
 mod model;
+mod place;
 mod recorder;
 mod shell_edits;
 mod symbols;

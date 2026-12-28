@@ -18,6 +18,8 @@ pub struct Session {
     pub workspace: Option<String>,
     /// Last activity, in milliseconds since the Unix epoch.
     pub updated: f64,
+    /// When an agent last stopped here (0 if never), on the same clock.
+    pub idle: f64,
     /// An agent is working in it right now.
     pub busy: bool,
 }
@@ -92,6 +94,7 @@ fn parse_session(s: Node<'_>, projects: &HashMap<String, String>) -> Option<Sess
         root: str_at(s, "/projectID").and_then(|id| projects.get(id)).map_or(directory, String::as_str).to_owned(),
         workspace: str_at(s, "/location/workspaceID").map(str::to_owned),
         updated: num_at(s, "/time/updated").or_else(|| num_at(s, "/time/created")).unwrap_or(0.0),
+        idle: num_at(s, "/time/idle").unwrap_or(0.0),
         busy: is_busy(s),
     })
 }
@@ -112,12 +115,21 @@ fn parse_sessions(body: &str, projects: &HashMap<String, String>) -> Result<Page
     Ok(Page { sessions, next: str_at(root, "/cursor/next").map(str::to_owned), empty })
 }
 
-/// Returns this page's turns and the next page's cursor.
-pub fn parse_turns(body: &str) -> Result<(Vec<Turn>, Option<String>), String> {
+/// One page of prompts.
+pub struct TurnPage {
+    pub turns: Vec<Turn>,
+    pub next: Option<String>,
+    /// How many messages the server sent.
+    rows: usize,
+}
+
+pub fn parse_turns(body: &str) -> Result<TurnPage, String> {
     let doc = rune_json::parse(body).map_err(|e| format!("Bad message list: {e}"))?;
     let root = doc.root();
     let mut out = Vec::new();
+    let mut rows = 0;
     for m in data_array(root)? {
+        rows += 1;
         if str_at(m, "/type") != Some("user") {
             continue;
         }
@@ -131,7 +143,7 @@ pub fn parse_turns(body: &str) -> Result<(Vec<Turn>, Option<String>), String> {
         });
     }
     let next = str_at(root, "/cursor/next").map(str::to_owned);
-    Ok((out, next))
+    Ok(TurnPage { turns: out, next, rows })
 }
 
 impl Change {
@@ -225,21 +237,71 @@ fn parse_one(body: &str, id: &str, projects: &HashMap<String, String>) -> Result
         .ok_or_else(|| "OpenCode sent an unexpected reply".to_owned())
 }
 
-/// Every turn of `session`, oldest first, in the server's order.
-pub fn load_turns(ep: &Endpoint, session: &str) -> Result<Vec<Turn>, String> {
-    let base = format!("/api/session/{}/message?type=user&limit=200", encode(session));
-    let mut turns = Vec::new();
-    let mut path = format!("{base}&order=asc");
-    // A cap keeps a server that keeps handing out cursors from looping forever.
-    for _ in 0..50 {
-        let (page, next) = parse_turns(&ep.get(&path)?)?;
-        let done = page.is_empty();
-        turns.extend(page);
-        match next {
-            Some(cursor) if !done => path = format!("{base}&cursor={}", encode(&cursor)),
-            _ => break,
+/// GETs a page of messages, newest first from `cursor`. `base` ends in `limit=`. Large attachments
+/// can push a page past the size or time limit, so one that fails is asked for again with fewer
+/// rows, and `limit` and `largest` come down to what worked.
+pub fn get_messages(ep: &Endpoint, base: &str, cursor: Option<&str>, limit: &mut usize, largest: &mut usize) -> Result<String, String> {
+    let from = cursor.map_or_else(|| "&order=desc".to_owned(), |c| format!("&cursor={}", encode(c)));
+    loop {
+        match ep.get(&format!("{base}{limit}{from}")) {
+            Err(e) if *limit > 1 && e != crate::client::NOT_FOUND => {
+                *limit = (*limit / 4).max(1);
+                *largest = *limit;
+            }
+            reply => return reply,
         }
     }
+}
+
+/// The most messages the server puts on a page.
+const TURN_PAGE: usize = 200;
+
+/// Every turn of `session`, oldest first, in the server's order. Reads newest first and stops at
+/// the first turn already in `known`, so prompts (and the images attached to them) aren't all sent
+/// again. A revert only drops turns from the end, so those before that one still stand.
+pub fn load_turns(ep: &Endpoint, session: &str, known: &[Turn]) -> Result<Vec<Turn>, String> {
+    turns_within(ep, session, known, MAX_TURN_PAGES)
+}
+
+/// A backstop against a server that hands out new cursors forever. Even one prompt to a page,
+/// as large attachments can force, this is 20,000 of them.
+const MAX_TURN_PAGES: usize = 20_000;
+
+fn turns_within(ep: &Endpoint, session: &str, known: &[Turn], max_pages: usize) -> Result<Vec<Turn>, String> {
+    let base = format!("/api/session/{}/message?type=user&limit=", encode(session));
+    let at: HashMap<&str, usize> = known.iter().enumerate().map(|(i, t)| (t.id.as_str(), i)).collect();
+    // Usually there's one new prompt at most: ask for it and the last known one.
+    let mut limit = if known.is_empty() { TURN_PAGE } else { 2 };
+    let mut newer: Vec<Turn> = Vec::new();
+    let mut older = 0;
+    let mut cursor: Option<String> = None;
+    // The largest page worth asking for, lowered when one fails.
+    let mut largest = TURN_PAGE;
+    let mut pages = 0;
+    loop {
+        // Part of the list would pass for all of it, so say it didn't load.
+        if pages >= max_pages {
+            return Err("This session has too many prompts to load".to_owned());
+        }
+        let page = parse_turns(&get_messages(ep, &base, cursor.as_deref(), &mut limit, &mut largest)?)?;
+        pages += 1;
+        let full = page.rows >= limit;
+        let mut reached = false;
+        for turn in page.turns {
+            if let Some(&i) = at.get(turn.id.as_str()) {
+                (older, reached) = (i + 1, true);
+                break;
+            }
+            newer.push(turn);
+        }
+        match page.next {
+            Some(next) if full && !reached => cursor = Some(next),
+            _ => break,
+        }
+        limit = (limit * 10).min(largest);
+    }
+    let mut turns = known[..older].to_vec();
+    turns.extend(newer.into_iter().rev());
     let mut seen = std::collections::HashSet::new();
     turns.retain(|t| seen.insert(t.id.clone()));
     Ok(turns)
@@ -394,9 +456,64 @@ mod tests {
             {"id":"msg_1","type":"user","time":{"created":10},"text":"\n  Add retries  \nmore"},
             {"id":"msg_2","type":"assistant","time":{"created":11}}
         ]}"#;
-        let (t, next) = parse_turns(body).unwrap();
-        assert_eq!(t, vec![Turn { id: "msg_1".into(), created: 10.0, prompt: "Add retries".into() }]);
-        assert_eq!(next.as_deref(), Some("c2"));
+        let page = parse_turns(body).unwrap();
+        assert_eq!(page.turns, vec![Turn { id: "msg_1".into(), created: 10.0, prompt: "Add retries".into() }]);
+        assert_eq!((page.next.as_deref(), page.rows), (Some("c2"), 2));
+    }
+
+    fn prompts(ids: &[&str]) -> (u16, String) {
+        let data: Vec<_> = ids.iter().map(|id| format!(r#"{{"id":"{id}","type":"user","text":"p"}}"#)).collect();
+        (200, format!(r#"{{"data":[{}],"cursor":{{"next":"c"}}}}"#, data.join(",")))
+    }
+
+    fn turn_ids(turns: &[Turn]) -> Vec<&str> {
+        turns.iter().map(|t| t.id.as_str()).collect()
+    }
+
+    fn known(ids: &[&str]) -> Vec<Turn> {
+        ids.iter().map(|id| Turn { id: (*id).into(), created: 0.0, prompt: "p".into() }).collect()
+    }
+
+    #[test]
+    fn turns_are_read_newest_first_without_an_empty_last_page() {
+        let (ep, server) = serve(vec![prompts(&["m3", "m2", "m1"])]);
+        assert_eq!(turn_ids(&load_turns(&ep, "ses_1", &[]).unwrap()), ["m1", "m2", "m3"]);
+        assert_eq!(server.join().unwrap(), ["/api/session/ses_1/message?type=user&limit=200&order=desc"]);
+    }
+
+    #[test]
+    fn a_reload_stops_at_a_known_turn() {
+        // One new prompt: one small request.
+        let (ep, server) = serve(vec![prompts(&["m3", "m2"])]);
+        assert_eq!(turn_ids(&load_turns(&ep, "ses_1", &known(&["m1", "m2"])).unwrap()), ["m1", "m2", "m3"]);
+        assert_eq!(server.join().unwrap(), ["/api/session/ses_1/message?type=user&limit=2&order=desc"]);
+        // A revert dropped m3 and m4, and two prompts came after.
+        let (ep, server) = serve(vec![prompts(&["m6", "m5"]), prompts(&["m2", "m1"])]);
+        let turns = load_turns(&ep, "ses_1", &known(&["m1", "m2", "m3", "m4"])).unwrap();
+        assert_eq!(turn_ids(&turns), ["m1", "m2", "m5", "m6"]);
+        assert_eq!(server.join().unwrap()[1], "/api/session/ses_1/message?type=user&limit=20&cursor=c");
+        // Everything was reverted.
+        let (ep, server) = serve(vec![prompts(&[])]);
+        assert!(load_turns(&ep, "ses_1", &known(&["m1"])).unwrap().is_empty());
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn a_list_cut_off_by_the_backstop_is_an_error() {
+        let (ep, server) = serve(vec![prompts(&["m4", "m3"])]);
+        assert!(turns_within(&ep, "ses_1", &known(&["m0"]), 1).is_err());
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn a_page_that_fails_is_asked_for_in_smaller_pieces() {
+        let failed = || (500, "{}".to_owned());
+        let (ep, server) = serve(vec![failed(), prompts(&["m1"])]);
+        assert_eq!(turn_ids(&load_turns(&ep, "ses_1", &[]).unwrap()), ["m1"]);
+        assert!(server.join().unwrap()[1].contains("limit=50&"));
+        let (ep, server) = serve(vec![failed(), failed(), failed(), failed(), failed()]);
+        assert!(load_turns(&ep, "ses_1", &[]).is_err());
+        server.join().unwrap();
     }
 
     #[test]

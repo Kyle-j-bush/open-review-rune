@@ -12,6 +12,7 @@ use rune_kit::diff::{DiffMode, DiffState, Expand, FileDiff, LineRef, Side, parse
 use crate::activity::{self, Activity, Kind};
 use crate::client::{self, Endpoint, Event};
 use crate::model::{self, Change, Listed, Session, Turn};
+use crate::place::{self, Place, Top};
 use crate::shell_edits::{git, git_root, is_scratch};
 use crate::symbols::{self, SymbolChange};
 use crate::theme::size;
@@ -33,6 +34,11 @@ const EVENT_KINDS: &[&str] = &[
     "session.execution.failed",
     "session.execution.interrupted",
     "session.step.ended",
+    "session.step.failed",
+    "session.shell.ended",
+    "session.revert.staged",
+    "session.revert.cleared",
+    "session.revert.committed",
     "session.tool.called",
     "session.tool.success",
     "session.tool.failed",
@@ -41,6 +47,7 @@ const EVENT_KINDS: &[&str] = &[
 /// Wakes `poll` so the elapsed clock and "4m ago" times move on their own.
 const CLOCK_WAKE: WakeKey = WakeKey::new(1);
 const JUMP_WAKE: WakeKey = WakeKey::new(2);
+const REFRESH_WAKE: WakeKey = WakeKey::new(3);
 /// How long a jump's highlight takes to fade, in seconds.
 pub const JUMP_FADE: f64 = 0.65;
 
@@ -178,6 +185,11 @@ enum Live {
 
 type Answer<T> = Result<T, String>;
 
+/// Rune's list only says which rows show when that range changes, and new files make the diff
+/// forget it. A live refresh that leaves the range as it was is followed by these scrolls, a
+/// frame each, until the list speaks.
+const NUDGES: [f32; 2] = [-40.0, 40.0];
+
 /// Refreshes asked for by live events; each runs once the previous one has finished.
 #[derive(Default)]
 struct Dirty {
@@ -233,6 +245,10 @@ pub struct State {
     pub diff_loading: bool,
     pub diff_error: Option<String>,
     pub diff: DiffState,
+    /// Where the last live refresh put the reader, in the files now shown.
+    top: Option<Top>,
+    /// A live refresh the list hasn't caught up with: how many of `NUDGES` were tried.
+    settling: Option<usize>,
     pub viewed: Viewed,
     /// The full key list is open.
     pub keys_open: bool,
@@ -255,6 +271,9 @@ pub struct State {
     pub(crate) update: Option<Update>,
     update_job: Latest<Option<Update>>,
     dirty: Dirty,
+    /// The selected session, and when it last changed and last stopped, as of the live stream's
+    /// last reconnect, until a new session list says whether that moved meanwhile.
+    before_gap: Option<(String, f64, f64)>,
     /// The answer comes with the selection it was asked to keep.
     sessions_job: Latest<(Option<String>, Answer<Listed>)>,
     turns_job: Latest<(String, Answer<Vec<Turn>>)>,
@@ -298,6 +317,8 @@ impl State {
             diff_loading: false,
             diff_error: None,
             diff: DiffState::new(Vec::new()),
+            top: None,
+            settling: None,
             viewed,
             keys_open: false,
             picker: None,
@@ -316,6 +337,7 @@ impl State {
             update: None,
             update_job: Latest::default(),
             dirty: Dirty::default(),
+            before_gap: None,
             sessions_job: Latest::default(),
             turns_job: Latest::default(),
             diff_job: Latest::default(),
@@ -435,8 +457,9 @@ impl State {
     fn request_turns(&mut self) {
         let (Some(ep), Some(id)) = (self.endpoint().cloned(), self.session.clone()) else { return };
         self.dirty.turns = false;
-        self.turns_job.request((ep, id), |(ep, id)| {
-            let turns = model::load_turns(&ep, &id);
+        let known = if self.turns_ready() { self.turns.clone() } else { Vec::new() };
+        self.turns_job.request((ep, id, known), |(ep, id, known)| {
+            let turns = model::load_turns(&ep, &id, &known);
             (id, turns)
         });
     }
@@ -757,6 +780,7 @@ impl State {
         self.marks.clear();
         self.symbols.clear();
         self.map.clear();
+        (self.top, self.settling) = (None, None);
         self.changes_for = None;
         self.diff_error = None;
         self.diff_loading = false;
@@ -1204,7 +1228,7 @@ impl State {
 
     /// Applies whatever arrived since the last frame. Returns whether anything changed.
     pub fn poll(&mut self, tx: &mut Tx) -> bool {
-        let mut changed = self.drain_live() | self.fade_jump(tx);
+        let mut changed = self.finish_refresh(tx) | self.drain_live() | self.fade_jump(tx);
         if let Some(Some(update)) = self.update_job.take() {
             self.update = Some(update);
             changed = true;
@@ -1296,12 +1320,31 @@ impl State {
         // re-reading an older turn's whole history on every tool call.
         let follows_latest = self.follows_latest();
         let moved = event.kind == "session.moved";
-        self.dirty.turns |= same_session && !tool_event;
-        self.dirty.activity |= (same_session && (follows_latest || moved)) || child;
-        let diff_event = matches!(event.kind.as_str(), "session.step.ended" | "session.idle" | "session.moved")
-            || event.kind.starts_with("session.execution.");
-        let touches_diff = touches_diff && (follows_latest || moved);
-        self.dirty.diff |= (touches_diff || child) && diff_event;
+        let reverted = event.kind.starts_with("session.revert.");
+        // Prompts only change when one is delivered or the session moves or is reverted. A load
+        // that failed tries again on the next step.
+        let prompts = moved || reverted || event.kind == "session.inbox.delivered"
+            || (self.turns_error.is_some() && !tool_event);
+        self.dirty.turns |= same_session && prompts;
+        // A background command can end after a newer prompt, and its edits belong to the older turn.
+        let shell = same_session && event.kind == "session.shell.ended";
+        self.dirty.activity |= (same_session && (follows_latest || moved)) || child || shell;
+        // The agent stopped: a turn it was steered in may have grown, whichever prompt is picked.
+        let ended = event.kind == "session.idle" || matches!(event.kind.as_str(),
+            "session.execution.succeeded" | "session.execution.failed" | "session.execution.interrupted");
+        let diff_event = ended || moved || reverted || matches!(event.kind.as_str(),
+            "session.step.ended" | "session.step.failed" | "session.shell.ended" | "session.execution.started");
+        let touches_diff = touches_diff && (follows_latest || moved || ended || self.still_growing());
+        self.dirty.diff |= ((touches_diff || child) && diff_event) || shell;
+    }
+
+    /// The selected turns took prompts while the agent worked. OpenCode counts those as one turn
+    /// until it stops, so their diff goes on growing though they aren't the newest.
+    fn still_growing(&self) -> bool {
+        let Source::Turns(a, b) = self.source else { return false };
+        self.turns_ready() && self.selected().is_some_and(|s| {
+            s.busy && self.turns.get(a.max(b)).is_some_and(|t| t.created > s.idle)
+        })
     }
 
     /// The selection includes the session's newest turn (uncommitted changes always do).
@@ -1313,12 +1356,29 @@ impl State {
     }
 
     /// The live stream reconnected; events sent while it was away are lost. Refresh the session
-    /// list, everything the selection shows when its session was working, and missing turns.
+    /// list, then whatever the selection shows if its session changed or was working.
     fn resync(&mut self) {
+        // A list still on its way may be from before the gap.
+        self.sessions_job.cancel();
         self.dirty.sessions = true;
         // An empty session's first prompt may have come and gone while the stream was away.
-        self.dirty.turns |= self.turns.is_empty();
-        if self.selected().is_some_and(|s| s.busy) {
+        self.dirty.turns |= self.turns.is_empty() || self.turns_error.is_some();
+        let Some((id, updated, idle, busy)) = self.selected().map(|s| (s.id.clone(), s.updated, s.idle, s.busy)) else { return };
+        // Kept until a list arrives, so an earlier gap's stamp isn't overwritten.
+        if self.before_gap.as_ref().is_none_or(|(before, ..)| *before != id) {
+            self.before_gap = Some((id, updated, idle));
+        }
+        if busy {
+            self.dirty.activity = true;
+            self.dirty.diff = true;
+        }
+    }
+
+    /// The first session list after a reconnect: reloads what changed during the gap.
+    fn catch_up(&mut self) {
+        let Some((id, updated, idle)) = self.before_gap.take() else { return };
+        // A run that ends moves only its idle time.
+        if self.selected().is_some_and(|s| s.id == id && (s.updated, s.idle) != (updated, idle)) {
             self.dirty.turns = true;
             self.dirty.activity = true;
             self.dirty.diff = true;
@@ -1381,7 +1441,10 @@ impl State {
             sessions.push(selected.clone());
             self.dirty.sessions = true;
         }
+        // A selected row carried over from before says nothing about what changed during a gap.
+        let held = if self.session.as_ref().is_some_and(|id| !listed.contains(id)) { self.before_gap.take() } else { None };
         self.apply_sessions(Ok(sessions));
+        self.before_gap = held.or_else(|| self.before_gap.take());
         self.sessions_error = error;
     }
 
@@ -1401,6 +1464,7 @@ impl State {
                     self.clear_changes();
                     self.request_diff();
                 }
+                self.catch_up();
             }
             Err(e) => self.sessions_error = Some(e),
         }
@@ -1465,6 +1529,14 @@ impl State {
         self.changes_for = None;
         let loaded = prepare(self.session.as_deref().unwrap_or_default(), changes);
         self.apply_diff(key, Ok(loaded), None);
+    }
+
+    /// Applies `changes` as a live refresh of the diff on screen.
+    #[cfg(test)]
+    pub fn refresh_changes(&mut self, changes: Vec<Change>, tx: &mut Tx) {
+        let Some(key) = self.diff_key() else { return };
+        let loaded = prepare(self.session.as_deref().unwrap_or_default(), changes);
+        self.apply_diff(key, Ok(loaded), Some(tx));
     }
 
     /// Marks `file` viewed without scrolling (fixtures and tests).
@@ -1565,6 +1637,14 @@ impl State {
             return; // Nothing new: keep scroll, folds and selection exactly as they are.
         }
         let current = self.changes.get(self.current_file()).cloned();
+        // A live refresh keeps the reader where they were: the same lines at the top, selected
+        // and opened. Until the list says which rows show again, the last refresh's place stands.
+        let last = self.top.take();
+        let place = tx.is_some().then(|| {
+            let opened = (0..self.changes.len()).filter(|&f| !self.full_files.contains(&self.changes[f].file)
+                && self.folded_at_load.get(f).is_some_and(|&n| self.hidden_lines(f) < n));
+            (Place::of(&self.diff, opened, last), self.changes.clone())
+        });
         self.target = None; // file indexes change with the new list
         self.jump = None;
         if range.len() == loaded.files.len() {
@@ -1580,12 +1660,50 @@ impl State {
             self.request_map();
         }
         self.fold_loaded_files();
+        let (Some((place, old)), Some(tx)) = (place, tx) else { return };
+        let current = current.as_ref().and_then(|file| position(&self.changes, file));
+        let changes = &self.changes;
+        let now = |i: usize| old.get(i).and_then(|file| position(changes, file));
+        place.restore(&mut self.diff, now);
+        self.top = place.top.and_then(|(file, lines)| Some((now(file)?, lines)));
         // A live refresh keeps you on the file you were reading.
-        if self.diff_shown() && let (Some(file), Some(tx)) = (current, tx)
-            && let Some(i) = self.changes.iter().position(|c| c == &file).or_else(|| self.changes.iter().position(|c| c.file == file.file))
-        {
-            self.go_to(i, None, tx);
+        if self.diff_shown() {
+            self.target = current.map(|file| Target { file, line: None, seen: false });
         }
+        if self.diff_on_screen() {
+            match &self.top {
+                Some(top) => place::scroll(&mut self.diff, top, 0.0, tx),
+                // Its file is gone.
+                None => if let Some(i) = current {
+                    self.diff.scroll_to_file(i, tx);
+                },
+            }
+        }
+        self.settling = Some(0);
+        tx.wake_after_key(REFRESH_WAKE, Duration::ZERO);
+    }
+
+    fn diff_on_screen(&self) -> bool {
+        self.preview.is_none() && self.view() != View::Map
+    }
+
+    /// The frames after a live refresh, until the list says which rows show (see `NUDGES`).
+    fn finish_refresh(&mut self, tx: &mut Tx) -> bool {
+        let Some(tried) = self.settling.take() else { return false };
+        if !self.diff_on_screen() {
+            return false;
+        }
+        let Some(top) = &self.top else { return false };
+        match NUDGES.get(tried).filter(|_| self.diff.visible_rows().is_empty()) {
+            Some(&nudge) => {
+                place::scroll(&mut self.diff, top, nudge, tx);
+                self.settling = Some(tried + 1);
+                tx.wake_after_key(REFRESH_WAKE, Duration::ZERO);
+            }
+            None if tried > 0 => place::scroll(&mut self.diff, top, 0.0, tx),
+            None => return false,
+        }
+        true
     }
 
     // ---- keys ----
@@ -1658,6 +1776,11 @@ impl State {
         }
         true
     }
+}
+
+/// Where `file` is among `changes`: the same change, else the same path.
+fn position(changes: &[Change], file: &Change) -> Option<usize> {
+    changes.iter().position(|c| c == file).or_else(|| changes.iter().position(|c| c.file == file.file))
 }
 
 /// Scrolls Changes to `file`'s row, built or not. The row, not its group: an outline can be taller
@@ -1956,7 +2079,7 @@ mod tests {
     }
 
     fn session(id: &str) -> Session {
-        Session { id: id.into(), title: "t".into(), directory: "/r".into(), root: "/r".into(), workspace: None, updated: 0.0, busy: false }
+        Session { id: id.into(), title: "t".into(), directory: "/r".into(), root: "/r".into(), workspace: None, updated: 0.0, idle: 0.0, busy: false }
     }
 
     fn with_session() -> State {
@@ -1994,7 +2117,9 @@ mod tests {
         s.on_event(&event("session.tool.success", "ses_1"));
         s.on_event(&event("session.step.ended", "ses_1"));
         assert!(!s.dirty.activity && !s.dirty.diff, "a finished turn doesn't change");
-        assert!(s.dirty.turns && s.dirty.sessions, "a new turn can still appear");
+        assert!(!s.dirty.turns && s.dirty.sessions, "steps don't change the prompts");
+        s.on_event(&event("session.inbox.delivered", "ses_1"));
+        assert!(s.dirty.turns, "a delivered prompt does");
 
         s.click_turn(4, true);
         s.dirty = Dirty::default();
@@ -2013,11 +2138,87 @@ mod tests {
         s.apply_turns("ses_1", Ok(turns(2)));
         s.dirty = Dirty::default();
         s.resync();
-        assert!(s.dirty.sessions && !s.dirty.turns, "an idle session only needs the list");
+        assert!(s.dirty.sessions && !s.dirty.turns, "first only the list");
+        s.apply_sessions(Ok(vec![session("ses_1")]));
+        assert!(!s.dirty.turns && !s.dirty.diff, "nothing happened meanwhile");
+
+        // A whole turn ran during the gap, and the first list after it failed.
+        s.resync();
+        s.apply_sessions(Err("timed out".into()));
+        s.resync();
+        s.apply_sessions(Ok(vec![Session { updated: 9.0, ..session("ses_1") }]));
+        assert!(s.dirty.turns && s.dirty.activity && s.dirty.diff);
+
+        // A run that only stopped meanwhile.
+        s.dirty = Dirty::default();
+        s.resync();
+        s.apply_sessions(Ok(vec![Session { updated: 9.0, idle: 10.0, ..session("ses_1") }]));
+        assert!(s.dirty.turns && s.dirty.diff);
+
+        // A list that stops early carries the old row over, which says nothing either way.
+        s.dirty = Dirty::default();
+        s.resync();
+        s.apply_listed(Some("ses_1".into()), list(&["ses_2"], Some("timed out"), None));
+        assert!(!s.dirty.turns);
+        s.apply_listed(Some("ses_1".into()), Ok(Listed { sessions: vec![Session { updated: 12.0, ..session("ses_1") }], error: None, gone: None }));
+        assert!(s.dirty.turns && s.dirty.activity && s.dirty.diff);
+
         s.sessions[0].busy = true;
         s.dirty = Dirty::default();
         s.resync();
-        assert!(s.dirty.sessions && s.dirty.turns && s.dirty.activity && s.dirty.diff, "a busy one may have finished meanwhile");
+        assert!(s.dirty.activity && s.dirty.diff, "a busy one may have changed files meanwhile");
+    }
+
+    #[test]
+    fn reverts_and_shell_commands_refresh_the_screen() {
+        for kind in ["session.revert.staged", "session.revert.cleared", "session.revert.committed", "session.shell.ended", "session.step.failed"] {
+            assert!(EVENT_KINDS.contains(&kind), "{kind}");
+            let mut s = with_session();
+            s.apply_turns("ses_1", Ok(turns(2)));
+            s.dirty = Dirty::default();
+            s.on_event(&event(kind, "ses_1"));
+            assert!(s.dirty.activity && s.dirty.diff, "{kind}");
+            assert_eq!(s.dirty.turns, kind.contains("revert"), "{kind}");
+        }
+        // A background command can finish after a newer prompt.
+        let mut s = with_session();
+        s.apply_turns("ses_1", Ok(turns(2)));
+        s.click_turn(0, false);
+        s.dirty = Dirty::default();
+        s.on_event(&event("session.shell.ended", "ses_1"));
+        assert!(s.dirty.activity && s.dirty.diff, "an older turn");
+    }
+
+    #[test]
+    fn a_turn_steered_while_busy_keeps_refreshing() {
+        let mut s = with_session();
+        s.apply_turns("ses_1", Ok(turns(3)));
+        s.click_turn(1, false);
+        // The agent last stopped before turn 1: turns 1 and 2 are one run.
+        (s.sessions[0].busy, s.sessions[0].idle) = (true, 0.5);
+        s.dirty = Dirty::default();
+        s.on_event(&event("session.step.ended", "ses_1"));
+        assert!(s.dirty.diff);
+        // It stopped after turn 1, which is finished.
+        s.sessions[0].idle = 1.5;
+        s.dirty = Dirty::default();
+        s.on_event(&event("session.step.ended", "ses_1"));
+        assert!(!s.dirty.diff);
+        // The run's end refreshes whatever is picked, in case the list already says it stopped.
+        for kind in ["session.idle", "session.execution.succeeded"] {
+            s.dirty = Dirty::default();
+            s.on_event(&event(kind, "ses_1"));
+            assert!(s.dirty.diff, "{kind}");
+        }
+    }
+
+    #[test]
+    fn a_failed_turns_load_tries_again_on_the_next_step() {
+        let mut s = with_session();
+        s.apply_turns("ses_1", Err("timed out".into()));
+        s.dirty = Dirty::default();
+        s.on_event(&event("session.step.ended", "ses_1"));
+        assert!(s.dirty.turns);
     }
 
     #[test]
@@ -2633,7 +2834,7 @@ mod tests {
         let session = std::env::var("OPENCODE_SESSION_ID").unwrap();
         let old_dir = std::env::var("OPEN_REVIEW_ORIGINAL_DIR").unwrap();
         let ep = client::discover().unwrap();
-        let turns = model::load_turns(&ep, &session).unwrap();
+        let turns = model::load_turns(&ep, &session, &[]).unwrap();
         let first = &turns[0].id;
         let last = &turns.last().unwrap().id;
         let repo = std::env::current_dir().unwrap();
