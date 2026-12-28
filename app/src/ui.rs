@@ -790,12 +790,16 @@ fn now_header(s: &State, k: &Kit, t: &Tokens, width: f32, inset: f32) -> El {
     title.size = 15.0;
     title.weight = 600.0;
     let action = headline(a, phase);
-    header.child(row().w_full().h(30.0).pl(4.0).gap(10.0).items_center()
+    let mut status = row().w_full().h(30.0).pl(4.0).gap(10.0).items_center()
         .child(status_glyph_for(t, phase, 16.0))
         .child(text(action.clone()).font(title).color(t.text).max_lines(1).shrink().help(a.error.clone().unwrap_or(action)))
         .child(text(activity::clock(elapsed(a, live, s.now_ms))).font(k.ty.mono).color(t.text2).help(match phase { Phase::Running => "Elapsed", Phase::Unknown => "Time at the last update", _ => "Total time" }))
-        .child(text(facts.clone()).font(k.ty.small).color(t.text3).max_lines(1).shrink().help(facts))
-        .child(spacer())
+        .child(text(facts.clone()).font(k.ty.small).color(t.text3).max_lines(1).shrink().help(facts));
+    if a.worktree_history_limited && matches!(s.source, Source::Turns(..)) {
+        status = status.child(text("Worktree history incomplete").key("worktree-history-limited").font(k.ty.small_medium).color(t.text2)
+            .help("Some worktree changes exceeded the history limit. A smaller turn range may show more."));
+    }
+    header.child(status.child(spacer())
         .children(s.refresh_error().map(|error| text("Out of date").font(k.ty.small_medium).color(t.danger)
             .key("out-of-date").help(format!("Refresh failed, r retries\n{error}"))))
         .child(stage_bar(k, t, a, live, s.now_ms, (width * 0.4).min(480.0))))
@@ -1904,6 +1908,16 @@ mod tests {
         for _ in 0..2 { settle(&mut rt); } // The invisible overlay and rail go too.
         assert!(rt.state.jump.is_none());
         assert!(!rt.animating());
+    }
+
+    #[test]
+    fn shows_when_worktree_history_is_incomplete() {
+        let mut rt = long_lists(1, 1, false);
+        assert!(rt.find("worktree-history-limited").is_none());
+        rt.state.show_activity(Activity { worktree_history_limited: true, ..timeline(1) });
+        rt.invalidate();
+        settle(&mut rt);
+        assert!(rt.find("worktree-history-limited").is_some());
     }
 
     #[test]
