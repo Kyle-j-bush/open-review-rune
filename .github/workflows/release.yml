@@ -1,7 +1,7 @@
 name: Release
 
 # Builds, tests and packages Open Review (app/) on macOS, Linux and Windows, all free
-# GitHub-hosted runners. Runs on `v*` tags, which also publish a GitHub release, or by hand
+# GitHub-hosted runners, and lints macOS, which ci.yml doesn't cover. Runs on `v*` tags, which also publish a GitHub release, or by hand
 # (Actions → Release → Run workflow), which only uploads the packages as artifacts.
 # release.sh waits for CI on the exact main commit before tagging it.
 on:
@@ -69,6 +69,12 @@ jobs:
         with:
           workspace: ${{ env.DEV_DRIVE_WORKSPACE || github.workspace }}/app
           key: ${{ matrix.artifact }}-${{ matrix.os }}
+
+      # ci.yml has no macOS job, so macOS-only code is linted here.
+      - name: Clippy (macOS)
+        if: runner.os == 'macOS'
+        working-directory: app
+        run: cargo clippy --locked --all-targets -- -D warnings
 
       - name: Build and package
         working-directory: ${{ env.DEV_DRIVE_WORKSPACE || github.workspace }}

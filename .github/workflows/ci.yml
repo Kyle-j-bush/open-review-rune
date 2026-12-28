@@ -1,8 +1,8 @@
 name: CI
 
-# Quick checks on free GitHub-hosted runners: Linux and Windows Clippy for pull requests,
-# plus macOS Clippy once merged to main. Full macOS, Linux and Windows builds run only on
-# `v*` tags or by hand (release.yml).
+# Quick checks on free GitHub-hosted runners: Linux and Windows Clippy. There is no macOS job
+# here, because waiting for a macOS runner held up runs on main. release.yml lints and builds
+# macOS, on `v*` tags or by hand.
 on:
   push:
     branches: [main]
@@ -67,7 +67,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: ${{ fromJSON(github.event_name == 'pull_request' && '["ubuntu-latest", "windows-latest"]' || '["ubuntu-latest", "windows-latest", "macos-15"]') }}
+        os: [ubuntu-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     steps:
