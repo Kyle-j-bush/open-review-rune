@@ -6,6 +6,7 @@
 //! snapshots OpenCode takes around each step. It only ever reads.
 
 use std::collections::{HashMap, HashSet};
+use std::io::{BufRead, BufReader, Read};
 use std::ops::ControlFlow;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -144,41 +145,181 @@ fn commits(dir: &Path) -> Vec<(String, f64)> {
     out
 }
 
-const DIFF: [&str; 7] = ["--no-ext-diff", "--no-textconv", "--no-color", "--no-renames", "--src-prefix=a/", "--dst-prefix=b/", "-U1000000"];
+const DIFF: [&str; 8] = [
+    "--no-ext-diff",
+    "--no-textconv",
+    "--no-color",
+    "--no-renames",
+    "--src-prefix=a/",
+    "--dst-prefix=b/",
+    "--submodule=short",
+    "-U1000000",
+];
 
-/// One change per file with text to show, named relative to the checkout.
-fn changes(diff: &str) -> Vec<Change> {
-    let mut out = Vec::new();
-    // Every line of a file's text starts with a space, + or -, so this only finds headers.
-    for part in diff.split("\ndiff --git ") {
-        let Some(at) = part.find("\n--- ") else { continue }; // Binary, or only its mode changed.
-        let (head, patch) = (&part[..at], &part[at + 1..]);
-        let mut names = patch.lines().take(2).map(|l| l[4..].trim_end_matches('\t'));
-        let (Some(old), Some(new)) = (names.next(), names.next()) else { continue };
-        let Some(file) = new.strip_prefix("b/").or_else(|| old.strip_prefix("a/")) else { continue };
-        let count = |sign: char| patch.lines().skip(2).filter(|l| l.starts_with(sign)).count() as u32;
-        out.push(Change {
-            file: file.to_owned(),
-            additions: count('+'),
-            deletions: count('-'),
-            status: if head.contains("\nnew file") { Status::Added } else if head.contains("\ndeleted file") { Status::Deleted } else { Status::Modified },
-            truncated: false,
-            patch: if patch.ends_with('\n') { patch.into() } else { format!("{patch}\n").into() },
+/// No renames: the two sides name the same file, even if its name contains " b/".
+fn diff_path(line: &[u8]) -> Option<PathBuf> {
+    let pair = line.strip_prefix(b"diff --git ")?.strip_suffix(b"\n")?;
+    let (old, new) = pair.split_at(pair.len() / 2);
+    let new = new.strip_prefix(b" ")?;
+    if let Some(old) = old.strip_prefix(b"a/") {
+        return (new.strip_prefix(b"b/")? == old).then(|| git_path(old));
+    }
+    let mut quoted = old.strip_prefix(b"\"a/")?.strip_suffix(b"\"")?;
+    if new.strip_prefix(b"\"b/")?.strip_suffix(b"\"")? != quoted {
+        return None;
+    }
+    let mut path = Vec::new();
+    while let Some((&b, rest)) = quoted.split_first() {
+        quoted = rest;
+        if b != b'\\' {
+            path.push(b);
+            continue;
+        }
+        let (&escape, rest) = quoted.split_first()?;
+        quoted = rest;
+        path.push(match escape {
+            b'a' => 7,
+            b'b' => 8,
+            b't' => b'\t',
+            b'n' => b'\n',
+            b'v' => 11,
+            b'f' => 12,
+            b'r' => b'\r',
+            b'"' | b'\\' => escape,
+            b'0'..=b'3' => {
+                let digits = std::str::from_utf8(quoted.get(..2)?).ok()?;
+                quoted = &quoted[2..];
+                (escape - b'0') * 64 + u8::from_str_radix(digits, 8).ok()?
+            }
+            _ => return None,
         });
     }
-    out
+    Some(git_path(&path))
 }
 
-/// A commit never changes, so each is read once.
+fn git_path(bytes: &[u8]) -> PathBuf {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        std::ffi::OsStr::from_bytes(bytes).into()
+    }
+    #[cfg(not(unix))]
+    PathBuf::from(String::from_utf8_lossy(bytes).as_ref())
+}
+
+struct GitPatch {
+    path: PathBuf,
+    status: Status,
+    patch: Vec<u8>,
+    binary: bool,
+    truncated: bool,
+}
+
+impl GitPatch {
+    fn line(&mut self, line: &[u8], too_long: bool) {
+        if self.truncated {
+            return;
+        }
+        if self.patch.is_empty() {
+            if line.starts_with(b"new file mode ") {
+                self.status = Status::Added;
+            } else if line.starts_with(b"deleted file mode ") {
+                self.status = Status::Deleted;
+            } else if line.starts_with(b"Binary files ") {
+                self.binary = true;
+            }
+            if !line.starts_with(b"--- ") {
+                return;
+            }
+        }
+        if too_long || self.patch.len() + line.len() > MAX_DIFF {
+            self.truncated = true;
+            self.patch.clear();
+        } else {
+            self.patch.extend(line);
+        }
+    }
+
+    fn finish(self) -> Option<Change> {
+        if self.binary || self.patch.is_empty() && self.status == Status::Modified && !self.truncated {
+            return None;
+        }
+        let patch = String::from_utf8_lossy(&self.patch);
+        let count = |sign: char| patch.split('\n').skip(2).filter(|l| l.starts_with(sign)).count() as u32;
+        Some(Change {
+            file: self.path.to_string_lossy().into_owned(),
+            additions: count('+'),
+            deletions: count('-'),
+            status: self.status,
+            truncated: self.truncated,
+            patch: patch.as_ref().into(),
+        })
+    }
+}
+
+/// Read one patch stream per comparison, keeping at most one bounded file in flight.
+fn stream_diff(cmd: &mut Command, mut visit: impl FnMut(&Path, Change) -> ControlFlow<()>) -> Option<ControlFlow<()>> {
+    let mut child = cmd.arg("-p").stdout(Stdio::piped()).spawn().ok()?;
+    let mut reader = BufReader::new(child.stdout.take()?);
+    let result = (|| -> std::io::Result<ControlFlow<()>> {
+        let mut current: Option<GitPatch> = None;
+        let mut line = Vec::new();
+        loop {
+            line.clear();
+            let read = (&mut reader).take(MAX_DIFF as u64 + 1).read_until(b'\n', &mut line)?;
+            let too_long = read > MAX_DIFF;
+            if too_long && !line.ends_with(b"\n") {
+                reader.skip_until(b'\n')?;
+            }
+            if read == 0 || line.starts_with(b"diff --git ") {
+                if let Some(file) = current.take() {
+                    let path = file.path.clone();
+                    if let Some(change) = file.finish() && visit(&path, change).is_break() {
+                        return Ok(ControlFlow::Break(()));
+                    }
+                }
+                if read == 0 {
+                    return Ok(ControlFlow::Continue(()));
+                }
+                current = diff_path(&line).map(|path| GitPatch {
+                    path, status: Status::Modified, patch: Vec::new(), binary: false, truncated: false,
+                });
+            } else if let Some(file) = &mut current {
+                file.line(&line, too_long);
+            }
+        }
+    })();
+    if !matches!(result, Ok(ControlFlow::Continue(()))) {
+        let _ = child.kill();
+    }
+    let exit = child.wait().ok()?;
+    let result = result.ok()?;
+    (exit.success() || result.is_break()).then_some(result)
+}
+
+fn read_diff(cmd: &mut Command, limit: usize) -> Option<Vec<Change>> {
+    let mut changes = Vec::new();
+    let mut bytes = 0;
+    let _ = stream_diff(cmd, |_, mut change| {
+        if bytes + change.patch.len() > limit {
+            change.truncated = true;
+            change.patch = "".into();
+        }
+        bytes += change.patch.len();
+        changes.push(change);
+        ControlFlow::Continue(())
+    })?;
+    Some(changes)
+}
+
+/// A commit never changes, so each successful read is cached.
 fn commit_changes(dir: &Path, hash: &str) -> Arc<Vec<Change>> {
     static SEEN: LazyLock<Mutex<HashMap<String, Arc<Vec<Change>>>>> = LazyLock::new(Mutex::default);
     if let Some(known) = SEEN.lock().ok().and_then(|seen| seen.get(hash).cloned()) {
         return known;
     }
-    let mut args = vec!["show", "--no-show-signature", "--format="];
-    args.extend(DIFF);
-    args.push(hash);
-    let found = Arc::new(run(dir, &args).map(|diff| changes(&format!("\n{diff}"))).unwrap_or_default());
+    let Some(changes) = read_diff(git(dir).args(["show", "--no-show-signature", "--format="]).args(DIFF).arg(hash), MAX_HISTORY_PATCH_BYTES) else { return Arc::default() };
+    let found = Arc::new(changes);
     if let Ok(mut seen) = SEEN.lock() {
         if seen.len() >= 512 {
             seen.clear();
@@ -211,34 +352,49 @@ fn millis(at: std::time::SystemTime) -> Option<f64> {
 }
 
 /// Uncommitted changes to files `ours` accepts.
-fn uncommitted(dir: &Path, ours: impl Fn(&str, bool) -> bool, mut visit: impl FnMut(Change) -> ControlFlow<()>) -> ControlFlow<()> {
-    let untracked = if show_untracked(dir) { "-uall" } else { "-uno" };
-    let status = run(dir, &["status", "--ignore-submodules=all", "--porcelain", "-z", untracked, "--no-renames"]).unwrap_or_default();
-    let mut tracked = Vec::new();
-    for entry in status.split('\0').filter(|e| e.len() > 3 && e.is_char_boundary(3)) {
-        let (kind, file) = entry.split_at(3);
-        if !ours(file, kind.starts_with(['?', 'A'])) {
-            continue;
-        }
-        if kind != "?? " {
-            tracked.push(file);
-        } else if dir.join(file).symlink_metadata().is_ok_and(|m| m.is_file() && m.len() <= MAX_FILE)
-            && let Ok(text) = std::fs::read_to_string(dir.join(file))
-            && !text.contains('\0')
-        {
-            visit(work::written(file, &text, true))?;
+fn uncommitted(
+    dir: &Path,
+    ours: impl Fn(&Path, bool) -> bool,
+    mut visit: impl FnMut(&Path, Change) -> ControlFlow<()>,
+) -> ControlFlow<()> {
+    if show_untracked(dir)
+        && let Ok(out) = git(dir)
+            .args(["ls-files", "--others", "--exclude-standard", "-z"])
+            .output()
+        && out.status.success()
+    {
+        for name in out.stdout.split(|&b| b == 0).filter(|path| !path.is_empty()) {
+            let file = git_path(name);
+            if !ours(&file, true) {
+                continue;
+            }
+            let path = dir.join(&file);
+            let Ok(meta) = path.symlink_metadata() else {
+                continue;
+            };
+            let text = if meta.is_symlink() {
+                path.read_link()
+                    .map(|target| target.to_string_lossy().into_owned())
+            } else if meta.is_file() && meta.len() <= MAX_FILE {
+                std::fs::read_to_string(path)
+            } else {
+                continue;
+            };
+            if let Ok(text) = text
+                && !text.contains('\0')
+            {
+                visit(&file, work::written(&file.to_string_lossy(), &text, true))?;
+            }
         }
     }
-    if !tracked.is_empty() {
-        let mut args = vec!["--literal-pathspecs", "diff", "HEAD"];
-        args.extend(DIFF);
-        args.push("--");
-        args.extend(tracked);
-        if let Some(diff) = run(dir, &args) {
-            changes(&format!("\n{diff}")).into_iter().try_for_each(visit)?;
-        }
-    }
-    ControlFlow::Continue(())
+    let Some(base) = run(dir, &["rev-parse", "--verify", "HEAD"])
+        .or_else(|| run(dir, &["hash-object", "-t", "tree", "--stdin"]))
+    else {
+        return ControlFlow::Continue(());
+    };
+    stream_diff(git(dir).args(["diff", "--ignore-submodules=all"]).args(DIFF).arg(base.trim()), |path, change| {
+        if ours(path, change.status == Status::Added) { visit(path, change) } else { ControlFlow::Continue(()) }
+    }).unwrap_or(ControlFlow::Continue(()))
 }
 
 /// The commits a command says it made: `[branch 1a2b3c4] subject`.
@@ -463,9 +619,9 @@ fn git_writes(
         if pass == ReadPass::Selected { seen.insert(hash); }
     }
     if calls.iter().any(|c| in_pass(Some((c, false)))) {
-        uncommitted(dir, |file, new| time(file, new).filter(|at| *at <= last)
-            .and_then(|at| during(calls, dir, at, file)).is_some_and(|owner| in_pass(Some(owner))), |change| {
-            if let Some(at) = time(&change.file, change.status == Status::Added) {
+        uncommitted(dir, |file, new| changed_at(&dir.join(file), new).filter(|at| *at <= last)
+            .and_then(|at| during(calls, dir, at, &file.to_string_lossy())).is_some_and(|owner| in_pass(Some(owner))), |file, change| {
+            if let Some(at) = changed_at(&dir.join(file), change.status == Status::Added) {
                 add(during(calls, dir, at, &change.file), at, change)?;
             }
             ControlFlow::Continue(())
@@ -527,9 +683,9 @@ pub fn between_snapshots(steps: &[&Snapshots], edits: &[(PathBuf, f64)], repos: 
         let known = SEEN.lock().ok().and_then(|seen| seen.get(&key).cloned());
         let found = known.or_else(|| {
             let found = repos.iter().find_map(|repo| {
-                answer(git(repo).arg("--git-dir").arg(repo).args(["diff-tree", "-r", "-p"]).args(DIFF).arg("--end-of-options").args([&step.from, &step.to]))
+                read_diff(git(repo).arg("--git-dir").arg(repo).args(["diff-tree", "-r"]).args(DIFF).args([&step.from, &step.to]), MAX_HISTORY_PATCH_BYTES)
             })?;
-            let found = Arc::new(changes(&format!("\n{found}")));
+            let found = Arc::new(found);
             if let Ok(mut seen) = SEEN.lock() {
                 if seen.len() >= 512 {
                     seen.clear();
@@ -804,7 +960,7 @@ mod tests {
         assert_eq!(recorder::capture(&store, &wt), Some(true));
         sh(&wt, "git config status.showUntrackedFiles no; echo changed > visible; echo x > private");
         assert_eq!(recorder::capture(&store, &wt), Some(false));
-        assert!(uncommitted(&wt, |_, _| true, |_| ControlFlow::Break(())).is_continue());
+        assert!(uncommitted(&wt, |_, _| true, |_, _| ControlFlow::Break(())).is_continue());
         sh(&root, "mv ../wt ../moved; git init -q ../wt");
         assert!(recorder::worktrees(&root, &recorder::common_dir(&root).unwrap()).is_empty());
         std::fs::remove_dir_all(base).unwrap();
@@ -914,8 +1070,176 @@ mod tests {
     }
 
     #[test]
-    fn diffs_split_by_file_and_skip_binaries() {
-        let c = changes("\ndiff --git a/a b/a\nindex 1..2 100644\n--- a/a\n+++ b/a\n@@ -1 +1 @@\n-diff --git a\n+x\ndiff --git a/i.png b/i.png\nBinary files differ\ndiff --git a/gone b/gone\ndeleted file mode 100644\n--- a/gone\n+++ /dev/null\n@@ -1 +0,0 @@\n-x\n");
-        assert_eq!(c.iter().map(|c| (c.file.as_str(), c.status)).collect::<Vec<_>>(), [("a", Status::Modified), ("gone", Status::Deleted)]);
+    #[cfg(unix)]
+    fn git_changes_keep_literal_names_empty_files_and_symlinks() {
+        let base = base("literal-git-files");
+        let root = base.join("repo");
+        sh(
+            &root,
+            r#"git init -q; echo before > 'a"b'; echo before > 'a\b'; touch gone swap; ln -s missing kind; git add .; git commit -qm first
+            echo after > 'a"b'; echo after > 'a\b'; touch empty; git add empty; git rm -q gone swap
+            mkdir swap; echo new > swap/a.txt; git add swap/a.txt
+            rm kind; echo regular > kind; printf '\000' > binary; git add kind binary
+            ln -s 'a"b' link; ln -s missing dangling"#,
+        );
+        let changes = |entries: &[Change]| {
+            let mut files: Vec<_> = entries.iter().map(|c| (c.file.clone(), c.status)).collect();
+            files.sort_by(|a, b| a.0.cmp(&b.0));
+            files
+        };
+        let mut loose = Vec::new();
+        let _ = uncommitted(
+            &root,
+            |_, _| true,
+            |_, change| {
+                loose.push(change);
+                ControlFlow::Continue(())
+            },
+        );
+        let committed = [
+            ("a\"b", Status::Modified),
+            ("a\\b", Status::Modified),
+            ("empty", Status::Added),
+            ("gone", Status::Deleted),
+            ("kind", Status::Deleted),
+            ("kind", Status::Added),
+            ("swap", Status::Deleted),
+            ("swap/a.txt", Status::Added),
+        ]
+        .map(|(file, status)| (file.to_owned(), status));
+        let links = [("dangling", "missing"), ("link", "a\"b")];
+        let mut expected = committed.to_vec();
+        expected.extend(links.map(|(file, _)| (file.to_owned(), Status::Added)));
+        expected.sort_by(|a, b| a.0.cmp(&b.0));
+        assert_eq!(changes(&loose), expected);
+        for (file, target) in links {
+            let change = loose.iter().find(|c| c.file == file).unwrap();
+            assert_eq!(crate::map::sides(&change.patch).1, target);
+        }
+        sh(&root, "git commit -qam second");
+        let hash = sh(&root, "git rev-parse HEAD").output.trim().to_owned();
+        assert_eq!(changes(&commit_changes(&root, &hash)), committed);
+        std::fs::remove_dir_all(base).unwrap();
     }
+
+    #[test]
+    #[cfg(unix)]
+    fn total_diff_budget_truncates_only_later_patches() {
+        let base = base("git-diff-budget");
+        let root = base.join("repo");
+        sh(&root, "git init -q; echo old > a; echo old > b; git add .; git commit -qm first; echo new > a; echo new > b");
+        let all = read_diff(git(&root).arg("diff").args(DIFF), MAX_HISTORY_PATCH_BYTES).unwrap();
+        let bounded = read_diff(git(&root).arg("diff").args(DIFF), all[0].patch.len()).unwrap();
+        assert_eq!(bounded.len(), 2);
+        assert!(!bounded[0].truncated);
+        assert!(bounded[1].truncated && bounded[1].patch.is_empty());
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn changes_keep_non_utf8_names_and_large_file_lists() {
+        use std::os::unix::ffi::OsStrExt;
+        let base = base("git-many-paths");
+        let root = base.join("repo");
+        sh(&root, "git init -q; git commit --allow-empty -qm first");
+        let quoted = Path::new(std::ffi::OsStr::from_bytes(b"file\"\xff"));
+        let untracked = Path::new(std::ffi::OsStr::from_bytes(b"untracked\xfe"));
+        // Some filesystems refuse invalid UTF-8. The Git index can still hold those names.
+        let loose = std::fs::write(root.join(untracked), "untracked\n").is_ok();
+        for i in 0..1000 {
+            std::fs::write(root.join(format!("{i:04}-{}", "a".repeat(245))), "new\n").unwrap();
+        }
+        sh(&root, "git add -- ':!untracked*'");
+        let mut count = 0;
+        let mut saw_untracked = false;
+        let _ = uncommitted(&root, |_, _| true, |path, change| {
+            count += 1;
+            if path == untracked {
+                saw_untracked = true;
+                assert_eq!(change.file, untracked.to_string_lossy());
+            }
+            ControlFlow::Continue(())
+        });
+        assert_eq!(count, 1000 + usize::from(loose));
+        assert_eq!(saw_untracked, loose);
+
+        let blob = recorder::feed(git(&root).args(["hash-object", "-w", "--stdin"]), b"tracked\n".to_vec()).unwrap();
+        let mut entry = format!("100644 {}\t", String::from_utf8_lossy(&blob).trim()).into_bytes();
+        entry.extend_from_slice(quoted.as_os_str().as_bytes());
+        entry.push(0);
+        recorder::feed(git(&root).args(["update-index", "-z", "--index-info"]), entry).unwrap();
+        sh(&root, "git commit -qm many");
+        let hash = sh(&root, "git rev-parse HEAD").output.trim().to_owned();
+        let committed = commit_changes(&root, &hash);
+        assert_eq!(committed.len(), 1001);
+        assert!(committed.iter().any(|c| c.file == quoted.to_string_lossy()));
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn shows_staged_empty_files_before_the_first_commit() {
+        let base = base("initial-git-files");
+        let root = base.join("repo");
+        sh(&root, "git init -q; touch empty; git add empty");
+        let mut files = Vec::new();
+        let _ = uncommitted(
+            &root,
+            |_, _| true,
+            |_, change| {
+                files.push((change.file, change.status));
+                ControlFlow::Continue(())
+            },
+        );
+        assert_eq!(files, [("empty".to_owned(), Status::Added)]);
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn oversized_git_patches_do_not_hide_other_changes() {
+        let base = base("large-git-files");
+        let root = base.join("repo");
+        sh(
+            &root,
+            "git init -q; echo old > a.txt; echo before > 0-huge; git add .; git commit -qm first",
+        );
+        use std::io::Write;
+        let mut huge = std::fs::OpenOptions::new()
+            .append(true)
+            .open(root.join("0-huge"))
+            .unwrap();
+        huge.write_all(&vec![b'x'; MAX_DIFF]).unwrap();
+        drop(huge);
+        sh(&root, "echo new > a.txt");
+        let check = |files: &[Change]| {
+            assert_eq!(files.len(), 2);
+            assert!(
+                files
+                    .iter()
+                    .any(|c| c.file == "a.txt" && c.additions == 1 && !c.truncated)
+            );
+            assert!(files.iter().any(|c| c.file == "0-huge" && c.truncated));
+        };
+        let mut loose = Vec::new();
+        let _ = uncommitted(
+            &root,
+            |_, _| true,
+            |_, change| {
+                loose.push(change);
+                ControlFlow::Continue(())
+            },
+        );
+        check(&loose);
+        sh(&root, "git commit -qam second");
+        let hash = sh(&root, "git rev-parse HEAD").output.trim().to_owned();
+        assert!(
+            commit_changes(&base, &hash).is_empty(),
+            "this is not a repository"
+        );
+        check(&commit_changes(&root, &hash));
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
 }

@@ -1872,24 +1872,61 @@ fn outside_snapshot(root: &Path, patches: &[Change]) -> HashSet<String> {
         .partition(|file| root.join(file).parent().and_then(git_root) == Some(repo));
     let mut out: HashSet<String> = elsewhere.into_iter().map(str::to_owned).collect();
     // Also finds edits in a worktree under an ignored folder that has since been removed.
-    out.extend(git_ignored(root, &here).unwrap_or_default());
+    out.extend(git_ignored(root, &here));
     out
 }
 
-fn git_ignored(root: &Path, files: &[&str]) -> Option<Vec<String>> {
+fn git_ignored(root: &Path, files: &[&str]) -> Vec<String> {
+    let mut ignored = Vec::new();
+    let mut batches = vec![files];
+    let mut repo_ok = None;
+    while let Some(batch) = batches.pop() {
+        if batch.is_empty() {
+            continue;
+        }
+        let Some(out) = check_ignore(root, batch) else {
+            continue;
+        };
+        match out.status.code() {
+            Some(0) => ignored.extend(
+                out.stdout
+                    .split(|&b| b == 0)
+                    .filter(|name| !name.is_empty())
+                    .map(|name| String::from_utf8_lossy(name).into_owned()),
+            ),
+            // A path through a symlink aborts the batch. Split until that path stands alone.
+            Some(128) if batch.len() > 1 => {
+                if !*repo_ok.get_or_insert_with(|| check_ignore(root, &["."])
+                    .is_some_and(|out| matches!(out.status.code(), Some(0 | 1)))) {
+                    break;
+                }
+                let (left, right) = batch.split_at(batch.len() / 2);
+                batches.push(right);
+                batches.push(left);
+            }
+            _ => {}
+        }
+    }
+    ignored
+}
+
+fn check_ignore(root: &Path, files: &[&str]) -> Option<std::process::Output> {
     use std::io::Write;
     use std::process::Stdio;
-    if files.is_empty() {
-        return None;
-    }
-    let mut child = git(root).args(["check-ignore", "-z", "--stdin"])
-        .stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().ok()?;
-    let (mut stdin, names) = (child.stdin.take()?, files.join("\0"));
+    let mut child = git(root)
+        .args(["check-ignore", "-z", "--stdin"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .ok()?;
+    let mut stdin = child.stdin.take()?;
+    let mut names = files.join("\0");
+    names.push('\0');
     // Git answers while it reads, so write from another thread or both pipes can fill up.
     let writer = std::thread::spawn(move || stdin.write_all(names.as_bytes()));
-    let out = child.wait_with_output().ok()?;
+    let out = child.wait_with_output();
     let _ = writer.join();
-    Some(out.stdout.split(|b| *b == 0).filter(|name| !name.is_empty()).map(|name| String::from_utf8_lossy(name).into_owned()).collect())
+    out.ok()
 }
 
 fn working(ep: &Endpoint, session: &str, directory: &str, first: Option<&str>) -> Answer<Loaded> {
@@ -2804,6 +2841,26 @@ mod tests {
         s.dirty = Dirty::default();
         s.on_event(&event("session.tool.success", "ses_stranger"));
         assert!(!s.dirty.activity);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn ignored_saved_edits_survive_a_path_beyond_a_symlink() {
+        let root = std::env::current_dir()
+            .unwrap()
+            .join("target")
+            .join(format!("test-ignore-links-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        assert!(git(&root).args(["init", "-q"]).status().unwrap().success());
+        std::fs::write(root.join(".gitignore"), "ignored/\n").unwrap();
+        std::os::unix::fs::symlink("ignored", root.join("link")).unwrap();
+        for names in [
+            ["ignored/a", "link/x", "ignored/b"],
+            ["link/x", "ignored/a", "ignored/b"],
+        ] {
+            assert_eq!(git_ignored(&root, &names), ["ignored/a", "ignored/b"]);
+        }
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

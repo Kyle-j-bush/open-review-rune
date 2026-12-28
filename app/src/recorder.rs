@@ -225,7 +225,7 @@ fn line(git: &mut Command) -> Option<String> {
 }
 
 /// Runs Git with `input` from another thread, or both pipes can fill up.
-fn feed(git: &mut Command, input: Vec<u8>) -> Option<Vec<u8>> {
+pub(crate) fn feed(git: &mut Command, input: Vec<u8>) -> Option<Vec<u8>> {
     let mut child = git.stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().ok()?;
     let mut stdin = child.stdin.take()?;
     let writer = std::thread::spawn(move || stdin.write_all(&input));
