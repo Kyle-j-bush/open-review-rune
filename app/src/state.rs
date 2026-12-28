@@ -153,7 +153,7 @@ fn grew(old: &Activity, new: &Activity) -> bool {
 struct Loaded<F = Vec<FileDiff>> {
     pub changes: Vec<Change>,
     pub files: F,
-    pub marks: Vec<String>,
+    pub marks: Vec<Option<String>>,
     /// Each change's changed functions and types, read from its patch.
     pub symbols: Vec<Vec<SymbolChange>>,
     repo: Option<String>,
@@ -202,7 +202,7 @@ pub struct State {
     pub turn_pinned: bool,
     pub changes: Vec<Change>,
     /// Each change's viewed mark, computed once per load.
-    marks: Vec<String>,
+    marks: Vec<Option<String>>,
     /// Each change's changed symbols, parallel to `changes`.
     pub symbols: Vec<Vec<SymbolChange>>,
     /// Changes lists each file's changed symbols under it, as an outline (`⇧ M`).
@@ -239,7 +239,7 @@ pub struct State {
     pub activity_share: f32,
     list_width: f32,
     list_width_preview: Option<f32>,
-    list_width_saver: Option<Saver>,
+    list_width_saver: Option<Saver<String>>,
     /// Command to reopen with `o`; defaults to the latest command.
     run_pick: Option<usize>,
     pub preview: Option<Preview>,
@@ -323,7 +323,9 @@ impl State {
             .and_then(|text| text.trim().parse::<f32>().ok())
             .filter(|width| width.is_finite() && *width >= size::LIST_MIN_W)
             .unwrap_or(size::LIST_W);
-        self.list_width_saver = Saver::start(path);
+        self.list_width_saver = Saver::start(path, |path, widths| {
+            widths.last().map_or(Ok(()), |width| viewed::write_atomically(path, width))
+        });
     }
 
     pub fn finish_saving(&mut self) {
@@ -718,16 +720,16 @@ impl State {
     // ---- viewed ----
 
     pub fn is_viewed(&self, file: usize) -> bool {
-        self.marks.get(file).is_some_and(|m| self.viewed.contains(m))
+        self.marks.get(file).and_then(Option::as_deref).is_some_and(|m| self.viewed.contains(m))
     }
 
     pub fn viewed_count(&self) -> usize {
-        self.marks.iter().filter(|m| self.viewed.contains(m)).count()
+        self.marks.iter().flatten().filter(|m| self.viewed.contains(m)).count()
     }
 
     /// Flips a file's viewed mark, folds it away when viewed, and moves to the next unviewed file.
     pub fn toggle_viewed(&mut self, file: usize, tx: &mut Tx) {
-        let Some(mark) = self.marks.get(file).cloned() else { return };
+        let Some(Some(mark)) = self.marks.get(file).cloned() else { return };
         let now = self.viewed.toggle(mark);
         self.diff.set_collapsed(file, now);
         if now {
@@ -1359,7 +1361,7 @@ impl State {
 
     /// Marks `file` viewed without scrolling (fixtures and tests).
     pub fn mark_viewed_quietly(&mut self, file: usize) {
-        if let Some(mark) = self.marks.get(file).cloned()
+        if let Some(Some(mark)) = self.marks.get(file).cloned()
             && self.viewed.toggle(mark)
         {
             self.diff.set_collapsed(file, true);
@@ -1545,14 +1547,17 @@ pub fn wall_clock_ms() -> f64 {
 
 /// Parses and folds each patch and computes its viewed mark. Runs on a worker thread.
 fn prepare(scope: &str, changes: Vec<Change>) -> Loaded {
-    let files = changes
+    let files: Vec<_> = changes
         .iter()
         .map(|c| match parse_folded(&c.patch, CONTEXT_LINES).into_iter().next() {
             Some(file) => file,
             None => FileDiff::between(Some(c.file.clone()), Some(c.file.clone()), "", ""),
         })
         .collect();
-    let marks = changes.iter().map(|c| viewed::mark(scope, &c.file, &c.patch)).collect();
+    // An incomplete diff cannot distinguish a new edit from the one already reviewed.
+    let marks = changes.iter().zip(&files).map(|(c, file)| {
+        (!c.truncated && !file.binary && !file.hunks.is_empty()).then(|| viewed::mark(scope, &c.file, &c.patch))
+    }).collect();
     let symbols = changes
         .iter()
         .map(|c| {
@@ -2076,6 +2081,30 @@ mod tests {
         // The same files reloaded keep their marks; a new file order still maps by mark.
         s.show_changes(key, vec![change("b.rs"), change("c.rs")]);
         assert!(s.is_viewed(0) && !s.is_viewed(1));
+    }
+
+    #[test]
+    fn incomplete_patches_cannot_be_marked_viewed() -> Result<(), &'static str> {
+        let mut s = with_session();
+        s.apply_turns("ses_1", Ok(turns(1)));
+        let key = s.diff_key().ok_or("missing turn diff")?;
+        let missing = Change { patch: "".into(), ..change("binary.png") };
+        let binary = Change { patch: "Binary files differ\n".into(), ..change("image.png") };
+        let truncated = Change { truncated: true, ..change("large.rs") };
+        // Marks saved by earlier versions must not fold a missing or partial change.
+        for c in [&missing, &binary, &truncated] {
+            assert!(s.viewed.toggle(viewed::mark("ses_1", &c.file, &c.patch)));
+        }
+        s.show_changes(key, vec![missing, binary, truncated, change("complete.rs")]);
+        assert_eq!(s.viewed_count(), 0);
+        let mut tx = Tx::default();
+        for i in 0..4 {
+            s.toggle_viewed(i, &mut tx);
+        }
+        assert_eq!(s.viewed_count(), 1);
+        assert!(s.is_viewed(3) && s.diff.collapsed(3));
+        assert!((0..3).all(|i| !s.is_viewed(i) && !s.diff.collapsed(i)));
+        Ok(())
     }
 
     /// Folding in one pass lands on the same rows as folding file by file, whichever files are
