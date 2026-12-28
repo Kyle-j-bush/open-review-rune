@@ -127,8 +127,8 @@ impl Activity {
 #[derive(Clone, Debug, PartialEq)]
 enum Msg {
     User { id: String, time: f64, text: String },
-    Assistant { time: f64, done: Option<f64>, agent: String, model: String, parts: Vec<Part>, snapshots: Option<(String, String)> },
-    Idle { time: f64, error: Option<String> },
+    Assistant { id: String, time: f64, done: Option<f64>, agent: String, model: String, parts: Vec<Part>, snapshots: Option<(String, String)> },
+    Idle { id: String, time: f64, error: Option<String> },
     /// A background command's result is one of these: its job and when it came.
     Other { id: String, job: Option<(String, f64)> },
 }
@@ -136,8 +136,16 @@ enum Msg {
 impl Msg {
     fn id(&self) -> Option<&str> {
         match self {
-            Msg::User { id, .. } | Msg::Other { id, .. } => Some(id),
-            _ => None,
+            Msg::User { id, .. } | Msg::Assistant { id, .. } | Msg::Idle { id, .. } | Msg::Other { id, .. } => Some(id),
+        }
+    }
+
+    /// Nothing more will be written to it.
+    fn settled(&self) -> bool {
+        match self {
+            Msg::Assistant { done, parts, .. } => done.is_some()
+                && !parts.iter().any(|p| matches!(p, Part::Tool(t) if matches!(t.status.as_str(), "streaming" | "running" | "pending"))),
+            _ => true,
         }
     }
 }
@@ -362,6 +370,7 @@ fn parse_msg(m: Node<'_>) -> Msg {
                 }
             }
             Msg::Assistant {
+                id: s(m, "/id").to_owned(),
                 time,
                 done: num(m, "/time/completed"),
                 snapshots: m.pointer("/snapshot/files").and_then(|f| f.iter_array()).filter(|f| f.clone().next().is_some())
@@ -374,7 +383,7 @@ fn parse_msg(m: Node<'_>) -> Msg {
         "idle" => {
             let failed = s(m, "/outcome") == "failed";
             let why = s(m, "/error/message").lines().next().unwrap_or_default();
-            Msg::Idle { time, error: failed.then(|| if why.is_empty() { "The agent stopped with an error".to_owned() } else { why.to_owned() }) }
+            Msg::Idle { id: s(m, "/id").to_owned(), time, error: failed.then(|| if why.is_empty() { "The agent stopped with an error".to_owned() } else { why.to_owned() }) }
         }
         _ => Msg::Other {
             id: s(m, "/id").to_owned(),
@@ -604,7 +613,7 @@ fn build(msgs: &[Msg], from: &str, until: Option<&str>, root: &str) -> Activity 
                     };
                 }
             }
-            Msg::Idle { time, error } => {
+            Msg::Idle { time, error, .. } => {
                 finished = true;
                 a.end = Some(*time);
                 a.error = error.clone();
@@ -620,31 +629,77 @@ fn build(msgs: &[Msg], from: &str, until: Option<&str>, root: &str) -> Activity 
     a
 }
 
+/// A session's messages as last read, oldest first, and where the older ones continue.
+struct Seen {
+    msgs: Vec<Msg>,
+    older: Option<String>,
+}
+
+/// So a live reload only asks for what's new or can still change, not every prompt and the images
+/// attached to it again. Kept for the last few sessions on screen.
+static SEEN: LazyLock<Mutex<HashMap<String, Arc<Seen>>>> = LazyLock::new(Mutex::default);
+const SEEN_CACHED: usize = 4;
+/// The most messages one read takes, so a very long session (or a server that keeps handing
+/// out cursors) stays bounded.
+const MESSAGES_MAX: usize = 2000;
+
 /// A session's messages, oldest first. Pages back from the newest, so the latest turn (the usual
 /// pick) is the cheapest. Stops at message `from`, and says where the older ones continue.
+/// Without `from` it reads them all.
 fn messages(ep: &Endpoint, session: &str, from: Option<&str>) -> Result<(Vec<Msg>, Option<String>), String> {
-    let (msgs, next) = pages(ep, session, None, from)?;
-    if let Some(id) = from && !msgs.iter().any(|m| m.id() == Some(id)) {
-        return Err("Turn outside available message history".into());
+    let key = format!("{}\n{session}", ep.url);
+    let seen = from.and_then(|_| SEEN.lock().ok()?.get(&key).cloned());
+    let (msgs, next) = pages(ep, session, None, from, seen.as_deref())?;
+    if let Some(id) = from {
+        if !msgs.iter().any(|m| m.id() == Some(id)) {
+            return Err("Turn outside available message history".into());
+        }
+        if let Ok(mut cache) = SEEN.lock() {
+            if cache.len() >= SEEN_CACHED && !cache.contains_key(&key) {
+                cache.clear();
+            }
+            cache.insert(key, Arc::new(Seen { msgs: msgs.clone(), older: next.clone() }));
+        }
     }
     Ok((msgs, next))
 }
 
-fn pages(ep: &Endpoint, session: &str, cursor: Option<&str>, from: Option<&str>) -> Result<(Vec<Msg>, Option<String>), String> {
-    let base = format!("/api/session/{}/message?limit=50", encode(session));
-    let mut path = cursor.map_or_else(|| format!("{base}&order=desc"), |c| format!("{base}&cursor={}", encode(c)));
-    let mut msgs = Vec::new();
+fn pages(ep: &Endpoint, session: &str, cursor: Option<&str>, from: Option<&str>, seen: Option<&Seen>) -> Result<(Vec<Msg>, Option<String>), String> {
+    let base = format!("/api/session/{}/message?limit=", encode(session));
+    // Everything up to the first message still being written is as it will stay. A revert only
+    // drops messages from the end, so meeting one of those ends the reading.
+    let known: HashMap<&str, usize> = seen.iter().flat_map(|s| s.msgs.iter().take_while(|m| m.settled()).enumerate())
+        .filter_map(|(i, m)| Some((m.id()?, i))).collect();
+    let mut largest = 50;
+    // Usually little is new: start small, so what's already here isn't sent again.
+    let mut limit = if known.is_empty() { largest } else { 2 };
+    let mut cursor = cursor.map(str::to_owned);
+    let mut seen = seen;
+    // Newest first until the end.
+    let mut msgs: Vec<Msg> = Vec::new();
     let mut rest = None;
-    // A cap keeps a very long session (or a server that keeps handing out cursors) bounded.
-    for _ in 0..40 {
-        let (page, next) = parse_page(&ep.get(&path)?)?;
-        let done = page.is_empty() || from.is_some_and(|id| page.iter().any(|m| m.id() == Some(id)));
-        rest = next.filter(|_| !page.is_empty());
-        msgs.extend(page);
+    while msgs.len() < MESSAGES_MAX {
+        let (page, next) = parse_page(&crate::model::get_messages(ep, &base, cursor.as_deref(), &mut limit, &mut largest)?)?;
+        let empty = page.is_empty();
+        rest = next.filter(|_| !empty);
+        for msg in page {
+            if let Some(&i) = msg.id().and_then(|id| known.get(id))
+                && let Some(seen) = seen.take()
+            {
+                // The rest of the page is in there too. An older `from` may not be, so the
+                // check below reads on from where it ends.
+                msgs.extend(seen.msgs[..=i].iter().rev().cloned());
+                rest = seen.older.clone();
+                break;
+            }
+            msgs.push(msg);
+        }
+        let found = from.is_some_and(|id| msgs.iter().any(|m| m.id() == Some(id)));
         match &rest {
-            Some(cursor) if !done => path = format!("{base}&cursor={}", encode(cursor)),
+            Some(next) if !found => cursor = Some(next.clone()),
             _ => break,
         }
+        limit = (limit * 2).min(largest);
     }
     msgs.reverse();
     Ok((msgs, rest))
@@ -804,7 +859,7 @@ pub fn load_activity(ep: &Endpoint, session: &str, from: &str, until: Option<&st
     let mut jobs = job_ends(&msgs);
     let earlier = cached(Some(format!("{}\n{session}\n{from}\n{root}\n{}", ep.url, jobs.len())), || {
         let mut all = match &older {
-            Some(cursor) => pages(ep, session, Some(cursor), None)?.0,
+            Some(cursor) => pages(ep, session, Some(cursor), None, None)?.0,
             None => Vec::new(),
         };
         all.extend(before);
@@ -1086,6 +1141,46 @@ mod tests {
         ]},
         {"id":"msg_u","type":"user","time":{"created":10},"text":"go"}
     ]}"#;
+
+    #[test]
+    fn a_reload_reads_back_only_to_what_it_has_already_seen() {
+        let (ep, asked) = serve(|path| {
+            let step = |id: &str, done: bool| format!(r#"{{"id":"{id}","type":"assistant","time":{{"created":2{}}}}}"#, if done { r#","completed":3"# } else { "" });
+            let user = || r#"{"id":"msg_1","type":"user","time":{"created":1},"text":"go"}"#.to_owned();
+            let page = |newest_first: &[String]| format!(r#"{{"data":[{}],"cursor":{{"next":"c"}}}}"#, newest_first.join(","));
+            match path {
+                p if p.ends_with("limit=50&order=desc") => page(&[step("msg_3", false), step("msg_2", true), user()]),
+                p if p.ends_with("limit=2&order=desc") => page(&[step("msg_4", false), step("msg_3", true)]),
+                p if p.ends_with("limit=4&cursor=c") => page(&[step("msg_2", true), user()]),
+                _ => r#"{"data":[]}"#.to_owned(),
+            }
+        });
+        let ids = |msgs: &[Msg]| msgs.iter().filter_map(|m| m.id().map(str::to_owned)).collect::<Vec<_>>();
+        assert_eq!(ids(&messages(&ep, "ses_seen", Some("msg_1")).unwrap().0), ["msg_1", "msg_2", "msg_3"]);
+        asked.lock().unwrap().clear();
+        let (msgs, _) = messages(&ep, "ses_seen", Some("msg_1")).unwrap();
+        assert_eq!(ids(&msgs), ["msg_1", "msg_2", "msg_3", "msg_4"]);
+        // msg_3 was still being written, so it's read again; msg_2 and the prompt come from before.
+        assert_eq!(asked.lock().unwrap().len(), 2, "asked: {asked:?}");
+    }
+
+    #[test]
+    fn a_reload_reads_past_what_it_has_seen_for_an_older_turn() {
+        let (ep, asked) = serve(|path| {
+            let user = |n: u32| format!(r#"{{"id":"msg_{n}","type":"user","time":{{"created":{n}}},"text":"go"}}"#);
+            let page = |m: String, next: &str| format!(r#"{{"data":[{m}],"cursor":{{"next":"{next}"}}}}"#);
+            match path {
+                p if p.ends_with("&order=desc") => page(user(2), "c2"),
+                p if p.ends_with("&cursor=c2") => page(user(1), "c1"),
+                _ => r#"{"data":[]}"#.to_owned(),
+            }
+        });
+        messages(&ep, "ses_older", Some("msg_2")).unwrap();
+        asked.lock().unwrap().clear();
+        let (msgs, _) = messages(&ep, "ses_older", Some("msg_1")).unwrap();
+        assert_eq!(msgs.iter().filter_map(Msg::id).collect::<Vec<_>>(), ["msg_1", "msg_2"]);
+        assert_eq!(asked.lock().unwrap().len(), 2, "asked: {asked:?}");
+    }
 
     /// A background call completes at once, so only the subagent itself says whether it's done.
     #[test]

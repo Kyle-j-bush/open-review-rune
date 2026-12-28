@@ -1310,7 +1310,7 @@ fn diff_pane(s: &State, cx: &mut Cx<State>, k: &Kit, t: &Tokens, width: f32, det
         .key(s.edit_pick.map_or_else(|| "diff".to_owned(), |i| format!("edit-diff-{i}")))
         .look(theme::diff_look(k))
         .fold_row(FoldRow::Summary)
-        .header_height(28.0)
+        .header_height(crate::place::HEADER_H)
         .file_header(move |s: &State, file, collapsed| file_header(s, &header_k, &header_t, file, collapsed, fade))
         .decorate_row(move |s: &State, meta, row| {
             let row = gap_bar(s, &gap_k, &gap_t, meta, row);
@@ -2140,6 +2140,169 @@ mod tests {
             assert!(listed(&rt, 90), "outline {outline}: an unbuilt row");
             type_key(&mut rt, "v");
             assert!(rt.state.current_file() == 91 && listed(&rt, 91), "outline {outline}: v");
+        }
+    }
+
+    /// A file of `n` numbered lines with `added` lines inserted after the given ones, as OpenCode
+    /// sends it: one patch with the whole text.
+    fn edited(file: &str, n: u32, added: &[(u32, &str)]) -> Change {
+        let mut body = String::new();
+        for line in 1..=n {
+            body.push_str(&format!(" line {line}\n"));
+            for (_, text) in added.iter().filter(|(after, _)| *after == line) {
+                body.push_str(&format!("+{text}\n"));
+            }
+        }
+        let new = n + added.len() as u32;
+        let patch = format!("--- a/{file}\n+++ b/{file}\n@@ -1,{n} +1,{new} @@\n{body}");
+        Change { file: file.into(), patch: patch.into(), additions: added.len() as u32, deletions: 0, status: crate::model::Status::Modified, truncated: false }
+    }
+
+    /// The old-side number of each line on screen.
+    fn on_screen(rt: &rune::Runtime<State>) -> Vec<Option<u32>> {
+        rt.state.diff.visible_rows().map(|r| rt.state.diff.row_meta(r).and_then(|m| m.old_line)).collect()
+    }
+
+    #[test]
+    fn a_live_refresh_keeps_the_readers_place() {
+        use rune_kit::diff::{Expand, LineRange, LineRef, Side};
+        let changes = |added: &[(u32, &str)], other: &str| {
+            vec![edited("a.rs", 400, added), edited("b.rs", 40, &[(20, other)])]
+        };
+        let first: &[(u32, &str)] = &[(20, "one"), (200, "two"), (380, "three")];
+        let mut s = demo();
+        s.show_changes(s.diff_key().unwrap(), changes(first, "x"));
+        let mut rt = rune::Runtime::new(s, view, (1360.0, 860.0), rune::Env { system_dark: false, scale: 1.0 });
+        settle(&mut rt);
+        // As the app does it: the new diff is drawn, then the next frames poll.
+        let refresh = |rt: &mut rune::Runtime<State>, changes: Vec<Change>| {
+            rt.poll = None;
+            rt.update(|s, tx| s.refresh_changes(changes, tx));
+            rt.frame(FRAME);
+            rt.poll = Some(|s, _, tx| s.poll(tx));
+            settle(rt);
+        };
+        // Open twenty lines of the range between the first two changes, read down there, and
+        // select two lines.
+        let line = |n| LineRef::new(Side::Old, n);
+        rt.update(|s, _| s.diff.expand(0, 1, Expand::Down));
+        settle(&mut rt);
+        rt.update(|s, tx| s.diff.scroll_to_line(0, line(36), tx));
+        settle(&mut rt);
+        rt.update(|s, _| s.diff.set_selection(Some(LineRange { file: 0, start: line(37), end: line(38) })));
+        settle(&mut rt);
+        let (before, hidden) = (on_screen(&rt), rt.state.hidden_lines(0));
+        assert!(before.contains(&Some(36)), "{before:?}");
+
+        // Another file changes, then lines are added above, then again with no frame drawn between.
+        let more: &[(u32, &str)] = &[(5, "zero"), (20, "one"), (200, "two"), (380, "three")];
+        for (added, other) in [(first, "y"), (more, "y"), (more, "z")] {
+            refresh(&mut rt, changes(added, other));
+            assert_eq!(on_screen(&rt), before, "{other}");
+            let selected = rt.state.diff.selection().map(|r| (r.file, r.start, r.end));
+            assert_eq!(selected, Some((0, line(37), line(38))));
+            assert_eq!(rt.state.current_file(), 0);
+        }
+        // The new change at the top folds more of the file; what was opened is still open.
+        assert!(rt.state.diff.row_of_line(0, Side::Old, 40).is_some());
+        assert!(rt.state.hidden_lines(0) <= hidden, "{} {hidden}", rt.state.hidden_lines(0));
+
+        // The diff and the activity can both replace the files before the next frame.
+        let newer: &[(u32, &str)] = &[(3, "early"), (5, "zero"), (20, "one"), (200, "two"), (380, "three")];
+        rt.poll = None;
+        rt.update(|s, tx| {
+            s.refresh_changes(changes(newer, "z"), tx);
+            s.refresh_changes(changes(newer, "w"), tx);
+        });
+        rt.frame(FRAME);
+        rt.poll = Some(|s, _, tx| s.poll(tx));
+        settle(&mut rt);
+        assert_eq!(on_screen(&rt), before);
+
+        // The line itself is gone: back to the header.
+        refresh(&mut rt, vec![edited("a.rs", 10, &[(5, "short")]), edited("b.rs", 40, &[(20, "z")])]);
+        assert_eq!(rt.state.diff.visible_rows().start, 0);
+    }
+
+    /// Undoing the middle of three edits merges the folded ranges on both sides of it.
+    #[test]
+    fn a_line_in_a_merged_range_stays_under_the_reader() {
+        use rune_kit::diff::{Expand, LineRef, Side};
+        let changes = |middle: bool, other: &str| {
+            let added: &[(u32, &str)] = if middle { &[(20, "one"), (1500, "two"), (2980, "three")] } else { &[(20, "one"), (2980, "three")] };
+            let more: Vec<(u32, &str)> = (1..60).map(|i| (i, other)).collect();
+            vec![edited("a.rs", 3000, added), edited("b.rs", 60, &more)]
+        };
+        // Twenty lines after the middle change (read there), then the lines of that change itself.
+        for (opened, at) in [(true, 1510), (false, 1499)] {
+            let mut s = demo();
+            s.show_changes(s.diff_key().unwrap(), changes(true, "x"));
+            let mut rt = rune::Runtime::new(s, view, (1360.0, 860.0), rune::Env { system_dark: false, scale: 1.0 });
+            rt.poll = Some(|s, _, tx| s.poll(tx));
+            settle(&mut rt);
+            if opened {
+                rt.update(|s, _| s.diff.expand(0, 2, Expand::Down));
+                settle(&mut rt);
+            }
+            rt.update(|s, tx| s.diff.scroll_to_line(0, LineRef::new(Side::Old, at), tx));
+            settle(&mut rt);
+            let row = |rt: &rune::Runtime<State>| on_screen(rt).iter().position(|&l| l == Some(at));
+            let before = row(&rt);
+            assert!(before.is_some(), "{at}");
+            // The second changes no line numbers in the file being read.
+            for other in ["x", "y"] {
+                rt.update(|s, tx| s.refresh_changes(changes(false, other), tx));
+                settle(&mut rt);
+                // Within a row: the fold bar that was above it is gone.
+                assert!(row(&rt).zip(before).is_some_and(|(a, b)| a.abs_diff(b) <= 1), "{at} {other} {:?} {before:?}", row(&rt));
+            }
+        }
+    }
+
+    #[test]
+    fn a_whole_range_opened_stays_open() {
+        use rune_kit::diff::Expand;
+        let changes = |other: &str| vec![edited("a.rs", 3000, &[(20, "one"), (1500, "two")]), edited("b.rs", 9, &[(3, other)])];
+        let mut s = demo();
+        s.show_changes(s.diff_key().unwrap(), changes("x"));
+        let mut rt = rune::Runtime::new(s, view, (1360.0, 860.0), rune::Env { system_dark: false, scale: 1.0 });
+        rt.poll = Some(|s, _, tx| s.poll(tx));
+        settle(&mut rt);
+        rt.update(|s, _| s.diff.expand(0, 1, Expand::All));
+        settle(&mut rt);
+        let rows = rt.state.diff.row_count();
+        rt.update(|s, tx| s.refresh_changes(changes("y"), tx));
+        settle(&mut rt);
+        assert_eq!((rt.state.diff.row_count(), rt.state.diff.hidden(0, 1)), (rows, Some(0)));
+    }
+
+    /// Edits below the view change how many rows there are, but none on screen.
+    #[test]
+    fn edits_below_the_view_one_after_another_keep_the_readers_place() {
+        use rune_kit::diff::{LineRef, Side};
+        let changes = |below: u32| {
+            let a: Vec<(u32, &str)> = (1..8).map(|i| (i * 40, "a")).collect();
+            let b: Vec<(u32, &str)> = (1..below).map(|i| (i, "b")).collect();
+            vec![edited("a.rs", 400, &a), edited("b.rs", 40, &b)]
+        };
+        let mut s = demo();
+        s.show_changes(s.diff_key().unwrap(), changes(6));
+        let mut rt = rune::Runtime::new(s, view, (1360.0, 860.0), rune::Env { system_dark: false, scale: 1.0 });
+        settle(&mut rt);
+        rt.update(|s, tx| s.diff.scroll_to_line(0, LineRef::new(Side::Old, 80), tx));
+        settle(&mut rt);
+        let before = on_screen(&rt);
+        assert!(!before.is_empty());
+        // The last adds a file at the very end, the only way the rows before it all stay.
+        let mut added = changes(7);
+        added.push(edited("c.rs", 9, &[(3, "c")]));
+        for (step, list) in [changes(8), changes(10), changes(7), added, changes(7)].into_iter().enumerate() {
+            rt.poll = None;
+            rt.update(|s, tx| s.refresh_changes(list, tx));
+            rt.frame(FRAME);
+            rt.poll = Some(|s, _, tx| s.poll(tx));
+            settle(&mut rt);
+            assert_eq!(on_screen(&rt), before, "{step}");
         }
     }
 
