@@ -13,8 +13,10 @@
 
 mod checkout;
 
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ops::Range;
+use std::rc::Rc;
 
 use rune_kit::syntax::{Highlighter, Paint, Syntax, lang_for_path};
 
@@ -126,6 +128,8 @@ pub struct Map {
     pub edges: Vec<Edge>,
     pub users: Vec<User>,
     pub(crate) checkout: HashMap<At, About>,
+    /// For each risky signature change, the parts of the old and new signature that differ.
+    pub words: HashMap<At, [Vec<Range<usize>>; 2]>,
     /// Changed files with no symbols to show: docs, config, other languages.
     pub other: Vec<String>,
 }
@@ -553,10 +557,67 @@ pub fn build_in(changes: &[Change], symbols: &[Vec<SymbolChange>], root: Option<
     for (c, i) in unclear {
         map.cards[c].items[i].unclear = true;
     }
+    for (c, card) in map.cards.iter().enumerate() {
+        for (i, item) in card.items.iter().enumerate() {
+            let change = &item.change;
+            if change.breaking() && change.delta != Delta::Removed && let (Some(old), Some(new)) = (&change.old, &change.new) {
+                map.words.insert((c, i), changed_words(old, new));
+            }
+        }
+    }
     if let Some(root) = root {
         checkout::extend(&mut map, root, changes, &nodes, &passed);
     }
     map
+}
+
+/// Names and numbers whole, everything else a character at a time.
+fn tokens(sig: &str) -> Vec<Range<usize>> {
+    let mut out: Vec<Range<usize>> = Vec::new();
+    let mut in_word = false;
+    for (i, c) in sig.char_indices() {
+        let word = c.is_alphanumeric() || c == '_';
+        match out.last_mut() {
+            Some(last) if word && in_word => last.end = i + c.len_utf8(),
+            _ => out.push(i..i + c.len_utf8()),
+        }
+        in_word = word;
+    }
+    out
+}
+
+/// The parts of each signature the other doesn't have.
+fn changed_words(old: &str, new: &str) -> [Vec<Range<usize>>; 2] {
+    let (a, b) = (tokens(old), tokens(new));
+    if a.len() * b.len() > 250_000 {
+        let (a, b) = rune_kit::diff::word_diff(old, new);
+        return [a.into_iter().collect(), b.into_iter().collect()];
+    }
+    // Longest common subsequence, from the end so the walk below goes forward.
+    let mut best = vec![vec![0u32; b.len() + 1]; a.len() + 1];
+    for i in (0..a.len()).rev() {
+        for j in (0..b.len()).rev() {
+            best[i][j] = if old[a[i].clone()] == new[b[j].clone()] { best[i + 1][j + 1] + 1 } else { best[i + 1][j].max(best[i][j + 1]) };
+        }
+    }
+    let mut out = [Vec::new(), Vec::new()];
+    let mark = |ranges: &mut Vec<Range<usize>>, at: &Range<usize>| match ranges.last_mut() {
+        Some(last) if last.end == at.start => last.end = at.end,
+        _ => ranges.push(at.clone()),
+    };
+    let (mut i, mut j) = (0, 0);
+    while i < a.len() || j < b.len() {
+        if i < a.len() && j < b.len() && old[a[i].clone()] == new[b[j].clone()] {
+            (i, j) = (i + 1, j + 1);
+        } else if j == b.len() || (i < a.len() && best[i + 1][j] >= best[i][j + 1]) {
+            mark(&mut out[0], &a[i]);
+            i += 1;
+        } else {
+            mark(&mut out[1], &b[j]);
+            j += 1;
+        }
+    }
+    out
 }
 
 /// A symbol that isn't on a card, and what it uses now.
@@ -613,39 +674,163 @@ struct Place<'a> {
 /// Which changed symbol a name means.
 enum Found {
     One(At),
-    /// It could be any of these.
-    Unclear(Vec<At>),
+    /// It could be any of these: the file's own, and the ones every file sees.
+    Unclear(Vec<At>, Option<Rc<Pool>>),
     None,
+}
+
+/// The changed symbols other files see that one way of writing a name could mean.
+struct Pool {
+    /// Indexes into [`Named::list`].
+    items: Vec<usize>,
+    /// Already marked unclear, so a common name costs its namesakes once, not once per use.
+    marked: Cell<bool>,
+}
+
+/// The changed symbols sharing one short name, grouped by what a use of it can tell apart, so a
+/// name such as `new` in every file isn't compared with each of them at each use.
+#[derive(Default)]
+struct Named<'a> {
+    list: Vec<(At, &'a Node)>,
+    by_file: HashMap<String, Vec<usize>>,
+    /// Methods, and the rest.
+    methods: Vec<usize>,
+    free: Vec<usize>,
+    by_owner: HashMap<&'a str, Vec<usize>>,
+    /// Those no type or module in their name owns, also by their file's module.
+    loose: Vec<usize>,
+    loose_by_module: HashMap<String, Vec<usize>>,
+    /// The non-methods by their file's module, and by its letters and digits alone.
+    free_by_module: HashMap<String, Vec<usize>>,
+    free_by_plain: HashMap<String, Vec<usize>>,
+    /// By side, the name as written, and the type `Self` stands for.
+    pools: RefCell<HashMap<(usize, String, String), Rc<Pool>>>,
+}
+
+fn plain(name: &str) -> String {
+    name.chars().filter(char::is_ascii_alphanumeric).map(|c| c.to_ascii_lowercase()).collect()
+}
+
+/// Whether other files see it at all.
+fn exported(n: &Node, side: usize) -> bool {
+    n.open[side].is_some_and(|open| open || n.lang != Lang::Rust)
+}
+
+/// Whether `r`, written in `owner`'s code, can mean `n` of the file at `home`.
+fn answers(n: &Node, r: &str, owner: &str, home: &str, passed: &HashMap<&str, HashSet<String>>) -> bool {
+    let method = n.method();
+    if let Some((head, _)) = r.rsplit_once("::") {
+        let wanted = if head == "Self" { owner } else { head };
+        n.name.rsplit("::").nth(1).map_or_else(|| matches!(head, "crate" | "super" | "self") || module(home) == head, |o| o == wanted)
+    } else if let Some((head, _)) = r.split_once('.') {
+        // `x.name()` is a method. `design.name()` is the one in design.py, and `SessionBlob.name()`
+        // the one in session/blob.ts.
+        if head.is_empty() { method } else { !method && in_module(home, head, n.lang) && !passed.get(home).is_some_and(|p| p.contains(head)) }
+    } else {
+        n.lang == Lang::Go || !method
+    }
+}
+
+impl<'a> Named<'a> {
+    fn add(&mut self, at: At, n: &'a Node, home: &str) {
+        let i = self.list.len();
+        self.list.push((at, n));
+        self.by_file.entry(home.to_owned()).or_default().push(i);
+        match n.name.rsplit("::").nth(1) {
+            Some(owner) => self.by_owner.entry(owner).or_default().push(i),
+            None => {
+                self.loose.push(i);
+                self.loose_by_module.entry(module(home).to_owned()).or_default().push(i);
+            }
+        }
+        if n.method() {
+            self.methods.push(i);
+        } else {
+            self.free.push(i);
+            self.free_by_module.entry(module(home).to_owned()).or_default().push(i);
+            self.free_by_plain.entry(plain(module(home))).or_default().push(i);
+        }
+    }
+
+    fn has_file(&self, path: &str) -> bool {
+        self.by_file.contains_key(path)
+    }
+
+    fn pool(&self, r: &str, owner: &str, place: &Place, cards: &[Card], side: usize) -> Rc<Pool> {
+        let owner = if r.starts_with("Self::") { owner } else { "" };
+        let key = (side, r.to_owned(), owner.to_owned());
+        if let Some(pool) = self.pools.borrow().get(&key) {
+            return pool.clone();
+        }
+        let group = |map: &HashMap<String, Vec<usize>>, name: &str| map.get(name).cloned().unwrap_or_default();
+        let mut maybe = if let Some((head, _)) = r.rsplit_once("::") {
+            let mut out = self.by_owner.get(if head == "Self" { owner } else { head }).cloned().unwrap_or_default();
+            out.extend(if matches!(head, "crate" | "super" | "self") { self.loose.clone() } else { group(&self.loose_by_module, head) });
+            out
+        } else if let Some((head, _)) = r.split_once('.') {
+            if head.is_empty() {
+                self.methods.clone()
+            } else {
+                let mut out = group(&self.free_by_module, head);
+                if head.starts_with(|c: char| c.is_ascii_uppercase()) {
+                    let head = plain(head);
+                    for i in 0..=head.len() {
+                        out.extend(group(&self.free_by_plain, &head[i..]));
+                    }
+                }
+                out
+            }
+        } else if place.lang == Lang::Go {
+            (0..self.list.len()).collect()
+        } else {
+            self.free.clone()
+        };
+        maybe.sort_unstable();
+        maybe.dedup();
+        maybe.retain(|&i| {
+            let (at, n) = self.list[i];
+            exported(n, side) && answers(n, r, owner, &cards[at.0].path, place.passed)
+        });
+        let pool = Rc::new(Pool { items: maybe, marked: Cell::new(false) });
+        self.pools.borrow_mut().insert(key, pool.clone());
+        pool
+    }
+
+    /// Every candidate in an unclear match, leaving out a pool already marked.
+    fn unclear(&self, local: Vec<At>, pool: Option<Rc<Pool>>) -> impl Iterator<Item = At> {
+        let shared = pool.filter(|p| !p.marked.replace(true)).map(|p| p.items.iter().map(|&i| self.list[i].0).collect::<Vec<_>>());
+        local.into_iter().chain(shared.into_iter().flatten())
+    }
 }
 
 /// Finds what `r`, a name from `uses`, means at `place`. `named` are the changed symbols with that
 /// short name.
-fn find(r: &str, uses: &Uses, place: &Place, named: &[(At, &Node)], cards: &[Card], side: usize) -> Found {
+fn find(r: &str, uses: &Uses, place: &Place, named: &Named, cards: &[Card], side: usize) -> Found {
     let home = |at: At| cards[at.0].path.as_str();
     let (path, short) = (place.path, short_name(r));
-    let mut fits: Vec<(At, &Node)> = named.iter().copied().filter(|(at, n)| {
-        let method = n.method();
-        n.open[side].is_some_and(|open| open || n.lang != Lang::Rust || home(*at) == path) && if let Some((head, _)) = r.rsplit_once("::") {
-            let owner = if head == "Self" { place.name.rsplit("::").nth(1).unwrap_or(head) } else { head };
-            n.name.rsplit("::").nth(1).map_or_else(|| matches!(head, "crate" | "super" | "self") || module(home(*at)) == head, |o| o == owner)
-        } else if let Some((head, _)) = r.split_once('.') {
-            // `x.name()` is a method. `design.name()` is the one in design.py, and `SessionBlob.name()`
-            // the one in session/blob.ts.
-            if head.is_empty() { method } else { !method && in_module(home(*at), head, n.lang) && !place.passed.get(home(*at)).is_some_and(|p| p.contains(head)) }
-        } else {
-            n.lang == Lang::Go || !method
-        }
+    let owner = r.rsplit_once("::").map_or("", |(head, _)| place.name.rsplit("::").nth(1).unwrap_or(head));
+    // The file's own, private ones too.
+    let local: Vec<usize> = named.by_file.get(path).into_iter().flatten().copied().filter(|&i| {
+        let n = named.list[i].1;
+        n.open[side].is_some() && answers(n, r, owner, path, place.passed)
     }).collect();
     // The file's own comes before another file's.
-    if !r.contains(['.', ':']) && place.lang != Lang::Go {
-        if fits.iter().any(|(at, _)| home(*at) == path) {
-            fits.retain(|(at, _)| home(*at) == path);
-        } else if place.imports.is_some_and(|i| !i.is_empty() && !i.contains(short)) {
-            return Found::None;
-        }
-    }
-    let all = || Found::Unclear(fits.iter().map(|x| x.0).collect());
-    let &[(at, n)] = &fits[..] else { return if fits.is_empty() { Found::None } else { all() } };
+    let own_first = !r.contains(['.', ':']) && place.lang != Lang::Go;
+    let pool = if own_first && !local.is_empty() {
+        None
+    } else if own_first && place.imports.is_some_and(|i| !i.is_empty() && !i.contains(short)) {
+        return Found::None;
+    } else {
+        Some(named.pool(r, owner, place, cards, side))
+    };
+    let count = local.len() + pool.as_ref().map_or(0, |p| p.items.len() - local.iter().filter(|&&i| exported(named.list[i].1, side)).count());
+    let locals = || local.iter().map(|&i| named.list[i].0).collect();
+    let only = match count {
+        0 => return Found::None,
+        1 => local.first().or_else(|| pool.as_ref()?.items.first()).map(|&i| named.list[i]),
+        _ => None,
+    };
+    let Some((at, n)) = only else { return Found::Unclear(locals(), pool) };
     if r.starts_with('.') || place.lang == Lang::Go {
         // `text.as_str()` is far more often the standard one than a changed `Unit::as_str`, and
         // another crate's method is a coincidence, unless the caller also names the type.
@@ -653,10 +838,10 @@ fn find(r: &str, uses: &Uses, place: &Place, named: &[(At, &Node)], cards: &[Car
         let everyday = COMMON.contains(&short) || method && (STD_METHODS.contains(&short) || package(path) != package(home(at)));
         let owner = n.name.rsplit("::").nth(1);
         if everyday && (COMMON.contains(&short) || !uses.keys().any(|r| Some(short_name(r)) == owner)) {
-            return all();
+            return Found::Unclear(vec![at], None);
         }
     } else if !r.contains(['.', ':']) && COMMON.contains(&short) && home(at) != path {
-        return all();
+        return Found::Unclear(vec![at], None);
     }
     Found::One(at)
 }
@@ -682,7 +867,6 @@ fn in_module(path: &str, head: &str, lang: Lang) -> bool {
         return true;
     }
     // TypeScript namespaces go by a longer name: `SessionBlob` for `session/blob.ts`.
-    let plain = |s: &str| s.chars().filter(char::is_ascii_alphanumeric).map(|c| c.to_ascii_lowercase()).collect::<String>();
     lang == Lang::Script && head.starts_with(|c: char| c.is_ascii_uppercase()) && plain(head).ends_with(&plain(name))
 }
 
@@ -702,9 +886,9 @@ fn passed_on(path: &str, side: &Side) -> impl Iterator<Item = String> {
 /// `passed` the namespaces it only passes on.
 fn links(changes: &[Change], cards: &[Card], nodes: &[Vec<Option<Node>>], others: &[Other], imported: &HashMap<&str, HashSet<String>>, passed: &HashMap<&str, HashSet<String>>) -> (Vec<Edge>, Vec<User>, BTreeSet<At>) {
     let all = || nodes.iter().enumerate().flat_map(|(c, items)| items.iter().enumerate().filter_map(move |(i, n)| Some(((c, i), n.as_ref()?))));
-    let mut by_name: HashMap<(Lang, &str), Vec<(At, &Node)>> = HashMap::new();
+    let mut by_name: HashMap<(Lang, &str), Named> = HashMap::new();
     for (at, n) in all() {
-        by_name.entry((n.lang, short_name(&n.name))).or_default().push((at, n));
+        by_name.entry((n.lang, short_name(&n.name))).or_default().add(at, n, &cards[at.0].path);
     }
     // A symbol that couldn't be read has no known links.
     let mut unclear: BTreeSet<At> = nodes.iter().enumerate()
@@ -717,7 +901,7 @@ fn links(changes: &[Change], cards: &[Card], nodes: &[Vec<Option<Node>>], others
             let Some(named) = by_name.get(&(lang, short_name(r))) else { continue };
             match find(r, uses, &place, named, cards, side) {
                 Found::One(to) => { out.entry(to).and_modify(|x: &mut u32| *x = line.min(*x)).or_insert(line); }
-                Found::Unclear(any) => unclear.extend(any),
+                Found::Unclear(local, pool) => unclear.extend(named.unclear(local, pool)),
                 Found::None => {}
             }
         }
@@ -1313,6 +1497,17 @@ mod tests {
     }
 
     #[test]
+    fn only_the_words_that_differ_are_marked() {
+        let (old, new) = ("pub fn next(&mut self) -> Duration", "pub fn next(&mut self, roll: f32) -> Option<Duration>");
+        let [a, b] = changed_words(old, new);
+        assert!(a.is_empty(), "{a:?}");
+        assert_eq!(b.iter().map(|r| &new[r.clone()]).collect::<String>(), ", roll: f32Option<>");
+        let [a, b] = changed_words("fn load(id: u32)", "fn load(id: u64)");
+        assert_eq!([a, b].concat(), [12..15, 12..15], "a type's whole name, not its digits");
+        changed_words("fn é(ü: u8)", "fn è(ü: u16)"); // cuts between characters
+    }
+
+    #[test]
     fn a_symbol_ends_where_its_body_does() {
         let patch = "@@ -1,4 +1,7 @@\n pub fn a() {\n-    old(\"}\");\n+    // }\n+    if x {\n+        new();\n+    }\n }\n fn b() {}\n";
         let c = change("a.rs", patch);
@@ -1785,5 +1980,33 @@ mod tests {
         }
         println!("{} files, {} cards, {} symbols, {} links; median {:.1} ms, worst {:.1} ms", changes.len(), map.cards.len(),
             map.cards.iter().map(|c| c.items.len()).sum::<usize>(), map.edges.len(), times[25], times[49]);
+    }
+
+    /// The same short names in every file: each use picks out only what it can mean.
+    #[test]
+    fn many_namesakes_link_only_where_the_use_can_tell() {
+        let rust = |name: &str, uses: &str| {
+            let body = format!("pub struct {name};\nimpl {name} {{\n    pub fn new() {{}}\n}}\nfn run() {{}}\npub fn go_{name}() {{\n{uses}}}\n");
+            let n = body.lines().count() as u32;
+            let patch = format!("@@ -0,0 +1,{n} @@\n{}", body.lines().map(|l| format!("+{l}\n")).collect::<String>());
+            Change { file: format!("src/{}.rs", name.to_lowercase()), patch: patch.into(), additions: n, deletions: 0, status: Status::Added, truncated: false }
+        };
+        let changes = [rust("Aa", "    Bb::new();\n    run();\n    Self::new();\n"), rust("Bb", "    x.new();\n"), rust("Cc", "    Bb::new();\n")];
+        let symbols: Vec<_> = changes.iter().map(|c| crate::symbols::changed_symbols(&c.file, &c.patch)).collect();
+        let map = build(&changes, &symbols);
+        let name = |(c, i): At| format!("{} {}", map.cards[c].path, map.cards[c].items[i].change.name);
+        let mut links: Vec<_> = map.edges.iter().filter(|e| e.to.0 != e.from.0 || name(e.from).contains("go_Aa")).map(|e| format!("{} > {}", name(e.from), name(e.to))).collect();
+        links.sort();
+        // Another file's private `run` is out of reach, and `x.new()` can't tell which `new`.
+        assert_eq!(links, [
+            "src/aa.rs go_Aa > src/aa.rs run",
+            "src/aa.rs go_Aa > src/bb.rs Bb",
+            "src/aa.rs go_Aa > src/bb.rs Bb::new",
+            "src/cc.rs go_Cc > src/bb.rs Bb",
+            "src/cc.rs go_Cc > src/bb.rs Bb::new",
+        ]);
+        let unclear: Vec<_> = map.cards.iter().enumerate().flat_map(|(c, card)| (0..card.items.len()).map(move |i| (c, i)))
+            .filter(|&at| map.item(at).is_some_and(|i| i.unclear)).map(name).collect();
+        assert_eq!(unclear, ["src/aa.rs Aa::new", "src/bb.rs Bb::new", "src/cc.rs Cc::new"]);
     }
 }

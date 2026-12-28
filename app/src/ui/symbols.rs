@@ -81,7 +81,8 @@ impl Shape {
 
 /// Digits the file's line-number column reserves: four, or more for longer numbers.
 pub fn digits(symbols: &[SymbolChange]) -> usize {
-    symbols.iter().map(|c| c.line.to_string().len()).max().unwrap_or(0).max(MIN_DIGITS)
+    let longest = symbols.iter().map(|c| c.line).max().and_then(u32::checked_ilog10).map_or(0, |n| n as usize + 1);
+    longest.max(MIN_DIGITS)
 }
 
 /// After the path in the diff's file header, `:17 · Backoff::next` or `old :12 · run`: the
@@ -145,7 +146,7 @@ pub fn guide_start(t: &Tokens, row_h: f32) -> El {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn symbol_row(k: &Kit, t: &Tokens, file: usize, i: usize, change: &Change, c: &SymbolChange, on: bool, last: bool, digits: usize) -> El {
+pub fn symbol_row(k: &Kit, t: &Tokens, file: usize, i: usize, change: &Change, c: &SymbolChange, on: bool, last: bool, digits: usize) -> El {
     let shape = Shape::of(c, change.status == Status::Added);
     let h = shape.height();
     let mono = sized(k.ty.mono);
@@ -222,7 +223,7 @@ fn symbol_row(k: &Kit, t: &Tokens, file: usize, i: usize, change: &Change, c: &S
     }
     // Keep the target in view with its file above it when the pane has room (the file first,
     // then the row, so a short pane favours the row).
-    let (file_key, row_key) = (super::file_row_key(file, &change.file), format!("symbol-{file}-{i}"));
+    let (file_key, row_key) = (format!("file-group-{file}/file-head"), format!("symbol-{file}-{i}"));
     r.on_press(move |s: &mut State, tx: &mut Tx| {
         s.jump_to_symbol(file, line, old_side, tx);
         tx.scroll_into_view_in("files", file_key.clone());
@@ -230,41 +231,72 @@ fn symbol_row(k: &Kit, t: &Tokens, file: usize, i: usize, change: &Change, c: &S
     })
 }
 
-/// How tall `rows` is, without building it.
-pub fn rows_height(change: &Change, symbols: &[SymbolChange]) -> f32 {
-    if symbols.is_empty() {
-        return 0.0;
-    }
-    let note = if change.truncated { NOTE_H } else { 0.0 };
-    note + symbols.iter().map(|c| Shape::of(c, change.status == Status::Added).height()).sum::<f32>()
+/// A row of Changes: a file, then with the outline on, a note for a partial patch and each symbol.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Line {
+    File(usize),
+    Note(usize),
+    Symbol(usize, usize),
 }
 
-/// The rows under `change`'s file row: a note for a partial patch, then each symbol.
-pub fn rows(k: &Kit, t: &Tokens, file: usize, change: &Change, symbols: &[SymbolChange], current: Option<(usize, LineRef)>) -> Vec<El> {
-    if symbols.is_empty() {
-        return Vec::new();
+/// Which row each file starts at. Changes lists symbols as rows of their own, so a file with
+/// thousands of them only builds those near the view.
+pub struct Outline {
+    /// Each file's first row, then the number of rows.
+    starts: Vec<usize>,
+    /// Whether each file's note comes before its symbols.
+    notes: Vec<bool>,
+    /// Digits each file's line numbers need.
+    digits: Vec<usize>,
+}
+
+impl Outline {
+    /// `symbols` gives each of `changes` the ones to list.
+    pub fn new<'a>(changes: &[Change], symbols: impl Fn(usize) -> &'a [SymbolChange]) -> Outline {
+        let (mut starts, mut notes, mut digits_of) = (vec![0], Vec::with_capacity(changes.len()), Vec::with_capacity(changes.len()));
+        for (i, change) in changes.iter().enumerate() {
+            let symbols = symbols(i);
+            let note = change.truncated && !symbols.is_empty();
+            starts.push(starts[i] + 1 + usize::from(note) + symbols.len());
+            notes.push(note);
+            digits_of.push(digits(symbols));
+        }
+        Outline { starts, notes, digits: digits_of }
     }
-    let on = selected(current, file, symbols);
-    let digits = digits(symbols);
-    let mut out = Vec::with_capacity(symbols.len() + 1);
-    if change.truncated {
-        let [g, _] = guide(t, NOTE_H, false);
-        out.push(
-            row()
-                .w_full()
-                .h(NOTE_H)
-                .pl(32.0)
-                .items_center()
-                .help("OpenCode sent part of this file, so some symbols may be missing")
-                .child(text("From the part OpenCode sent").font(sized(k.ty.small)).color(t.text3).max_lines(1).shrink())
-                .child(g),
-        );
+
+    pub fn rows(&self) -> usize {
+        self.starts.last().copied().unwrap_or(0)
     }
-    let n = symbols.len();
-    for (i, c) in symbols.iter().enumerate() {
-        out.push(symbol_row(k, t, file, i, change, c, on == Some(i), i + 1 == n, digits));
+
+    pub fn line(&self, row: usize) -> Line {
+        let file = self.starts.partition_point(|&at| at <= row).saturating_sub(1);
+        match row - self.starts.get(file).copied().unwrap_or(0) {
+            0 => Line::File(file),
+            1 if self.notes.get(file) == Some(&true) => Line::Note(file),
+            n => Line::Symbol(file, n - 1 - usize::from(self.notes.get(file) == Some(&true))),
+        }
     }
-    out
+
+    pub fn digits(&self, file: usize) -> usize {
+        self.digits.get(file).copied().unwrap_or(MIN_DIGITS)
+    }
+}
+
+pub const fn note_height() -> f32 {
+    NOTE_H
+}
+
+/// The note over a partly read file's symbols.
+pub fn note_row(k: &Kit, t: &Tokens) -> El {
+    let [g, _] = guide(t, NOTE_H, false);
+    row()
+        .w_full()
+        .h(NOTE_H)
+        .pl(32.0)
+        .items_center()
+        .help("OpenCode sent part of this file, so some symbols may be missing")
+        .child(text("From the part OpenCode sent").font(sized(k.ty.small)).color(t.text3).max_lines(1).shrink())
+        .child(g)
 }
 
 /// The outline is on and no file has a symbol it could read.
