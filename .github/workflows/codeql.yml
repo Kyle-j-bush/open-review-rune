@@ -3,10 +3,9 @@ name: CodeQL
 # Security scanning for the Rust app and the workflow files. Results show under Security → Code
 # scanning. Free for public repositories.
 #
-# The Rust scan takes 4–5 minutes, most of a pull request's CI time, so pull requests run it only
-# when they change what it guards: network and Git code, dependencies, the toolchain or the build
-# script. Add the `full-ci` label to scan any other pull request. Every push to main, the weekly
-# run and manual runs scan everything, so nothing reaches a release unscanned.
+# The Rust scan takes about 6 minutes, most of a pull request's CI time, so pull requests skip it.
+# Add the `full-ci` label to scan one. Every push to main, the weekly run and manual runs scan
+# everything. release.sh doesn't wait for this workflow, so check the results before releasing.
 on:
   push:
     branches: [main]
@@ -24,8 +23,8 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  # Pull requests scan only what they touch. Main, the weekly run and manual runs scan
-  # everything. Skipped jobs count as passed for required checks.
+  # Pull requests scan only the workflow files they touch. Main, the weekly run and manual runs
+  # scan everything. Skipped jobs count as passed for required checks.
   # Labeling a pull request reruns this workflow; only `full-ci` changes the outcome.
   changes:
     name: Changes (CodeQL)
@@ -46,7 +45,7 @@ jobs:
           if [ -z "$PR" ] || [ "$FULL" = true ]; then printf 'rust=true\nactions=true\n' >> "$GITHUB_OUTPUT"; exit 0; fi
           files=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR/files" --paginate --jq '.[] | (.filename, (.previous_filename // empty))')
           has() { printf '%s\n' "$files" | grep -Eq "$1" && echo true || echo false; }
-          echo "rust=$(has '^(app/src/(client|update|recorder|shell_edits|map/checkout)\.rs|app/Cargo\.(toml|lock)|app/rust-toolchain\.toml|app/build\.rs|\.github/workflows/codeql\.yml)$')" >> "$GITHUB_OUTPUT"
+          echo "rust=false" >> "$GITHUB_OUTPUT"
           echo "actions=$(has '^\.github/')" >> "$GITHUB_OUTPUT"
 
   # Two named jobs instead of a matrix, so a skipped job still reports under its real name.

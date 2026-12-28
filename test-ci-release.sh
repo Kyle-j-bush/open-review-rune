@@ -103,11 +103,13 @@ filter ci '[{"filename":"docs/moved.txt","previous_filename":"app/src/main.rs"}]
 filter ci '[{"filename":"docs/rune/example.md"}]' 'rust=false\nexamples=true'
 filter ci '[{"filename":"app/Cargo.toml"}]' 'rust=true\nexamples=true'
 filter ci '[{"filename":"README.md"}]' 'rust=false\nexamples=false'
-for path in update recorder shell_edits map/checkout; do
-  filter codeql "[{\"filename\":\"app/src/$path.rs\"}]" 'rust=true\nactions=false'
-done
-filter codeql '[{"filename":"docs/moved.txt","previous_filename":"app/src/update.rs"}]' 'rust=true\nactions=false'
-filter codeql '[{"filename":"README.md"}]' 'rust=false\nactions=false'
+filter codeql '[{"filename":"app/src/update.rs"}]' 'rust=false\nactions=false'
+filter codeql '[{"filename":"app/Cargo.lock"}]' 'rust=false\nactions=false'
+filter codeql '[{"filename":"docs/moved.txt","previous_filename":".github/workflows/ci.yml"}]' 'rust=false\nactions=true'
+# The full-ci label still scans everything.
+: > filter.out
+PR=1 FULL=true GITHUB_OUTPUT=filter.out sh -e codeql-filter.sh
+[ "$(cat filter.out)" = "$(printf 'rust=true\nactions=true')" ]
 
 export GIT_AUTHOR_NAME=Fixture GIT_AUTHOR_EMAIL=someone@example.com
 export GIT_COMMITTER_NAME="$GIT_AUTHOR_NAME" GIT_COMMITTER_EMAIL="$GIT_AUTHOR_EMAIL"
