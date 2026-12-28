@@ -1,5 +1,5 @@
 name: Set up Rust
-description: Installs the toolchain from app/rust-toolchain.toml and restores the Cargo cache.
+description: Installs the workspace's pinned toolchain and restores the Cargo cache.
 
 inputs:
   workspace:
@@ -31,7 +31,7 @@ runs:
 
     # Only main saves caches. Pull requests and tags restore main's, so they don't evict it
     # from the 10 GB Actions cache with copies nobody else can read.
-    - uses: Swatinem/rust-cache@v2
+    - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       with:
         workspaces: ${{ inputs.workspace }}
         key: ${{ inputs.key }}

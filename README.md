@@ -8,7 +8,7 @@ Open Review is an independent project and is not affiliated with Anomaly.
 
 ## Get started
 
-Start OpenCode, then open Open Review. It finds your running session automatically. [Download a release](../../releases) for macOS (Apple Silicon), Linux (x86_64, Wayland), or Windows (x86_64). New macOS releases are signed and notarized; older macOS downloads and Windows builds may still show an OS warning.
+Start OpenCode, then open Open Review. It finds your running session automatically. [Download a release](../../releases) for macOS (Apple Silicon), Linux (x86_64, Wayland), or Windows (x86_64). Current Linux builds require glibc 2.39 or later (Ubuntu 24.04 or newer). New macOS releases are signed and notarized; older macOS downloads and Windows builds may still show an OS warning.
 
 To run from source with Rust installed, run `sh review.sh` from the repository root. To try it with sample data, run `sh review.sh --scene demo`.
 
