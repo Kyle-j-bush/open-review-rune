@@ -125,6 +125,33 @@ fn status_glyph(k: &Kit, t: &Tokens, status: Status) -> El {
     }
 }
 
+/// What a file's row shows, said after its name: `, Modified, 3 added, 2 removed, API risk`.
+fn spoken_facts(status: Status, additions: u32, deletions: u32, risk: bool) -> String {
+    let word = match status {
+        Status::Added => "Added",
+        Status::Deleted => "Deleted",
+        Status::Modified => "Modified",
+    };
+    let risk = if risk { ", API risk" } else { "" };
+    format!(", {word}, {additions} added, {deletions} removed{risk}")
+}
+
+/// Arrows move among the controls inside the element keyed `scope`, and stop at its ends rather
+/// than change turns.
+fn arrows_within(el: El, scope: &'static str) -> El {
+    el.on_key(move |_: &mut State, ev, tx| {
+        if ev.mods.cmd || ev.mods.ctrl || ev.mods.alt || ev.mods.shift {
+            return false;
+        }
+        match ev.key {
+            Key::Up | Key::Left => tx.focus_previous_in(scope, true),
+            Key::Down | Key::Right => tx.focus_next_in(scope, true),
+            _ => return false,
+        }
+        true
+    })
+}
+
 /// How strongly a row is selected: only the pane with the keys gets the strong style.
 #[derive(Clone, Copy, PartialEq)]
 enum Sel {
@@ -152,6 +179,7 @@ fn list_row(key: String, t: &Tokens, height: f32, sel: Sel, rail: bool) -> El {
         .radius(if rail { 0.0 } else { 4.0 })
         .fill(fill)
         .hover_fill(if sel == Sel::None { t.hover } else { fill })
+        .focus_ring(2.0, -2.0, t.accent)
         .child(bar)
 }
 
@@ -408,6 +436,9 @@ fn turn_list(s: &State, k: &Kit, t: &Tokens) -> El {
         list = list.child(
             list_row("source-working".into(), t, size::ROW_H, if working { Sel::Quiet } else { Sel::None }, false)
                 .role("button")
+                .focusable(true)
+                .press_on_return()
+                .checked(working)
                 .label("Uncommitted changes")
                 .help("Uncommitted Git changes  u")
                 .child(el().size(16.0, 16.0).center().child(icon(&ic::BRANCH, 14.0).color(t.text2)))
@@ -423,6 +454,9 @@ fn turn_list(s: &State, k: &Kit, t: &Tokens) -> El {
         list = list.child(
             list_row("source-all".into(), t, size::ROW_H, if all { Sel::Quiet } else { Sel::None }, false)
                 .role("button")
+                .focusable(true)
+                .press_on_return()
+                .checked(all)
                 .label("All turns")
                 .help("Select all turns  a")
                 .child(el().size(16.0, 16.0).center().child(icon(&ic::BULLET_LIST, 14.0).color(t.text2)))
@@ -448,6 +482,9 @@ fn turn_list(s: &State, k: &Kit, t: &Tokens) -> El {
         list = list.child(
             list_row(format!("turn-{}", turn.id), t, size::ROW_H, if selected { Sel::Quiet } else { Sel::None }, selected && range)
                 .role("button")
+                .focusable(true)
+                .press_on_return()
+                .checked(selected)
                 .label(format!("Turn {}: {}", i + 1, turn.prompt))
                 .help(turn.prompt.clone())
                 .child(tabular(text(format!("#{}", i + 1)).font(k.ty.mono).color(t.text3)).w(28.0))
@@ -1139,14 +1176,22 @@ fn file_row(s: &State, k: &Kit, t: &Tokens, i: usize, change: &Change, sel: Sel,
             scale = scale.child(el().w_frac(lines as f32 / largest).h_full().fill(color));
         }
     }
+    let risk = file_symbols(s, i).iter().any(|c| c.breaking());
+    let mut spoken = change.file.clone() + &spoken_facts(change.status, change.additions, change.deletions, risk);
+    if viewed {
+        spoken.push_str(", viewed");
+    }
     let mut r = list_row(file_row_key(i, &change.file), t, size::FILE_ROW_H, sel, false)
         .hover_fill(if sel == Sel::None { Color::TRANSPARENT } else { t.selected })
         .hover_group_pointer()
         .role("button")
-        .label(change.file.clone())
+        .focusable(true)
+        .press_on_return()
+        .label(spoken)
         .help(change.file.clone())
         .child(status_glyph(k, t, change.status))
         .child(label)
+        .children(viewed.then(|| icon(&ic::CHECK_SMALL, 14.0).color(t.text2).help("Viewed")))
         .child(api_risk(k, t, file_symbols(s, i)))
         .child(col().items_end().child(counts(k, t, change.additions, change.deletions)).child(scale))
         .on_press(move |s: &mut State, tx: &mut Tx| s.go_to_file(i, tx));
@@ -1223,6 +1268,9 @@ fn gap_bar(s: &State, k: &Kit, t: &Tokens, meta: DiffRowMeta, plain: El) -> El {
         .hover_fill(t.hover)
         .cursor(Cursor::Pointer)
         .role("button")
+        .focusable(true)
+        .press_on_return()
+        .focus_ring(2.0, -2.0, t.accent)
         .label(words.clone())
         .child(icon(&ic::EXPAND, 14.0).color(t.text2))
         .child(text(words).font(k.ty.small_medium).color(t.text2));
@@ -1987,7 +2035,7 @@ mod tests {
         let mut rt = long_lists(200, 1, true);
         assert!(rt.find("symbol-60-0").is_none());
         let press = |key: rune::Key| rune::KeyEvent { key, mods: rune::Mods::default() };
-        for _ in 0..100 {
+        for _ in 0..150 {
             rt.key(press(rune::Key::Tab));
             rt.frame(FRAME);
         }
@@ -2004,6 +2052,65 @@ mod tests {
 
     fn type_key(rt: &mut rune::Runtime<State>, key: &str) {
         press(rt, rune::Key::Text(key.into()));
+    }
+
+    /// The label of the control with keyboard focus, which is what a screen reader says.
+    fn focused_label(rt: &rune::Runtime<State>) -> Option<String> {
+        let tree = rt.accessibility_tree();
+        tree.nodes.iter().find(|(id, _)| *id == tree.focus).and_then(|(_, n)| n.label().map(str::to_owned))
+    }
+
+    fn tab_stops(rt: &mut rune::Runtime<State>) -> Vec<String> {
+        (0..120).filter_map(|_| {
+            press(rt, rune::Key::Tab);
+            focused_label(rt)
+        }).collect()
+    }
+
+    fn labels(rt: &rune::Runtime<State>) -> Vec<(String, Option<rune::a11y::Toggled>)> {
+        rt.accessibility_tree().nodes.iter().filter_map(|(_, n)| Some((n.label()?.to_owned(), n.toggled()))).collect()
+    }
+
+    #[test]
+    fn tab_reaches_file_rows_turn_rows_and_folded_lines() {
+        let mut rt = long_lists(3, 1, false);
+        rt.on_key = Some(|s, ev, tx| s.on_key(ev, tx));
+        let stops = tab_stops(&mut rt);
+        assert!(stops.iter().any(|k| k.starts_with("src/f1.rs,")), "{stops:?}");
+
+        let mut s = State::new(crate::viewed::Viewed::in_memory());
+        crate::fixture::linked(&mut s);
+        let mut rt = laid_out(s);
+        settle(&mut rt);
+        rt.on_key = Some(|s, ev, tx| s.on_key(ev, tx));
+        type_key(&mut rt, "t");
+        let turn = format!("Turn 1: {}", rt.state.turns[0].prompt);
+        let stops = tab_stops(&mut rt);
+        assert!(stops.contains(&turn), "{stops:?}");
+
+        // A folded bar opens from the keyboard.
+        press(&mut rt, rune::Key::Escape);
+        let bar = "Show 5 unchanged lines";
+        assert!((0..120).any(|_| {
+            press(&mut rt, rune::Key::Tab);
+            focused_label(&rt).as_deref() == Some(bar)
+        }));
+        press(&mut rt, rune::Key::Enter);
+        assert!(!labels(&rt).iter().any(|l| l.0 == bar));
+    }
+
+    #[test]
+    fn viewed_files_and_the_selected_turn_are_spoken() {
+        let mut rt = long_lists(3, 1, false);
+        rt.state.mark_viewed_quietly(1);
+        rt.invalidate();
+        settle(&mut rt);
+        let files: Vec<_> = labels(&rt).into_iter().map(|l| l.0).filter(|l| l.starts_with("src/f")).collect();
+        assert!(files.contains(&"src/f0.rs, Modified, 1 added, 1 removed".to_owned()));
+        assert!(files.contains(&"src/f1.rs, Modified, 1 added, 1 removed, viewed".to_owned()));
+        click(&mut rt, "turn-picker-button");
+        let turns: Vec<_> = labels(&rt).into_iter().filter(|l| l.0.starts_with("Turn ")).collect();
+        assert!(turns.iter().any(|l| l.1 == Some(rune::a11y::Toggled::True)), "{turns:?}");
     }
 
     /// The whole file row is inside the Changes pane.

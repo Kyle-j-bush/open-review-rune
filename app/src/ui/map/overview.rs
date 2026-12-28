@@ -14,7 +14,7 @@ use crate::map::{FileChange, Map};
 use crate::model::Status;
 use crate::state::State;
 use crate::theme::Tokens;
-use crate::ui::{counts, spacer, split_path, status_glyph};
+use crate::ui::{counts, spacer, split_path, spoken_facts, status_glyph};
 
 const TILE_MIN_W: f32 = 136.0;
 const TILE_MAX_W: f32 = 360.0;
@@ -137,17 +137,14 @@ fn tile(s: &State, k: &Kit, t: &Tokens, map: &Map, i: usize, [w, h]: [f32; 2], o
     let card = f.card.and_then(|c| map.cards.get(c));
     let patch = if s.map.stale { s.file_by_path(&f.path) } else { Some(f.patch) };
     let (gone, viewed) = (f.status == Status::Deleted, patch.is_some_and(|i| s.is_viewed(i)));
-    let (word, fill) = match f.status {
-        Status::Added => ("Added", t.added_bg),
-        Status::Deleted => ("Deleted", t.deleted_bg),
-        Status::Modified => ("Modified", t.raised),
+    let fill = match f.status {
+        Status::Added => t.added_bg,
+        Status::Deleted => t.deleted_bg,
+        Status::Modified => t.raised,
     };
     let risks = card.map_or(0, |c| c.risks());
     let what = card.map(summary);
-    let mut label = format!("{}, {word}, {} added, {} removed", f.path, f.additions, f.deletions);
-    if risks > 0 {
-        label.push_str(", API risk");
-    }
+    let mut label = f.path.clone() + &spoken_facts(f.status, f.additions, f.deletions, risks > 0);
     if viewed {
         label.push_str(", viewed");
     }
