@@ -26,6 +26,8 @@ security unlock-keychain -p "$keychain_password" "$keychain"
 security import "$tmp/certificate.p12" -k "$keychain" -P "$MACOS_CERTIFICATE_PASSWORD" -T /usr/bin/codesign
 rm "$tmp/certificate.p12"
 security set-key-partition-list -S apple-tool:,apple: -s -k "$keychain_password" "$keychain" >/dev/null
+# codesign on macOS 15 only finds identities in listed keychains. Deleting the keychain unlists it.
+security list-keychains -d user | xargs security list-keychains -d user -s "$keychain"
 
 identity=$(security find-identity -v -p codesigning "$keychain" |
   awk '/"Developer ID Application:/{id=$2; n++} END {if (n == 1) print id; else exit 1}') ||
