@@ -852,6 +852,7 @@ impl State {
         self.go_to(file, None, tx);
         self.jump = Some(Jump { id: tx.frame_id(), end: None, opacity: rune::Live::new(1.0), fade_at: None });
         self.show_on_map(file, None, tx);
+        reveal_in_list(file, tx);
     }
 
     /// Brings `file` into view on the Map beside the diff, with the details of the symbol you went
@@ -920,8 +921,12 @@ impl State {
 
     /// Next or previous change (`n`/`p`); the file it lands in becomes current.
     fn step_hunk(&mut self, forward: bool, tx: &mut Tx) {
+        let from = self.current_file();
         if self.diff.next_hunk(forward, tx) {
             let file = self.diff.visible_file();
+            if file != from {
+                reveal_in_list(file, tx);
+            }
             self.jump = None;
             self.target = Some(Target { file, line: None, seen: false });
             self.show_on_map(file, None, tx);
@@ -978,7 +983,9 @@ impl State {
         let was = self.view();
         self.map.open = view != View::Diff && !self.changes.is_empty();
         if view == View::Diff {
-            self.sidebar_hidden = false;
+            if std::mem::take(&mut self.sidebar_hidden) {
+                reveal_current_when_shown(tx);
+            }
             self.preview = None;
         }
         if self.map.open {
@@ -1016,6 +1023,10 @@ impl State {
 
     pub fn toggle_sidebar(&mut self, tx: &mut Tx) {
         self.sidebar_hidden = !self.sidebar_hidden;
+        // A hidden list can't scroll, so catch up with the file reached meanwhile.
+        if !self.sidebar_hidden {
+            reveal_current_when_shown(tx);
+        }
         self.resized(tx);
     }
 
@@ -1543,6 +1554,16 @@ impl State {
         if ev.mods.cmd || ev.mods.ctrl || ev.mods.alt {
             return self.diff_shown() && self.diff.key(ev, tx);
         }
+        // An open Project or Session menu has the keys: arrows move in it, and the review behind
+        // stays put. Unhandled keys still reach Rune, so Tab and Enter work.
+        if matches!(self.picker, Some(Picker::Project | Picker::Session)) && ev.key != Key::Escape {
+            match ev.key {
+                Key::Up => tx.focus_previous_in("picker-menu", true),
+                Key::Down => tx.focus_next_in("picker-menu", true),
+                _ => return false,
+            }
+            return true;
+        }
         match &ev.key {
             Key::Up => self.step_turn(true, ev.mods.shift),
             Key::Down => self.step_turn(false, ev.mods.shift),
@@ -1597,6 +1618,20 @@ impl State {
         }
         true
     }
+}
+
+/// Scrolls Changes to `file`'s row, built or not. The row, not its group: an outline can be taller
+/// than the list, and revealing all of it could leave the file's name off screen.
+fn reveal_in_list(file: usize, tx: &mut Tx) {
+    tx.scroll_into_view_in("files", format!("file-group-{file}/file-head"));
+}
+
+/// [`reveal_in_list`] for a list coming back. A hidden list can't scroll: the first layout read
+/// runs before the change that shows it, the second once it's laid out.
+fn reveal_current_when_shown(tx: &mut Tx) {
+    tx.read_layout("files", |_: &mut State, _, tx| {
+        tx.read_layout("files", |s: &mut State, _, tx| reveal_in_list(s.current_file(), tx));
+    });
 }
 
 pub fn wall_clock_ms() -> f64 {
