@@ -22,7 +22,9 @@ pub struct Call {
     pub session: String,
     /// It's the session's own agent, not a subagent.
     pub main: bool,
-    /// When the model began writing it, which names it within its session.
+    /// The tool call's ID.
+    pub id: String,
+    /// When the model began writing it.
     pub start: f64,
     /// When it really started.
     pub ran: f64,
@@ -85,7 +87,7 @@ pub fn is_scratch(file: &Path) -> bool {
 }
 
 /// Canonicalize the surviving part of a path so aliases like /tmp still match a removed worktree.
-fn gone_path(path: &Path) -> Option<PathBuf> {
+pub fn gone_path(path: &Path) -> Option<PathBuf> {
     path.ancestors().find_map(|p| {
         let parent = p.canonicalize().ok()?;
         Some(parent.join(path.strip_prefix(p).ok()?))
@@ -93,7 +95,7 @@ fn gone_path(path: &Path) -> Option<PathBuf> {
 }
 
 /// Resolves `.` and `..` without touching the disk, which may no longer have the path.
-fn clean(path: &Path) -> PathBuf {
+pub fn clean(path: &Path) -> PathBuf {
     let mut out = PathBuf::new();
     for part in path.components() {
         match part {
@@ -649,8 +651,8 @@ impl WorktreeHistory {
         self.patch_bytes += change.patch.len();
         let file = dir.join(&change.file).to_string_lossy().into_owned();
         let patch = Change { file, ..change };
-        let (session, call, shared) = owner.map_or_else(Default::default, |(call, shared)| (call.session.clone(), call.start, shared));
-        self.writes.push(Write { session, call, at, change: patch, exact, recorded: false, shared });
+        let (session, id, call, shared) = owner.map_or_else(Default::default, |(call, shared)| (call.session.clone(), call.id.clone(), call.start, shared));
+        self.writes.push(Write { session, id, call, at, change: patch, exact, recorded: false, shared });
         ControlFlow::Continue(())
     }
 }
@@ -703,7 +705,7 @@ pub fn between_snapshots(steps: &[&Snapshots], edits: &[(PathBuf, f64)], repos: 
             }
             let file = file.to_string_lossy().into_owned();
             let write = Write {
-                session: call.session.clone(), call: call.start, at: step.at,
+                session: call.session.clone(), id: call.id.clone(), call: call.start, at: step.at,
                 change: Change { file, ..change.clone() }, exact: true, recorded: false, shared: false,
             };
             // Two agents' steps can both span one change.
@@ -731,7 +733,22 @@ mod tests {
             .output().unwrap();
         assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
         let output = String::from_utf8_lossy(&out.stdout).into_owned();
-        Call { session: "ses_1".into(), main: false, start, ran: start, end: now(), dir: dir.to_owned(), command: script.to_owned(), output }
+        Call { session: "ses_1".into(), id: String::new(), main: false, start, ran: start, end: now(), dir: dir.to_owned(), command: script.to_owned(), output }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_symlink_to_the_session_folder_is_not_another_checkout() {
+        let base = std::env::current_dir().unwrap().join(format!("target/symlinked-root-{}", std::process::id()));
+        let (root, link) = (base.join("root"), base.join("link"));
+        std::fs::create_dir_all(&root).unwrap();
+        std::os::unix::fs::symlink(&root, &link).unwrap();
+        sh(&root, "git init -q && echo one > a.txt && git add a.txt && git commit -qm one");
+        for (session, spelled) in [(&root, &link), (&link, &root)] {
+            let call = sh(session, &format!("cd {} && echo more >> a.txt && git commit -qam more && echo new > new.txt && rm new.txt && echo x >> a.txt", spelled.display()));
+            assert_eq!(find(&[call], session, None, |_| true).writes, []);
+        }
+        std::fs::remove_dir_all(base).unwrap();
     }
 
     #[test]
