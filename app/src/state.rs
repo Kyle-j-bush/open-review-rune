@@ -1866,9 +1866,8 @@ fn from_folder(mut changes: Vec<Change>, directory: &str) -> Vec<Change> {
     let repo = git_root(directory).filter(|repo| repo.canonicalize().is_ok_and(|r| r == top)).unwrap_or(top);
     let folder = real.strip_prefix(top).unwrap_or(Path::new(""));
     for change in &mut changes {
-        // By parts, so Windows gets its own separators.
-        let full = repo.join(Path::new(&change.file).components().collect::<PathBuf>());
-        change.file = full.strip_prefix(repo.join(folder)).unwrap_or(&full).to_string_lossy().into_owned();
+        let full = repo.join(&change.file);
+        change.file = activity::slashed(full.strip_prefix(repo.join(folder)).unwrap_or(&full));
     }
     changes
 }
@@ -2072,7 +2071,7 @@ mod tests {
         }
         std::fs::remove_dir_all(&root)?;
         assert_eq!(top, ["pkg/gate.go", "pkg/pkg/gate.go", "web/pay.ts"]);
-        let outside = root.join("web").join("pay.ts").to_string_lossy().into_owned();
+        let outside = activity::slashed(&root.join("web").join("pay.ts"));
         assert_eq!(inside, ["gate.go", "pkg/gate.go", outside.as_str()]);
         Ok(())
     }

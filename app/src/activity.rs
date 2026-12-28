@@ -1,14 +1,14 @@
 //! What the agent did in a turn: its prompt and tool calls in order, for the activity timeline.
 
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex};
 
 use rune_json::Node;
 
 use crate::client::{Endpoint, encode};
 use crate::model::{Change, is_busy};
-use crate::shell_edits::{self, Call, Snapshots};
+use crate::shell_edits::{self, Call, Snapshots, clean, gone_path};
 use crate::work::{self, Write, written};
 
 /// Keep the end of command logs and the beginning of other tool results.
@@ -45,6 +45,8 @@ pub struct ResultPreview {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Step {
     pub kind: Kind,
+    /// The tool call's ID; empty for a prompt. Calls made at once can share a start time.
+    pub id: String,
     /// `Read 4 files`, `Edited backoff.rs`, `cargo test retry`.
     pub title: String,
     /// The folders involved, or why it failed.
@@ -159,6 +161,7 @@ enum Part {
 
 #[derive(Clone, Debug, Default, PartialEq)]
 struct Tool {
+    id: String,
     name: String,
     status: String,
     path: String,
@@ -298,6 +301,7 @@ fn parse_tool(p: Node<'_>) -> Tool {
         limit_preview(&mut output);
     }
     Tool {
+        id: s(p, "/id").to_owned(),
         name: name.to_owned(),
         status: state.map(|st| s(st, "/status")).unwrap_or_default().to_owned(),
         path,
@@ -456,10 +460,10 @@ fn step_from(tool: &Tool, root: &str) -> Step {
         _ if failed => Status::Failed,
         _ => Status::Done,
     };
-    let path = relative(&tool.path, root);
+    let path = if tool.path.is_empty() { String::new() } else { placed(&tool.path, root, root) };
     let mut files = Vec::new();
     for file in &tool.files {
-        let file = relative(file, root);
+        let file = placed(file, root, root);
         if !files.contains(&file) {
             files.push(file);
         }
@@ -496,7 +500,7 @@ fn step_from(tool: &Tool, root: &str) -> Step {
     if kind == Kind::Edit && tool.status == "completed" {
         patches.clone_from(&tool.patches);
         for change in &mut patches {
-            change.file = relative(&change.file, root);
+            change.file = placed(&change.file, root, root);
         }
     }
     let child = if kind == Kind::Agent { tool.child.clone() } else { None };
@@ -511,7 +515,7 @@ fn step_from(tool: &Tool, root: &str) -> Step {
         let range = if kind == Kind::Read { tool.description.clone() } else { String::new() };
         previews.push(ResultPreview { input, range, text: tool.output.clone() });
     }
-    Step { kind, title, detail, status, start: tool.start, end: tool.end, files, patches, shared: Vec::new(), child, command: tool.command.clone(), previews, output, exit: tool.exit }
+    Step { kind, id: tool.id.clone(), title, detail, status, start: tool.start, end: tool.end, files, patches, shared: Vec::new(), child, command: tool.command.clone(), previews, output, exit: tool.exit }
 }
 
 /// Folds a step into the one before when both are finished reads (or searches).
@@ -563,6 +567,7 @@ fn build(msgs: &[Msg], from: &str, until: Option<&str>, root: &str) -> Activity 
                 let first = text.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("(no text)");
                 push(&mut a.steps, Step {
                     kind: Kind::Prompt,
+                    id: String::new(),
                     title: first.chars().take(200).collect(),
                     detail: String::new(),
                     status: Status::Done,
@@ -638,7 +643,8 @@ struct Seen {
 /// So a live reload only asks for what's new or can still change, not every prompt and the images
 /// attached to it again. Kept for the last few sessions on screen.
 static SEEN: LazyLock<Mutex<HashMap<String, Arc<Seen>>>> = LazyLock::new(Mutex::default);
-const SEEN_CACHED: usize = 4;
+// Tests run side by side and share it; a small one would be cleared under them.
+const SEEN_CACHED: usize = if cfg!(test) { 64 } else { 4 };
 /// The most messages one read takes, so a very long session (or a server that keeps handing
 /// out cursors) stays bounded.
 const MESSAGES_MAX: usize = 2000;
@@ -742,6 +748,7 @@ fn work_in(msgs: &[Msg], jobs: &HashMap<String, f64>, session: &str, main: bool,
                 let folder = std::path::Path::new(dir);
                 let call = |place: &str, command: &str| Call {
                     session: session.to_owned(),
+                    id: tool.id.clone(),
                     main,
                     start: tool.start,
                     ran: tool.ran,
@@ -759,7 +766,7 @@ fn work_in(msgs: &[Msg], jobs: &HashMap<String, f64>, session: &str, main: bool,
             }
             for mut change in step_from(tool, dir).patches {
                 change.file = placed(&change.file, dir, root);
-                out.edits.push(Write { session: session.to_owned(), call: tool.start, at: tool.ran, change, exact: true, recorded: true, shared: false });
+                out.edits.push(Write { session: session.to_owned(), id: tool.id.clone(), call: tool.start, at: tool.ran, change, exact: true, recorded: true, shared: false });
             }
         }
         if let (Some((from, to)), Some(at)) = (snapshots, done) && out.shells.len() > first {
@@ -769,13 +776,40 @@ fn work_in(msgs: &[Msg], jobs: &HashMap<String, f64>, session: &str, main: bool,
     out
 }
 
-/// A path as the session in `root` names it, from a session in `dir`.
+/// Windows takes either separator, so one name per file means picking one: `/`, as Git does.
+/// `\\?\` paths don't take `/`.
+pub fn slashed(path: &Path) -> String {
+    let path = path.to_string_lossy();
+    if cfg!(windows) && !path.starts_with(r"\\?\") { path.replace('\\', "/") } else { path.into_owned() }
+}
+
+/// A path as the session in `root` names it, from a session in `dir`: one spelling for each file.
 fn placed(file: &str, dir: &str, root: &str) -> String {
-    if file.starts_with('/') || std::path::Path::new(file).is_absolute() || dir.is_empty() {
-        relative(file, root)
+    let full = if file.starts_with('/') || Path::new(file).is_absolute() || dir.is_empty() {
+        file.to_owned()
     } else {
-        relative(&format!("{dir}/{file}"), root)
+        format!("{dir}/{file}")
+    };
+    let path = Path::new(&full);
+    // Without a `.` or `..` to resolve it stays as written, separators and all.
+    let path = if path.has_root() && full.split(['/', '\\']).any(|part| part == "." || part == "..") { clean(path) } else { path.to_owned() };
+    let full = slashed(&path);
+    let named = relative(&full, &slashed(Path::new(root)));
+    if named != full {
+        return named;
     }
+    if path.has_root() && path == Path::new(root) {
+        return file.to_owned();
+    }
+    // A symlink can lead into the session folder by another name.
+    if path.has_root()
+        && let (Some(folder), Some(name)) = (path.parent().and_then(gone_path), path.file_name())
+        && let Ok(root) = Path::new(root).canonicalize()
+        && let Ok(rest) = folder.join(name).strip_prefix(&root)
+    {
+        return slashed(rest);
+    }
+    named
 }
 
 /// Finished work by a key that changes when there's more of it. Without it, every event of a live
@@ -894,15 +928,15 @@ pub fn load_activity(ep: &Endpoint, session: &str, from: &str, until: Option<&st
     // The step each call belongs to. A resumed subagent's work goes to the latest call before it,
     // which can be past the next prompt.
     let owner = {
-        let steps: Vec<(Kind, f64, Option<String>)> = activity.steps.iter().map(|s| (s.kind, s.start, s.child.clone())).collect();
+        let steps: Vec<(Kind, f64, String, Option<String>)> = activity.steps.iter().map(|s| (s.kind, s.start, s.id.clone(), s.child.clone())).collect();
         let (own, earlier, top) = (own.clone(), earlier.clone(), family.top.clone());
-        move |who: &str, call: f64| -> Option<usize> {
+        move |who: &str, call: f64, id: &str| -> Option<usize> {
             if who == session {
-                return steps.iter().position(|(kind, start, _)| matches!(kind, Kind::Edit | Kind::Run | Kind::Other) && *start == call);
+                return steps.iter().position(|(kind, start, own, _)| matches!(kind, Kind::Edit | Kind::Run | Kind::Other) && *start == call && own == id);
             }
             let top = top.get(who)?;
             let latest = earlier.calls.iter().chain(&own.calls).filter(|(id, start)| id == top && *start <= call).map(|(_, start)| *start).reduce(f64::max)?;
-            steps.iter().position(|(_, start, child)| child.as_ref() == Some(top) && *start == latest)
+            steps.iter().position(|(_, start, _, child)| child.as_ref() == Some(top) && *start == latest)
         }
     };
     let work = || [&earlier, &own].into_iter().chain(&family.work);
@@ -910,11 +944,11 @@ pub fn load_activity(ep: &Endpoint, session: &str, from: &str, until: Option<&st
     let folder = std::path::Path::new(root);
     let mut writes: Vec<Write> = work().flat_map(|w| w.edits.iter().cloned()).collect();
     let shell_edits::WorktreeHistory { writes: mut found, limited, .. } =
-        shell_edits::find(&calls, folder, crate::recorder::store().as_deref(), |c| owner(&c.session, c.start).is_some());
+        shell_edits::find(&calls, folder, crate::recorder::store().as_deref(), |c| owner(&c.session, c.start, &c.id).is_some());
     activity.worktree_history_limited = limited;
     // OpenCode's diff of the turn has what commands did in its own folder until it stops, but not
     // which subagent did it. What others ran meanwhile helps tell.
-    let ours = |s: &Snapshots| s.calls.iter().any(|c| owner(&c.session, c.start).is_some());
+    let ours = |s: &Snapshots| s.calls.iter().any(|c| owner(&c.session, c.start, &c.id).is_some());
     let theirs: Vec<&Snapshots> = family.work.iter().flat_map(|w| &w.snapshots).filter(|s| ours(s)).collect();
     let steps: Vec<&Snapshots> = work().flat_map(|w| &w.snapshots)
         .filter(|s| (s.at > cutoff && ours(s)) || theirs.iter().any(|t| s.start < t.at && t.start < s.at)).collect();
@@ -923,14 +957,14 @@ pub fn load_activity(ep: &Endpoint, session: &str, from: &str, until: Option<&st
         found.extend(shell_edits::between_snapshots(&steps, &edits, &shell_edits::snapshot_repos(&project(ep, session)), folder));
     }
     for w in &mut found {
-        w.change.file = relative(&w.change.file, root);
+        w.change.file = placed(&w.change.file, root, root);
     }
     writes.extend(found);
 
     let mut by_step: Vec<Vec<Write>> = vec![Vec::new(); activity.steps.len()];
     let mut turn: Vec<Write> = Vec::new();
     for w in work::settle(writes) {
-        if let Some(i) = owner(&w.session, w.call) {
+        if let Some(i) = owner(&w.session, w.call, &w.id) {
             by_step[i].push(w.clone());
             turn.push(w);
         }
@@ -980,6 +1014,7 @@ pub fn clock(ms: f64) -> String {
 pub fn made_up(kind: Kind, title: &str, detail: &str, status: Status, start: f64, files: &[&str]) -> Step {
     Step {
         kind,
+        id: String::new(),
         title: title.to_owned(),
         detail: detail.to_owned(),
         status,
@@ -1232,6 +1267,58 @@ mod tests {
         });
         let a = load_activity(&ep, "ses_long", "msg_first", Some("msg_751"), "/r").unwrap();
         assert_eq!(a.steps.iter().map(|s| s.title.as_str()).collect::<Vec<_>>(), ["first"]);
+    }
+
+    /// Parallel calls can be created in the same millisecond. Only their IDs tell them apart.
+    #[test]
+    fn calls_made_at_once_keep_their_own_edits() {
+        let (ep, _) = serve(|path| match path {
+            p if p.starts_with("/api/session/ses_t/message") => {
+                let edit = |id: &str, file: &str| format!(r#"{{"type":"tool","id":"{id}","name":"edit","state":{{"status":"completed","metadata":{{"files":[{{"file":"{file}","patch":"+x"}}]}}}},"time":{{"created":30}}}}"#);
+                format!(r#"{{"data":[{{"id":"msg_a","type":"assistant","time":{{"created":20}},"content":[{},{}]}},{{"id":"msg_tu","type":"user","time":{{"created":10}},"text":"go"}}]}}"#,
+                    edit("call_1", "a.rs"), edit("call_2", "b.rs"))
+            }
+            _ => r#"{"data":[]}"#.to_owned(),
+        });
+        let a = load_activity(&ep, "ses_t", "msg_tu", None, "/r").unwrap();
+        assert_eq!(a.steps[1].files, ["a.rs"]);
+        assert_eq!(a.steps[2].files, ["b.rs"]);
+        assert_eq!(a.steps[2].patches.len(), 1);
+    }
+
+    #[test]
+    fn one_file_under_several_spellings_is_one_file() {
+        let (ep, _) = serve(|path| match path {
+            p if p.starts_with("/api/session/ses_s/message") => {
+                let write = |at: u32, file: &str, text: &str, done: &str| format!(r#"{{"type":"tool","id":"call_{at}","name":"write","state":{{"status":"completed","input":{{"path":"{file}","content":"{text}\n"}},"content":[{{"text":"{done} file"}}]}},"time":{{"created":{at}}}}}"#);
+                format!(r#"{{"data":[{{"id":"msg_a","type":"assistant","time":{{"created":20}},"content":[{},{},{}]}},{{"id":"msg_su","type":"user","time":{{"created":10}},"text":"go"}}]}}"#,
+                    write(30, "src/a.rs", "one", "Created"), write(40, "./src/a.rs", "two", "Wrote"), write(50, "/r/lib/../src/./a.rs", "three", "Wrote"))
+            }
+            _ => r#"{"data":[]}"#.to_owned(),
+        });
+        let a = load_activity(&ep, "ses_s", "msg_su", None, "/r").unwrap();
+        for step in &a.steps[1..] {
+            assert_eq!(step.files, ["src/a.rs"]);
+        }
+        let saved: Vec<_> = a.saved.iter().map(|(c, _)| (c.file.as_str(), c.status, c.truncated)).collect();
+        assert_eq!(saved, [("src/a.rs", crate::model::Status::Added, false)], "the overwrites know what they replaced");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_session_folder_reached_through_a_symlink_is_the_same_folder() {
+        let base = std::env::temp_dir().join(format!("open-review-placed-{}", std::process::id()));
+        let (real, link) = (base.join("real"), base.join("link"));
+        std::fs::create_dir_all(real.join("src")).unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let (real, link) = (real.to_str().unwrap(), link.to_str().unwrap());
+        // The file itself needn't be there any more.
+        for (from, root) in [(link, real), (real, link)] {
+            assert_eq!(placed(&format!("{from}/src/gone.rs"), root, root), "src/gone.rs");
+        }
+        assert_eq!(placed("../other/a.rs", "/r/app", "/r/app"), "/r/other/a.rs");
+        assert_eq!(placed(".", "/r", "/r"), ".");
+        std::fs::remove_dir_all(base).unwrap();
     }
 
     /// Turn 1 calls a subagent and goes idle at 25. You send turn 2 at 40, and call it again at 60.

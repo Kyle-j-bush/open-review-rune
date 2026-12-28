@@ -14,9 +14,11 @@ use crate::model::{Change, Status};
 /// One change to one file, and the tool call that made it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Write {
+    /// That call's ID.
+    pub id: String,
     /// Empty when no agent's call explains it. It still says what the file held afterwards.
     pub session: String,
-    /// When the call started, which names it within its session.
+    /// When the call started.
     pub call: f64,
     /// When the file changed.
     pub at: f64,
@@ -457,7 +459,7 @@ mod tests {
     }
 
     fn write(at: f64, change: Change, recorded: bool, exact: bool) -> Write {
-        Write { session: "ses_1".into(), call: at, at, change, exact, recorded, shared: false }
+        Write { session: "ses_1".into(), id: String::new(), call: at, at, change, exact, recorded, shared: false }
     }
 
     /// The way OpenCode records an edit: four lines around each change.
