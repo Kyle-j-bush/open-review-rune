@@ -56,6 +56,7 @@ jobs:
         with:
           persist-credentials: false
       - run: sh check-public.sh
+      - run: sh test-check-public.sh
 
   # The HTTPS client builds native TLS code, so each target is checked on its own OS.
   clippy-native:
