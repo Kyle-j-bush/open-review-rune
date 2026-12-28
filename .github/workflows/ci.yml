@@ -94,22 +94,24 @@ jobs:
           test "$CHANGES_RESULT" = success
           if [ "$RUST_CHANGED" = true ]; then test "$CLIPPY_RESULT" = success; fi
 
-  # Runs beside Clippy. Dependencies build at -O0 here: Cargo.toml asks for -O2 to keep the
-  # dev UI smooth, which CI doesn't need and which roughly doubles a cold build.
+  # Runs beside Clippy. Dependencies build at -O2, as Cargo.toml asks: the headless UI tests draw
+  # real frames, and at -O0 they take over ten minutes. Only a cold cache pays for the build.
   test:
     name: Test
     needs: changes
     if: needs.changes.outputs.rust == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
       - uses: ./.github/actions/rust
+        with:
+          key: o2
       - name: Test
         working-directory: app
-        run: cargo test --locked --config 'profile.dev.package."*".opt-level=0'
+        run: cargo test --locked
 
   examples:
     name: Rune docs examples
