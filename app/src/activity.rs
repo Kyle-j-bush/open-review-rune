@@ -85,6 +85,8 @@ pub struct Activity {
     /// Each file's whole change over the turn, and whether part of it came after OpenCode's diff of
     /// the turn stops.
     pub saved: Vec<(Change, bool)>,
+    /// The selected history hit a worktree read or patch limit.
+    pub worktree_history_limited: bool,
     /// Every subagent it called, and theirs: events from these refresh it.
     pub children: HashSet<String>,
 }
@@ -847,7 +849,9 @@ pub fn load_activity(ep: &Endpoint, session: &str, from: &str, until: Option<&st
     let calls: Vec<Call> = work().flat_map(|w| w.shells.iter().cloned()).collect();
     let folder = std::path::Path::new(root);
     let mut writes: Vec<Write> = work().flat_map(|w| w.edits.iter().cloned()).collect();
-    let mut found = shell_edits::find(&calls, folder, crate::recorder::store().as_deref(), |c| owner(&c.session, c.start).is_some());
+    let shell_edits::WorktreeHistory { writes: mut found, limited, .. } =
+        shell_edits::find(&calls, folder, crate::recorder::store().as_deref(), |c| owner(&c.session, c.start).is_some());
+    activity.worktree_history_limited = limited;
     // OpenCode's diff of the turn has what commands did in its own folder until it stops, but not
     // which subagent did it. What others ran meanwhile helps tell.
     let ours = |s: &Snapshots| s.calls.iter().any(|c| owner(&c.session, c.start).is_some());

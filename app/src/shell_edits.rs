@@ -6,12 +6,13 @@
 //! snapshots OpenCode takes around each step. It only ever reads.
 
 use std::collections::{HashMap, HashSet};
+use std::ops::ControlFlow;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, LazyLock, Mutex};
 
 use crate::model::{Change, Status};
-use crate::recorder;
+use crate::recorder::{self, ReadPass};
 use crate::work::{self, Write};
 
 /// A finished shell command. Times are in milliseconds since the Unix epoch.
@@ -80,6 +81,14 @@ pub fn is_scratch(file: &Path) -> bool {
     let short = file.strip_prefix("/private").map_or_else(|_| file.to_owned(), |rest| Path::new("/").join(rest));
     (short.starts_with(std::env::temp_dir()) || (cfg!(unix) && short.starts_with("/tmp")))
         && !git_root(file).is_some_and(|root| root.join(".git").is_file())
+}
+
+/// Canonicalize the surviving part of a path so aliases like /tmp still match a removed worktree.
+fn gone_path(path: &Path) -> Option<PathBuf> {
+    path.ancestors().find_map(|p| {
+        let parent = p.canonicalize().ok()?;
+        Some(parent.join(path.strip_prefix(p).ok()?))
+    })
 }
 
 /// Resolves `.` and `..` without touching the disk, which may no longer have the path.
@@ -202,10 +211,9 @@ fn millis(at: std::time::SystemTime) -> Option<f64> {
 }
 
 /// Uncommitted changes to files `ours` accepts.
-fn uncommitted(dir: &Path, ours: impl Fn(&str, bool) -> bool) -> Vec<Change> {
+fn uncommitted(dir: &Path, ours: impl Fn(&str, bool) -> bool, mut visit: impl FnMut(Change) -> ControlFlow<()>) -> ControlFlow<()> {
     let untracked = if show_untracked(dir) { "-uall" } else { "-uno" };
     let status = run(dir, &["status", "--ignore-submodules=all", "--porcelain", "-z", untracked, "--no-renames"]).unwrap_or_default();
-    let mut out = Vec::new();
     let mut tracked = Vec::new();
     for entry in status.split('\0').filter(|e| e.len() > 3 && e.is_char_boundary(3)) {
         let (kind, file) = entry.split_at(3);
@@ -218,7 +226,7 @@ fn uncommitted(dir: &Path, ours: impl Fn(&str, bool) -> bool) -> Vec<Change> {
             && let Ok(text) = std::fs::read_to_string(dir.join(file))
             && !text.contains('\0')
         {
-            out.push(work::written(file, &text, true));
+            visit(work::written(file, &text, true))?;
         }
     }
     if !tracked.is_empty() {
@@ -226,9 +234,11 @@ fn uncommitted(dir: &Path, ours: impl Fn(&str, bool) -> bool) -> Vec<Change> {
         args.extend(DIFF);
         args.push("--");
         args.extend(tracked);
-        out.extend(run(dir, &args).map(|diff| changes(&format!("\n{diff}"))).unwrap_or_default());
+        if let Some(diff) = run(dir, &args) {
+            changes(&format!("\n{diff}")).into_iter().try_for_each(visit)?;
+        }
     }
-    out
+    ControlFlow::Continue(())
 }
 
 /// The commits a command says it made: `[branch 1a2b3c4] subject`.
@@ -325,19 +335,23 @@ fn best<'a>(calls: impl Iterator<Item = &'a Call>, dir: &Path, file: &str) -> Op
 /// Everything `calls` changed in checkouts other than `root`'s, by absolute path. `wanted` picks the
 /// calls whose checkouts matter; the others there help tell who did what. A change no call
 /// explains comes without a session, to say what the file held.
-pub fn find(calls: &[Call], root: &Path, store: Option<&Path>, wanted: impl Fn(&Call) -> bool) -> Vec<Write> {
+pub fn find(calls: &[Call], root: &Path, store: Option<&Path>, wanted: impl Fn(&Call) -> bool) -> WorktreeHistory {
     let own = git_root(root);
     let allowed = own.and_then(|dir| recorder::common_dir(dir).map(|project| recorder::worktrees(dir, &project))).unwrap_or_default();
-    let recorded = store.map(recorder::known).unwrap_or_default();
+    let mut recorded = store.map(recorder::known).unwrap_or_default();
+    recorded.retain(|dir| !dir.join(".git").exists());
     let mut repos: Vec<(PathBuf, Vec<&Call>, bool)> = Vec::new();
     let mut gone: Vec<(&Call, PathBuf)> = Vec::new();
     for call in calls.iter().filter(|c| !only_reads(&c.command)) {
         let paths = paths(call);
         let mut dirs: HashSet<PathBuf> = paths.iter().filter(|p| p.exists()).filter_map(|p| git_root(p))
             .filter_map(|dir| dir.canonicalize().ok()).filter(|dir| allowed.contains(dir)).collect();
-        dirs.extend(recorded.iter().filter(|dir| !dir.exists() && paths.iter().any(|p| p.starts_with(dir))).cloned());
+        if !recorded.is_empty() {
+            let resolved: Vec<PathBuf> = paths.iter().filter_map(|p| gone_path(p)).collect();
+            dirs.extend(recorded.iter().filter(|dir| resolved.iter().any(|p| p.starts_with(dir))).cloned());
+        }
         for dir in dirs {
-            if Some(dir.as_path()) == own || is_scratch(&dir) {
+            if Some(dir.as_path()) == own {
                 continue;
             }
             if let Some((_, calls, want)) = repos.iter_mut().find(|(known, ..)| *known == dir) {
@@ -351,72 +365,138 @@ pub fn find(calls: &[Call], root: &Path, store: Option<&Path>, wanted: impl Fn(&
             gone.push((call, dir));
         }
     }
-    let mut out = Vec::new();
-    let mut add = |dir: &Path, owner: Option<(&Call, bool)>, at: f64, change: Change, exact: bool| {
-        let file = dir.join(&change.file).to_string_lossy().into_owned();
-        let patch = Change { file, ..change };
-        let (session, call, shared) = owner.map_or_else(Default::default, |(call, shared)| (call.session.clone(), call.start, shared));
-        out.push(Write { session, call, at, change: patch, exact, recorded: false, shared });
-    };
+    repos.retain(|(.., want)| *want);
+    repos.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    let mut history = WorktreeHistory { limited: repos.len() > REPOS, ..WorktreeHistory::default() };
+    repos.truncate(REPOS);
+
+    let mut recordings_limited = false;
+    let mut budget = recorder::ReadBudget::default();
     let mut seen: HashSet<String> = HashSet::new();
-    for (dir, calls, _) in repos.iter().filter(|(.., want)| *want).take(REPOS) {
-        let during = |at: f64, file: &str| {
-            let pick = |slack| best(calls.iter().copied().filter(|c| at >= c.ran - slack && at <= c.end), dir, file);
-            // Prefer a command that was already running when the file was stamped.
-            pick(0.0).or_else(|| pick(FILE_CLOCK_SLACK_MS))
-        };
-        let first = calls.iter().map(|c| c.start).fold(f64::INFINITY, f64::min);
-        if let Some(store) = store {
-            let versions = recorder::versions(store, dir, first - FILE_CLOCK_SLACK_MS);
-            let texts = recorder::read(store, dir, &versions);
-            for v in &versions {
-                let text = |blob: &Option<String>| match blob {
-                    None => Some(None),
-                    Some(blob) => texts.get(blob).map(|t| Some(t.as_str())),
-                };
-                let owner = during(v.at, &v.file);
-                if let (Some(before), Some(after)) = (text(&v.before), text(&v.after)) && let Some(change) = work::change(&v.file, before, after) {
-                    add(dir, owner, v.at, change, true);
+    // The caps are shared: every checkout's selected writes get priority over any older context.
+    'passes: for pass in [ReadPass::Selected, ReadPass::Context] {
+        let in_pass = |owner: Option<(&Call, bool)>| owner.is_some_and(|(call, _)| wanted(call)) == (pass == ReadPass::Selected);
+        if let Some(store) = store && !recordings_limited {
+            for (dir, calls, _) in &repos {
+                let first = calls.iter().map(|c| c.start).fold(f64::INFINITY, f64::min);
+                let start = calls.iter().filter(|c| wanted(c)).map(|c| c.ran).fold(f64::INFINITY, f64::min);
+                let last = calls.iter().filter(|c| wanted(c)).map(|c| c.end).fold(f64::NEG_INFINITY, f64::max);
+                let (first, start) = (first - FILE_CLOCK_SLACK_MS, start - FILE_CLOCK_SLACK_MS);
+                let since = if pass == ReadPass::Selected { first.max(start) } else { first };
+                let versions = recorder::versions(store, dir, since..=last)
+                    .filter(|v| v.at < start || in_pass(during(calls, dir, v.at, &v.file)));
+                let result = recorder::read(store, dir, pass, versions, &mut budget, |v, before, after| {
+                    if let Some(change) = work::change(&v.file, before, after) {
+                        history.add(dir, during(calls, dir, v.at, &v.file), v.at, change, true)?;
+                    }
+                    ControlFlow::Continue(())
+                });
+                if result.is_break() {
+                    history.limited = true;
+                    recordings_limited = true;
+                    break;
                 }
             }
         }
-        if !dir.exists() { continue; }
-        for (hash, at) in commits(dir) {
-            // Git keeps whole seconds.
-            if at < first - 1000.0 {
-                continue;
+
+        for (dir, calls, _) in repos.iter().filter(|(dir, ..)| allowed.contains(dir)) {
+            let last = calls.iter().filter(|c| wanted(c)).map(|c| c.end).fold(f64::NEG_INFINITY, f64::max);
+            let result = git_writes(dir, calls, pass, last, in_pass, &mut seen, &mut history);
+            if result.is_break() { break 'passes; }
+        }
+
+        // A removed worktree leaves its commits in the repository it belonged to.
+        if pass == ReadPass::Selected && let Some(own) = own.filter(|_| !gone.is_empty()) {
+            seen.extend(commits(own).into_iter().map(|(hash, _)| hash));
+            for (call, dir) in &gone {
+                for hash in announced(&call.output).filter(|hash| !seen.iter().any(|s| s.starts_with(hash))) {
+                    for change in commit_changes(own, hash).iter() {
+                        if history.add(dir, Some((*call, false)).filter(|(c, _)| !c.main || authors(c, &change.file)), call.end, change.clone(), false).is_break() {
+                            break 'passes;
+                        }
+                    }
+                }
             }
+        }
+    }
+    // settle sorts by time; exact versions must come first when a fallback has the same time.
+    history.writes.sort_by_key(|w| !w.exact);
+    history
+}
+
+fn during<'a>(calls: &[&'a Call], dir: &Path, at: f64, file: &str) -> Option<(&'a Call, bool)> {
+    let pick = |slack| best(calls.iter().copied().filter(|c| at >= c.ran - slack && at <= c.end), dir, file);
+    // Prefer a command that was already running when the file was stamped.
+    pick(0.0).or_else(|| pick(FILE_CLOCK_SLACK_MS))
+}
+
+fn git_writes(
+    dir: &Path, calls: &[&Call], pass: ReadPass, last: f64, in_pass: impl Fn(Option<(&Call, bool)>) -> bool,
+    seen: &mut HashSet<String>, history: &mut WorktreeHistory,
+) -> ControlFlow<()> {
+    let time = |file: &str, new: bool| changed_at(&dir.join(file), new);
+    let mut add = |owner, at, change| {
+        if at <= last && in_pass(owner) { history.add(dir, owner, at, change, false) }
+        else { ControlFlow::Continue(()) }
+    };
+    let first = calls.iter().map(|c| c.start).fold(f64::INFINITY, f64::min);
+    let earliest = if pass == ReadPass::Selected {
+        calls.iter().filter(|c| in_pass(Some((c, false)))).map(|c| c.ran).fold(f64::INFINITY, f64::min)
+    } else {
+        first
+    };
+    for (hash, at) in commits(dir) {
+        // Git keeps whole seconds.
+        if at < first - 1000.0 { continue; }
+        if at >= earliest - 1000.0 {
             for change in commit_changes(dir, &hash).iter() {
                 // The main agent may be committing your own work, or a subagent's.
                 let committed = || best(calls.iter().copied().filter(|c| at >= c.ran - 1000.0 && at <= c.end), dir, &change.file)
                     .filter(|(c, _)| !c.main || authors(c, &change.file));
                 // Untouched since the commit, the file still has the time it was written.
-                match changed_at(&dir.join(&change.file), change.status == Status::Added).filter(|written| *written < at + 1000.0) {
-                    Some(written) => add(dir, during(written, &change.file).or_else(committed), written, change.clone(), false),
-                    None => add(dir, committed(), at, change.clone(), false),
+                match time(&change.file, change.status == Status::Added).filter(|written| *written < at + 1000.0) {
+                    Some(written) => add(during(calls, dir, written, &change.file).or_else(committed), written, change.clone())?,
+                    None => add(committed(), at, change.clone())?,
                 }
             }
-            seen.insert(hash);
         }
-        let time = |file: &str, new: bool| changed_at(&dir.join(file), new);
-        for change in uncommitted(dir, |file, new| time(file, new).is_some_and(|at| during(at, file).is_some())) {
+        if pass == ReadPass::Selected { seen.insert(hash); }
+    }
+    if calls.iter().any(|c| in_pass(Some((c, false)))) {
+        uncommitted(dir, |file, new| time(file, new).filter(|at| *at <= last)
+            .and_then(|at| during(calls, dir, at, file)).is_some_and(|owner| in_pass(Some(owner))), |change| {
             if let Some(at) = time(&change.file, change.status == Status::Added) {
-                add(dir, during(at, &change.file), at, change, false);
+                add(during(calls, dir, at, &change.file), at, change)?;
             }
-        }
+            ControlFlow::Continue(())
+        })?;
     }
-    // A removed worktree leaves its commits in the repository it belonged to.
-    if let Some(own) = own.filter(|_| !gone.is_empty()) {
-        seen.extend(commits(own).into_iter().map(|(hash, _)| hash));
-        for (call, dir) in gone {
-            for hash in announced(&call.output).filter(|hash| !seen.iter().any(|s| s.starts_with(hash))) {
-                for change in commit_changes(own, hash).iter() {
-                    add(&dir, Some((call, false)).filter(|(c, _)| !c.main || authors(c, &change.file)), call.end, change.clone(), false);
-                }
-            }
+    ControlFlow::Continue(())
+}
+
+const MAX_HISTORY_PATCH_BYTES: usize = 32 << 20;
+const MAX_HISTORY_WRITES: usize = 4000;
+
+#[derive(Default)]
+pub struct WorktreeHistory {
+    pub writes: Vec<Write>,
+    pub limited: bool,
+    patch_bytes: usize,
+}
+
+impl WorktreeHistory {
+    fn add(&mut self, dir: &Path, owner: Option<(&Call, bool)>, at: f64, change: Change, exact: bool) -> ControlFlow<()> {
+        if self.patch_bytes + change.patch.len() > MAX_HISTORY_PATCH_BYTES || self.writes.len() >= MAX_HISTORY_WRITES {
+            self.limited = true;
+            return ControlFlow::Break(());
         }
+        self.patch_bytes += change.patch.len();
+        let file = dir.join(&change.file).to_string_lossy().into_owned();
+        let patch = Change { file, ..change };
+        let (session, call, shared) = owner.map_or_else(Default::default, |(call, shared)| (call.session.clone(), call.start, shared));
+        self.writes.push(Write { session, call, at, change: patch, exact, recorded: false, shared });
+        ControlFlow::Continue(())
     }
-    out
 }
 
 /// Where OpenCode keeps a project's snapshots: one bare repository per checkout.
@@ -508,7 +588,7 @@ mod tests {
         sh(&root, "git init -q; printf 'one\\ntwo\\n' > a.txt; echo x > b.txt; echo x > c.txt; git add .; git commit -qm start; git worktree add -q ../wt -b feature");
         let pause = || std::thread::sleep(std::time::Duration::from_millis(1100));
         let files = |calls: &[Call]| {
-            let mut f: Vec<_> = find(calls, &root, None, |_| true).into_iter().filter(|w| !w.session.is_empty()).map(|w| w.change.file.strip_prefix(base.to_str().unwrap()).unwrap().to_owned()).collect();
+            let mut f: Vec<_> = find(calls, &root, None, |_| true).writes.into_iter().filter(|w| !w.session.is_empty()).map(|w| w.change.file.strip_prefix(base.to_str().unwrap()).unwrap().to_owned()).collect();
             f.sort();
             f
         };
@@ -521,7 +601,7 @@ mod tests {
         sh(&root, "cd ../wt && echo z > c.txt");
         let calls = [commit.clone(), loose.clone()];
         assert_eq!(files(&calls), ["/wt/a.txt", "/wt/b.txt", "/wt/new.txt"]);
-        let found = find(&calls, &root, None, |_| true);
+        let found = find(&calls, &root, None, |_| true).writes;
         assert_eq!(found[0].call, commit.start);
         assert!(found[0].change.patch.ends_with("@@ -1,2 +1,2 @@\n one\n-two\n+2\n"), "{}", found[0].change.patch);
         assert_eq!((found[0].change.additions, found[0].change.deletions, found[0].change.status), (1, 1, Status::Modified));
@@ -580,7 +660,7 @@ mod tests {
         // What a commit brings in is Git's to explain.
         sh(&wt, "echo new > pulled.txt; git commit -qam pull");
         look();
-        let found = || find(&calls, &root, Some(&store), |_| true).into_iter().filter(|w| w.exact).collect::<Vec<_>>();
+        let found = || find(&calls, &root, Some(&store), |_| true).writes.into_iter().filter(|w| w.exact).collect::<Vec<_>>();
         let expect = [("a.txt", "1
 ", "2
 "), ("new.txt", "", "n
@@ -612,12 +692,12 @@ mod tests {
         for source in [None, Some(store.as_path())] {
             for (start, end, expected) in [(at + 5.0, at + 20.0, true), (at + 11.0, at + 20.0, false), (at - 5.0, at - 1.0, false)] {
                 (call.start, call.ran, call.end) = (start, start, end);
-                let found = find(std::slice::from_ref(&call), &root, source, |_| true);
+                let found = find(std::slice::from_ref(&call), &root, source, |_| true).writes;
                 assert_eq!(found.iter().any(|w| w.call == start && w.exact == source.is_some()), expected, "offset {}, recorded: {}", start - at, source.is_some());
             }
             let active = Call { start: at - 5.0, ran: at - 5.0, end: at, ..call.clone() };
             let later = Call { start: at + 5.0, ran: at + 5.0, end: at + 20.0, ..call.clone() };
-            let found = find(&[active, later], &root, source, |_| true);
+            let found = find(&[active, later], &root, source, |_| true).writes;
             let owners: Vec<_> = found.iter().filter(|w| w.exact == source.is_some()).map(|w| w.call).collect();
             assert_eq!(owners, [at - 5.0]);
         }
@@ -659,7 +739,7 @@ mod tests {
         pause();
         let later = sh(&wt, "make || true");
         let calls = [moved, deleted, later];
-        let mut found: Vec<_> = find(&calls, &root, None, |_| true).into_iter().map(|w| (w.change.file.rsplit('/').next().unwrap().to_owned(), w.change.status, w.call)).collect();
+        let mut found: Vec<_> = find(&calls, &root, None, |_| true).writes.into_iter().map(|w| (w.change.file.rsplit('/').next().unwrap().to_owned(), w.change.status, w.call)).collect();
         found.sort_by(|a, b| a.0.cmp(&b.0));
         assert_eq!(found, [("gone.txt".into(), Status::Deleted, calls[1].start), ("new.txt".into(), Status::Added, calls[0].start), ("old.txt".into(), Status::Deleted, calls[0].start)]);
         std::fs::remove_dir_all(base).unwrap();
@@ -675,7 +755,7 @@ mod tests {
         sh(&root, "echo yours > ../wt/a.txt");
         std::thread::sleep(std::time::Duration::from_millis(1100));
         let commit = Call { main: true, ..sh(&root, "cd ../wt && git commit -qam yours") };
-        let owners = |call: Call| find(&[call], &root, None, |_| true).into_iter().map(|w| w.session).collect::<Vec<_>>();
+        let owners = |call: Call| find(&[call], &root, None, |_| true).writes.into_iter().map(|w| w.session).collect::<Vec<_>>();
         assert_eq!(owners(commit.clone()), [""]);
         assert_eq!(owners(Call { main: false, ..commit }), ["ses_1"], "a subagent's commit is shown with it");
         std::fs::remove_dir_all(base).unwrap();
@@ -718,16 +798,119 @@ mod tests {
         let (root, wt, store) = (base.join("repo"), base.join("wt"), base.join("store"));
         sh(&root, "git init -q; git commit -qm start --allow-empty; git worktree add -q ../wt -b feature; git init -q ../other");
         let call = sh(&root, "echo x > ../other/private");
-        assert!(find(&[call], &root, None, |_| true).is_empty());
+        assert!(find(&[call], &root, None, |_| true).writes.is_empty());
         assert_eq!(recorder::worktrees(&root, &recorder::common_dir(&root).unwrap()), HashSet::from([wt.canonicalize().unwrap()]));
         sh(&wt, "echo x > visible");
         assert_eq!(recorder::capture(&store, &wt), Some(true));
         sh(&wt, "git config status.showUntrackedFiles no; echo changed > visible; echo x > private");
         assert_eq!(recorder::capture(&store, &wt), Some(false));
-        assert!(uncommitted(&wt, |_, _| true).is_empty());
+        assert!(uncommitted(&wt, |_, _| true, |_| ControlFlow::Break(())).is_continue());
         sh(&root, "mv ../wt ../moved; git init -q ../wt");
         assert!(recorder::worktrees(&root, &recorder::common_dir(&root).unwrap()).is_empty());
         std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn shows_recordings_from_removed_temporary_worktrees() {
+        let base = base("removed-temp");
+        let root = base.join("repo");
+        let store = base.join("store");
+        let path = Path::new("/tmp").join(format!("test-removed-worktree-{}", std::process::id()));
+        sh(&root, &format!("git init -q; echo one > a; git add .; git commit -qm first; git worktree add -qb feature '{}'", path.display()));
+        let wt = path.canonicalize().unwrap();
+        assert_eq!(recorder::capture(&store, &wt), Some(false));
+        let call = sh(&path, "echo two > a");
+        assert_eq!(recorder::capture(&store, &wt), Some(true));
+        let found = || find(std::slice::from_ref(&call), &root, Some(&store), |_| true).writes.into_iter().filter(|w| w.exact).collect::<Vec<_>>();
+        assert_eq!(found().len(), 1);
+        sh(&root, &format!("git worktree remove --force '{}'", path.display()));
+        assert!(is_scratch(&wt));
+        assert_eq!(found().len(), 1);
+        std::fs::create_dir(&wt).unwrap();
+        assert_eq!(found().len(), 1, "an empty folder at that path is no longer a checkout");
+        std::fs::remove_dir(&wt).unwrap();
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn large_later_recordings_do_not_hide_earlier_turn_edits() {
+        let base = base("recorded-range");
+        let (root, wt, store) = (base.join("repo"), base.join("wt"), base.join("store"));
+        sh(&root, "git init -q; echo one > a.txt; git add .; git commit -qm first; git worktree add -qb feature ../wt");
+        assert_eq!(recorder::capture(&store, &wt), Some(false));
+        let early = sh(&wt, "echo two > a.txt");
+        assert_eq!(recorder::capture(&store, &wt), Some(true));
+        let bulk = sh(&wt, "for n in 1 2 3 4 5 6 7 8 9; do { printf '%s' \"$n\"; dd if=/dev/zero bs=1024 count=2047 2>/dev/null | tr '\\000' x; } > \"large-$n.txt\"; done");
+        assert_eq!(recorder::capture(&store, &wt), Some(true));
+        let late = sh(&wt, "echo three > a.txt");
+        assert_eq!(recorder::capture(&store, &wt), Some(true));
+
+        let first = early.start;
+        let calls = [early, bulk, late];
+        let found = find(&calls, &root, Some(&store), |c| c.start == first).writes;
+        let edits: Vec<_> = found.into_iter().filter(|w| w.exact).collect();
+        assert_eq!(steps(&edits, &wt), [("a.txt".into(), "one\n".into(), "two\n".into())]);
+
+        let found = find(&calls, &root, Some(&store), |_| true);
+        assert!(!found.limited);
+        let edits = found.writes.iter().filter(|w| w.exact && w.change.file.ends_with("/a.txt")).map(|w| (&w.change, false));
+        let net = work::net(edits);
+        assert_eq!(net.len(), 1);
+        let (old, new, _) = crate::map::sides(&net[0].0.patch);
+        assert_eq!((old.as_str(), new.as_str()), ("one\n", "three\n"));
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn prioritizes_selected_calls_in_all_worktrees_before_large_context() {
+        let base = base("recorded-budget");
+        let (root, wt, store) = (base.join("repo"), base.join("wt"), base.join("store"));
+        let other = base.join("wt-later");
+        sh(&root, "git init -q; echo one > a.txt; git add .; git commit -qm first; git worktree add -qb feature ../wt; git worktree add -qb other ../wt-later");
+        assert_eq!(recorder::capture(&store, &wt), Some(false));
+        assert_eq!(recorder::capture(&store, &other), Some(false));
+        let bulk = sh(&wt, "for n in 00 01 02 03 04 05 06 07 08 09 10 11 12 13 14 15 16 17; do { printf '%s' \"$n\"; dd if=/dev/zero bs=1024 count=2020 2>/dev/null | tr '\\000' x; } | fold -w 128 > \"large-$n.txt\"; done");
+        assert_eq!(recorder::capture(&store, &wt), Some(true));
+        let late = sh(&wt, "echo two > a.txt; echo three > ../wt-later/a.txt");
+        assert_eq!(recorder::capture(&store, &wt), Some(true));
+        assert_eq!(recorder::capture(&store, &other), Some(true));
+        let fallback = sh(&other, "echo committed > committed.txt; git add committed.txt; git commit -qm fallback; echo fallback > new.txt");
+
+        let last = late.start;
+        let fallback_at = fallback.start;
+        let calls = [bulk, late, fallback];
+        let all = find(&calls, &root, Some(&store), |_| true);
+        assert!(all.limited);
+        assert!(all.writes.iter().filter(|w| w.exact).count() < 19);
+        assert!(all.writes.iter().map(|w| w.change.patch.len()).sum::<usize>() <= MAX_HISTORY_PATCH_BYTES);
+
+        let selected = find(&calls, &root, Some(&store), |c| c.start >= last);
+        assert!(selected.limited, "some prior context was too large");
+        for (dir, text) in [(&wt, "two\n"), (&other, "three\n")] {
+            let edits = selected.writes.iter().filter(|w| w.exact && w.call == last && Path::new(&w.change.file).starts_with(dir)).cloned().collect::<Vec<_>>();
+            assert_eq!(steps(&edits, dir), [("a.txt".into(), "one\n".into(), text.into())], "{}", dir.display());
+        }
+        for file in ["committed.txt", "new.txt"] {
+            assert!(selected.writes.iter().any(|w| !w.exact && w.call == fallback_at && Path::new(&w.change.file) == other.join(file)), "{file}");
+        }
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn checks_retained_patch_bytes_even_when_the_source_text_fits() {
+        let change = work::change("a.txt", Some("one\n"), Some("two\n")).unwrap();
+        let mut history = WorktreeHistory {
+            patch_bytes: MAX_HISTORY_PATCH_BYTES - change.patch.len(),
+            ..WorktreeHistory::default()
+        };
+        let dir = Path::new("/repo");
+        assert!(history.add(dir, None, 1.0, change.clone(), true).is_continue());
+        assert!(history.add(dir, None, 2.0, change, true).is_break());
+        assert!(history.limited);
+        assert_eq!(history.writes.len(), 1);
     }
 
     #[test]

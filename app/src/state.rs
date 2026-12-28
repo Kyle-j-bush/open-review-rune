@@ -545,7 +545,7 @@ impl State {
         };
         self.activity_job.request((ep, key), |(ep, key)| {
             let answer = activity::load_activity(&ep, &key.session, &key.from, key.until.as_deref(), &key.root)
-                .map(|a| prepare_history(&key.session, &key.root, a));
+                .map(|a| prepare_history(&key.session, &key.root, a, crate::recorder::store().as_deref()));
             (key, answer)
         });
     }
@@ -554,7 +554,7 @@ impl State {
     pub fn show_activity(&mut self, activity: Activity) {
         let Some(key) = self.act_key() else { return };
         self.activity_asked = Some(key.clone());
-        let answer = prepare_history(&key.session, &key.root, activity);
+        let answer = prepare_history(&key.session, &key.root, activity, None);
         self.apply_activity(key, Ok(answer), None);
     }
 
@@ -1694,13 +1694,19 @@ fn prepare(scope: &str, changes: Vec<Change>) -> Loaded {
 /// A timeline, each step's edits ready to show, and the whole turn's.
 type History = (Activity, Loaded, Loaded);
 
-fn prepare_history(session: &str, root: &str, activity: Activity) -> History {
+fn prepare_history(session: &str, root: &str, activity: Activity, store: Option<&Path>) -> History {
     let patches: Vec<Change> = activity.steps.iter().flat_map(|step| step.patches.iter().cloned()).collect();
     let saved = if activity.saved.is_empty() { work::net(patches.iter().map(|c| (c, false))) } else { activity.saved.clone() };
     let (files, late): (Vec<Change>, Vec<bool>) = saved.into_iter().unzip();
     let unseen = outside_snapshot(Path::new(root), &files);
+    let mut recorded = store.map(crate::recorder::known).unwrap_or_default();
+    recorded.retain(|dir| !dir.join(".git").exists());
     let extra = late.into_iter().zip(&files).enumerate()
-        .filter(|(_, (late, c))| (*late || unseen.contains(&c.file)) && !is_scratch(&Path::new(root).join(&c.file)))
+        .filter(|(_, (late, c))| {
+            let path = Path::new(root).join(&c.file);
+            recorded.iter().any(|dir| path.starts_with(dir))
+                || (*late || unseen.contains(&c.file)) && !is_scratch(&path)
+        })
         .map(|(i, (late, _))| (i, late)).collect();
     (activity, prepare(session, patches), Loaded { extra, ..prepare(session, files) })
 }
@@ -2491,6 +2497,24 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
+    fn a_snapshot_gains_recorded_edits_from_removed_temporary_worktrees() -> std::io::Result<()> {
+        let base = std::env::current_dir()?.join("target").join(format!("test-recorded-extra-{}", std::process::id()));
+        let store = base.join("store");
+        let entry = store.join("entry");
+        std::fs::create_dir_all(&entry)?;
+        let temp = format!("/tmp/test-recorded-extra-{}", std::process::id());
+        std::fs::write(entry.join("checkout"), &temp)?;
+        let file = format!("{temp}/a.rs");
+        let scratch = format!("{temp}-scratch/a.rs");
+        assert!(is_scratch(Path::new(&file)));
+        let activity = Activity { saved: vec![(change(&file), false), (change(&scratch), true)], ..Activity::default() };
+        let (_, _, saved) = prepare_history("ses_1", base.to_str().unwrap(), activity, Some(&store));
+        assert_eq!(saved.extra, [(0, false)]);
+        std::fs::remove_dir_all(base)
+    }
+
+    #[test]
     fn saved_edits_stand_in_for_a_diff_that_fails() {
         let mut s = with_session();
         s.apply_turns("ses_1", Ok(turns(1)));
@@ -2576,7 +2600,7 @@ mod tests {
         assert_eq!(s.changes.iter().map(|c| &c.file).collect::<Vec<_>>(), files.iter().collect::<Vec<_>>());
         assert!(s.diff.files().iter().all(|f| !f.hunks.is_empty()));
         println!("Turn {}: {} files in the selected edit", index + 1, files.len());
-        let (_, history, _) = prepare_history(&session, root, a);
+        let (_, history, _) = prepare_history(&session, root, a, None);
         assert!(history.files.iter().all(|f| !f.hunks.is_empty()));
         let git = working(&ep, &session, &old_dir, Some(first)).unwrap();
         assert_eq!(git.repo.as_deref(), Some(root));
