@@ -47,6 +47,8 @@ const REPOS: usize = 16;
 /// Largest Git answer, and largest untracked file, worth showing.
 const MAX_DIFF: usize = 16 << 20;
 const MAX_FILE: u64 = 1 << 20;
+/// Filesystem timestamps can lag the wall clock by a kernel tick on Linux.
+const FILE_CLOCK_SLACK_MS: f64 = 10.0;
 
 pub fn git_root(path: &Path) -> Option<&Path> {
     path.ancestors().find(|dir| dir.join(".git").exists())
@@ -358,10 +360,14 @@ pub fn find(calls: &[Call], root: &Path, store: Option<&Path>, wanted: impl Fn(&
     };
     let mut seen: HashSet<String> = HashSet::new();
     for (dir, calls, _) in repos.iter().filter(|(.., want)| *want).take(REPOS) {
-        let during = |at: f64, file: &str| best(calls.iter().copied().filter(|c| at >= c.ran && at <= c.end), dir, file);
+        let during = |at: f64, file: &str| {
+            let pick = |slack| best(calls.iter().copied().filter(|c| at >= c.ran - slack && at <= c.end), dir, file);
+            // Prefer a command that was already running when the file was stamped.
+            pick(0.0).or_else(|| pick(FILE_CLOCK_SLACK_MS))
+        };
         let first = calls.iter().map(|c| c.start).fold(f64::INFINITY, f64::min);
         if let Some(store) = store {
-            let versions = recorder::versions(store, dir, first);
+            let versions = recorder::versions(store, dir, first - FILE_CLOCK_SLACK_MS);
             let texts = recorder::read(store, dir, &versions);
             for v in &versions {
                 let text = |blob: &Option<String>| match blob {
@@ -483,8 +489,6 @@ mod tests {
     fn sh(dir: &Path, script: &str) -> Call {
         let now = crate::state::wall_clock_ms;
         let start = now();
-        // Linux file timestamps can lag the wall clock by a kernel tick.
-        std::thread::sleep(std::time::Duration::from_millis(20));
         let out = Command::new("sh").args(["-ec", script]).current_dir(dir)
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
             .envs([("GIT_AUTHOR_NAME", "t"), ("GIT_AUTHOR_EMAIL", "t@example.com"), ("GIT_COMMITTER_NAME", "t"), ("GIT_COMMITTER_EMAIL", "t@example.com")])
@@ -591,6 +595,32 @@ mod tests {
         assert!(found().iter().zip([0, 0, 1, 1, 2]).all(|(w, i)| w.call == calls[i].start && !w.shared));
         sh(&root, "git worktree remove --force ../wt; git branch -D feature");
         assert_eq!(steps(&found(), &wt), expect, "even with the worktree gone");
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn attributes_early_worktree_writes_despite_clock_lag() {
+        let base = base("clock-lag");
+        let (root, wt, store) = (base.join("repo"), base.join("wt"), base.join("store"));
+        sh(&root, "git init -q; git commit --allow-empty -qm start; git worktree add -q ../wt -b feature");
+        assert_eq!(recorder::capture(&store, &wt), Some(false));
+        let mut call = sh(&wt, "echo new > early.txt");
+        assert_eq!(recorder::capture(&store, &wt), Some(true));
+        let at = changed_at(&wt.join("early.txt"), true).unwrap();
+
+        for source in [None, Some(store.as_path())] {
+            for (start, end, expected) in [(at + 5.0, at + 20.0, true), (at + 11.0, at + 20.0, false), (at - 5.0, at - 1.0, false)] {
+                (call.start, call.ran, call.end) = (start, start, end);
+                let found = find(std::slice::from_ref(&call), &root, source, |_| true);
+                assert_eq!(found.iter().any(|w| w.call == start && w.exact == source.is_some()), expected, "offset {}, recorded: {}", start - at, source.is_some());
+            }
+            let active = Call { start: at - 5.0, ran: at - 5.0, end: at, ..call.clone() };
+            let later = Call { start: at + 5.0, ran: at + 5.0, end: at + 20.0, ..call.clone() };
+            let found = find(&[active, later], &root, source, |_| true);
+            let owners: Vec<_> = found.iter().filter(|w| w.exact == source.is_some()).map(|w| w.call).collect();
+            assert_eq!(owners, [at - 5.0]);
+        }
         std::fs::remove_dir_all(base).unwrap();
     }
 
