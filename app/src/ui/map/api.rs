@@ -185,7 +185,7 @@ pub fn pane(s: &State, k: &Kit, t: &Tokens, map: Rc<Map>) -> El {
         },
     );
     col().key("map-api").w_full().grow(1.0).shrink().child(head)
-        .child(col().key("map-api-list").w_full().grow(1.0).min_h(0.0).px(4.0).pb(8.0).scroll(ScrollSpec { stick_bottom: false }).child(rows))
+        .child(super::super::arrows_within(col().key("map-api-list").w_full().grow(1.0).min_h(0.0).px(4.0).pb(8.0).scroll(ScrollSpec { stick_bottom: false }).child(rows), "map-api-list"))
 }
 
 #[cfg(test)]

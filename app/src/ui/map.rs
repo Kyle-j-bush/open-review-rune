@@ -18,7 +18,7 @@ use rune_kit::diff::{LineRef, Side};
 use rune_kit::node_graph::{EdgeStroke, GraphEdge, GraphNode, GridStyle, NodeGraph, NodeGraphState, PortEndpoint, PortSpec, PortStyle, PortTone};
 use rune_theme_opencode::icons as ic;
 
-use super::{button, counts, crumb_button, spacer, split_path, status_glyph, symbols, tabular};
+use super::{button, counts, crumb_button, spacer, split_path, spoken_facts, status_glyph, symbols, tabular};
 use crate::map::{At, Card, Item, Link, Map, Ref, Target};
 use crate::model::{Change, Status};
 use crate::state::{State, View};
@@ -723,7 +723,8 @@ fn card_el(k: &Kit, t: &Tokens, c: usize, card: &Card, notes: &Evidence, all: bo
     let (dir, name) = split_path(&card.path);
     let title = text(name.to_owned()).font(k.ty.ui_medium).color(if gone { t.text2 } else { t.text }).max_lines(1).shrink().elide_middle();
     let head = row().key(format!("map-card-{c}")).w_full().h(HEAD_H).px(10.0).gap(8.0).items_center()
-        .role("button").focusable(true).press_on_return().label(format!("Show {} in the diff", card.path)).help(card.path.clone())
+        .role("button").focusable(true).press_on_return()
+        .label(format!("Show {} in the diff{}", card.path, spoken_facts(card.status, card.additions, card.deletions, card.risks() > 0))).help(card.path.clone())
         .radius(7.0).fill(if on { t.selected } else if gone { t.deleted_bg } else { Color::TRANSPARENT }).hover_fill(if on { t.selected } else { t.hover })
         .focus_ring(2.0, -2.0, t.accent)
         .child(status_glyph(k, t, card.status))
@@ -790,7 +791,8 @@ fn file_line(k: &Kit, t: &Tokens, map: &Map, c: usize, on: bool, narrow: bool) -
     let links = map.neighbours(c).len();
     let path = card.path.clone();
     let mut out = row().w_full().h(LIST_ROW_H).px(12.0).gap(8.0).items_center().radius(4.0)
-        .role("button").focusable(true).press_on_return().label(format!("Show links for {}", card.path)).help(card.path.clone())
+        .role("button").focusable(true).press_on_return()
+        .label(format!("Show links for {}{}", card.path, spoken_facts(card.status, card.additions, card.deletions, card.risks() > 0))).help(card.path.clone())
         .fill(if on { t.selected } else { Color::TRANSPARENT }).hover_fill(if on { t.selected } else { t.hover })
         .focus_ring(2.0, -2.0, t.accent)
         .child(status_glyph(k, t, card.status))
@@ -828,7 +830,8 @@ fn list(k: &Kit, t: &Tokens, map: Rc<Map>, current: Option<String>, narrow: bool
             None => el(),
         },
     );
-    col().key("map-list").w_full().grow(1.0).shrink().px(4.0).py(4.0).scroll(ScrollSpec { stick_bottom: false }).child(rows)
+    let list = col().key("map-list").w_full().grow(1.0).shrink().px(4.0).py(4.0).scroll(ScrollSpec { stick_bottom: false }).child(rows);
+    super::arrows_within(list, "map-list")
 }
 
 // ---------- the picked symbol ----------
@@ -1089,7 +1092,21 @@ pub fn pane(s: &State, area: [f32; 2], k: &Kit, t: &Tokens) -> El {
             })
         })
         .build(&s.map.graph, canvas_size(area, &s.map), k);
-    out.child(col().key("map-canvas").w_full().grow(1.0).shrink().child(canvas)).children(about).child(foot)
+    let mut canvas = col().key("map-canvas").w_full().grow(1.0).shrink().child(canvas);
+    hide_ports(&mut canvas);
+    out.child(super::arrows_within(canvas, "map-canvas")).children(about).child(foot)
+}
+
+/// Ports only anchor the lines here, and Rune always makes them buttons that take focus: take
+/// them off the Tab order and away from screen readers.
+fn hide_ports(parent: &mut El) {
+    for child in &mut parent.children {
+        if child.key.as_deref().is_some_and(|key| key.starts_with("map-graph:port:")) {
+            *child = std::mem::replace(child, el()).focusable(false).a11y_hidden();
+        } else {
+            hide_ports(child);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1151,6 +1168,89 @@ mod tests {
         rt.state.on_key(&rune::KeyEvent { key, mods: rune::Mods::default() }, &mut tx);
         rt.invalidate();
         settle(rt);
+    }
+
+    fn key_in(rt: &mut rune::Runtime<State>, key: rune::Key) {
+        rt.key(rune::KeyEvent { key, mods: rune::Mods::default() });
+        settle(rt);
+    }
+
+    /// The label of the control with keyboard focus, which is what a screen reader says.
+    fn focused_label(rt: &rune::Runtime<State>) -> Option<String> {
+        let tree = rt.accessibility_tree();
+        tree.nodes.iter().find(|(id, _)| *id == tree.focus).and_then(|(_, n)| n.label().map(str::to_owned))
+    }
+
+    #[test]
+    fn map_ports_are_not_tab_stops() {
+        let mut rt = opened(crate::fixture::linked, View::Map);
+        let stops: Vec<_> = (0..150).filter_map(|_| {
+            key_in(&mut rt, rune::Key::Tab);
+            focused_label(&rt)
+        }).collect();
+        assert!(stops.iter().any(|k| k.starts_with("Show ")), "{stops:?}");
+        let tree = rt.accessibility_tree();
+        let ports = tree.nodes.iter().filter(|(_, n)| n.label().is_some_and(|l| l.ends_with(" port")) && !n.is_hidden()).count();
+        assert_eq!(ports, 0, "screen readers skip them");
+        assert!(!stops.iter().any(|l| l.ends_with(" port")), "{stops:?}");
+    }
+
+    #[test]
+    fn arrows_in_the_map_move_between_controls_and_keep_the_turn() {
+        for scene in [crate::fixture::linked as fn(&mut State), crate::fixture::linked_large] {
+            let mut rt = opened(scene, View::Map);
+            rt.on_key = Some(|s, ev, tx| s.on_key(ev, tx));
+            let pages = if rt.state.map.map.as_ref().is_some_and(|m| m.cards.len() > CARD_LIMIT) {
+                vec![Page::Folders, Page::Api]
+            } else {
+                vec![Page::Graph, Page::Api]
+            };
+            for page in pages {
+                rt.state.show_page(page, &mut Tx::default());
+                rt.invalidate();
+                settle(&mut rt);
+                let first = match page {
+                    Page::Graph => "Show src/api/orders.rs in the diff",
+                    Page::Folders => "Show links for ",
+                    _ => "src/",
+                };
+                assert!((0..100).any(|_| {
+                    key_in(&mut rt, rune::Key::Tab);
+                    focused_label(&rt).is_some_and(|l| l.starts_with(first))
+                }), "{first}");
+                let (source, start) = (rt.state.source, focused_label(&rt));
+                let mut seen = std::collections::HashSet::new();
+                for _ in 0..60 {
+                    key_in(&mut rt, rune::Key::Down);
+                    seen.insert(focused_label(&rt));
+                }
+                assert!(seen.len() > 1, "arrows move: {seen:?}");
+                for _ in 0..80 {
+                    key_in(&mut rt, rune::Key::Up);
+                }
+                let top = focused_label(&rt);
+                key_in(&mut rt, rune::Key::Up);
+                assert_eq!(focused_label(&rt), top, "and stop at the first one, from {start:?}");
+                key_in(&mut rt, rune::Key::Up);
+                key_in(&mut rt, rune::Key::Left);
+                assert_eq!((rt.state.source, rt.state.view()), (source, View::Map));
+            }
+        }
+    }
+
+    #[test]
+    fn map_rows_and_headers_speak_status_counts_and_risk() {
+        for (scene, page, label) in [
+            (crate::fixture::linked as fn(&mut State), Page::Graph, "Show src/net/client.rs in the diff, Modified, 16 added, 3 removed, API risk"),
+            (crate::fixture::linked_large, Page::Folders, "Show links for src/service_00/handler_01.rs, Modified, 3 added, 2 removed, API risk"),
+        ] {
+            let mut rt = opened(scene, View::Map);
+            rt.state.show_page(page, &mut Tx::default());
+            rt.invalidate();
+            settle(&mut rt);
+            let tree = rt.accessibility_tree();
+            assert!(tree.nodes.iter().any(|(_, n)| n.label() == Some(label)), "{label}");
+        }
     }
 
     #[test]
@@ -1616,7 +1716,8 @@ mod tests {
         let tree = rt.accessibility_tree();
         let viewed: Vec<_> = tree.nodes.iter().filter_map(|(_, node)| node.label())
             .filter(|label| label.ends_with(", viewed")).collect();
-        assert_eq!(viewed, ["src/service_00/handler_01.rs, Modified, 3 added, 2 removed, API risk, viewed"]);
+        // Its tile, and its row in Changes.
+        assert_eq!(viewed, ["src/service_00/handler_01.rs, Modified, 3 added, 2 removed, API risk, viewed"; 2]);
     }
 
     #[test]
