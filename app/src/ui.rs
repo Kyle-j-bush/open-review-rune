@@ -1600,7 +1600,9 @@ fn file_header(s: &State, k: &Kit, t: &Tokens, file: usize, collapsed: bool, fad
         .child(path_label(k, t, &change.file, true, viewed, false).child(note))
         .child(counts(k, t, change.additions, change.deletions));
     if change.truncated {
-        header = header.child(text("Truncated").font(k.ty.small_medium).color(t.text2).px(4.0).radius(4.0).border(1.0, t.border).help("OpenCode recorded only part of this change"));
+        header = header.child(text("Truncated").font(k.ty.small_medium).color(t.text2).px(4.0).radius(4.0).border(1.0, t.border).help("The full change is unavailable"));
+    } else if change.additions > 0 && change.additions == change.deletions && crate::work::line_endings_only(&change.patch) {
+        header = header.child(text("Line endings only").key(format!("line-endings-{file}")).font(k.ty.small_medium).color(t.text2).px(4.0).radius(4.0).border(1.0, t.border));
     }
     if let Some(step) = s.current_activity().and_then(|a| a.steps.iter().find(|step| step.shared.contains(&change.file))) {
         header = header.child(text("Unclear author").font(k.ty.small_medium).color(t.text2).px(4.0).radius(4.0).border(1.0, t.border)
@@ -1956,6 +1958,17 @@ mod tests {
         for _ in 0..2 { settle(&mut rt); } // The invisible overlay and rail go too.
         assert!(rt.state.jump.is_none());
         assert!(!rt.animating());
+    }
+
+    #[test]
+    fn labels_changes_that_only_convert_line_endings() {
+        let mut rt = long_lists(1, 1, false);
+        assert!(rt.find("line-endings-0").is_none());
+        let change = crate::work::change("src/f0.rs", Some("same\r\n"), Some("same\n")).unwrap();
+        rt.state.show_changes(rt.state.diff_key().unwrap(), vec![change]);
+        rt.invalidate();
+        settle(&mut rt);
+        assert!(rt.find("line-endings-0").is_some());
     }
 
     #[test]

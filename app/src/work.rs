@@ -3,6 +3,7 @@
 //! OpenCode records edits, Git records commits, and snapshots record moments. Following a file's
 //! text from one to the next shows what each really changed, and joins several into one diff.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::rc::Rc;
 
@@ -53,9 +54,12 @@ struct Patch {
 }
 
 fn parse(c: &Change) -> Option<Patch> {
+    if c.truncated && c.patch.is_empty() {
+        return None;
+    }
     let mut hunks: Vec<Hunk> = Vec::new();
     let mut to_end = false;
-    for line in c.patch.lines() {
+    for line in c.patch.split_terminator('\n') {
         if let Some(head) = line.strip_prefix("@@ -") {
             let mut old = head.split(' ').next()?.split(',');
             let (start, count) = (old.next()?.parse::<usize>().ok()?, old.next().map_or(Some(1), |n| n.parse().ok())?);
@@ -85,6 +89,27 @@ fn parse(c: &Change) -> Option<Patch> {
     let whole = to_end && (bare || hunks.len() == 1 && hunks[0].start == 0);
     let lost = c.truncated && c.status == Status::Modified && (created || bare);
     (lost || !c.truncated).then_some(Patch { hunks, to_end: to_end || lost, whole: whole || lost, lost })
+}
+
+/// Text with Git's line endings. Under `core.autocrlf` a file has CRLF on disk and LF in Git, so
+/// patches follow each other whichever they use.
+fn lf(text: &str) -> String {
+    text.replace("\r\n", "\n")
+}
+
+/// Whether the two are one line, however it ends.
+fn same(a: &str, b: &str) -> bool {
+    a == b || lf(a) == lf(b)
+}
+
+/// Whether a Git or snapshot patch replaces lines that end one way with lines that end the other.
+fn converts_endings(patch: &str) -> bool {
+    let crlf = |mark| {
+        let mut lines = patch.split('\n').skip(2).filter_map(|l| l.strip_prefix(mark)).peekable();
+        lines.peek()?;
+        Some(lines.any(|l| l.ends_with('\r')))
+    };
+    matches!((crlf('-'), crlf('+')), (Some(old), Some(new)) if old != new)
 }
 
 fn joined(lines: impl IntoIterator<Item = Rc<str>>) -> String {
@@ -170,7 +195,7 @@ impl Track {
                     Line::New(known) => known,
                     Line::First(i) => self.first[*i].get_or_insert_with(|| text.clone()),
                 };
-                if known != text {
+                if !same(known, text) {
                     return false;
                 }
                 if *mark == ' ' {
@@ -207,9 +232,12 @@ impl Track {
         if c.status == Status::Deleted || !self.exists {
             return (c.status == Status::Deleted) != self.exists;
         }
+        let converts = converts_endings(&c.patch);
         let new: Vec<_> = patch.hunks.iter().flat_map(|h| &h.lines).filter(|(mark, _)| *mark != '-').collect();
         (new.len() == self.now.len() || self.open && new.len() > self.now.len())
-            && self.now.iter().zip(&new).all(|(line, (mark, text))| self.text(line).map_or(*mark == ' ', |known| known == *text))
+            && self.now.iter().zip(&new).all(|(line, (mark, text))| self.text(line).map_or(*mark == ' ', |known| {
+                if converts { known == *text } else { same(&known, text) }
+            }))
             && new[self.now.len()..].iter().all(|(mark, _)| *mark == ' ')
     }
 
@@ -249,7 +277,7 @@ fn without_unknown(c: Change) -> Option<Change> {
         }
         part.clear();
     };
-    for line in c.patch.lines().skip(3) {
+    for line in c.patch.split_terminator('\n').skip(3) {
         if line[1..].starts_with(UNKNOWN) {
             if !line.starts_with(' ') {
                 return None;
@@ -262,7 +290,7 @@ fn without_unknown(c: Change) -> Option<Change> {
         new += usize::from(line.starts_with([' ', '+']));
     }
     flush(&mut part, old, new);
-    let head: String = c.patch.lines().take(2).map(|l| format!("{l}\n")).collect();
+    let head: String = c.patch.split_terminator('\n').take(2).map(|l| format!("{l}\n")).collect();
     Some(Change { patch: (head + &patch).into(), ..c })
 }
 
@@ -272,7 +300,24 @@ pub fn change(file: &str, before: Option<&str>, after: Option<&str>) -> Option<C
         return None;
     }
     let name = |text: Option<&str>| text.map(|_| file.to_owned());
-    let diff = FileDiff::between_with_context(name(before), name(after), before.unwrap_or(""), after.unwrap_or(""), 1_000_000);
+    // Rune skips one trailing CR per line; add one so the diff compares and keeps the original.
+    fn keep_cr(text: &str) -> Cow<'_, str> {
+        if !text.contains("\r\n") && !text.ends_with('\r') {
+            return Cow::Borrowed(text);
+        }
+        let mut text = text.replace("\r\n", "\r\r\n");
+        if text.ends_with('\r') {
+            text.push('\r');
+        }
+        Cow::Owned(text)
+    }
+    let diff = FileDiff::between_with_context(
+        name(before),
+        name(after),
+        &keep_cr(before.unwrap_or("")),
+        &keep_cr(after.unwrap_or("")),
+        1_000_000,
+    );
     if diff.binary {
         return None;
     }
@@ -304,6 +349,30 @@ pub fn change(file: &str, before: Option<&str>, after: Option<&str>) -> Option<C
     })
 }
 
+/// Whether each replacement preserves the text of its lines and only changes LF vs. CRLF.
+pub fn line_endings_only(patch: &str) -> bool {
+    if !patch.contains("\r\n") || patch.lines().collect::<Vec<_>>().windows(2).any(|lines| {
+        lines[1].starts_with("\\ No newline") && lines[0].starts_with(['+', '-'])
+    }) {
+        return false;
+    }
+    let mut changed = false;
+    // Context lines separate replacements; don't mistake moving a line for changing its ending.
+    for block in patch.split("\n@@ ").skip(1).flat_map(|hunk| hunk.split("\n ")) {
+        let lines = || block.split('\n').skip(1);
+        let mut old = lines().filter_map(|line| line.strip_prefix('-'));
+        let mut new = lines().filter_map(|line| line.strip_prefix('+'));
+        loop {
+            match (old.next(), new.next()) {
+                (None, None) => break,
+                (Some(a), Some(b)) if a.trim_end_matches('\r') == b.trim_end_matches('\r') => changed |= a != b,
+                _ => return false,
+            }
+        }
+    }
+    changed
+}
+
 /// Puts every write to every file in order and leaves each with only what it changed: one that
 /// brings nothing new (a commit of recorded edits, a snapshot of someone else's) goes away.
 pub fn settle(mut writes: Vec<Write>) -> Vec<Write> {
@@ -320,7 +389,10 @@ pub fn settle(mut writes: Vec<Write>) -> Vec<Write> {
             } else if !w.exact || parse(&raw).is_some_and(|p| p.lost) {
                 // It says only what the file holds now. Compare that with what we know it held.
                 if let (Some(before), Some(Some(after))) = (track.now(), Track::new(&raw).map(|t| t.now().flatten())) {
-                    match change(&file, before.as_deref(), Some(&after)) {
+                    // Git's text may have other line endings than the disk, unless it shows a change of them.
+                    let git = !w.exact && !w.recorded && !converts_endings(&raw.patch);
+                    let text = |text: String| if git { lf(&text) } else { text };
+                    match change(&file, before.map(text).as_deref(), Some(&text(after))) {
                         Some(change) => w.change = change,
                         None => keep = w.recorded,
                     }
@@ -466,6 +538,58 @@ mod tests {
         assert_eq!(left[1].change, step(Some("a\n"), Some("b\n")));
         let alone = settle(vec![write(2.0, written("a.rs", "b\n", false), true, true)]);
         assert!(alone[0].change.truncated);
+    }
+
+    #[test]
+    fn joining_git_changes_preserves_line_endings() {
+        let git = Change {
+            file: "a.rs".into(),
+            patch: "--- a/a.rs\n+++ b/a.rs\n@@ -1 +1 @@\n-old\r\n+middle\n".into(),
+            additions: 1,
+            deletions: 1,
+            status: Status::Modified,
+            truncated: false,
+        };
+        let last = step(Some("middle\n"), Some("old\n"));
+        let joined = net([(&git, false), (&last, false)]);
+        assert_eq!(joined.len(), 1);
+        assert!(joined[0].0.patch.ends_with("-old\r\n+old\n"));
+        assert!(line_endings_only(&joined[0].0.patch));
+        assert!(!line_endings_only(&git.patch));
+        assert!(!line_endings_only(&step(Some("a\r\nb\r\n"), Some("b\na\n")).patch));
+        assert!(line_endings_only(&step(Some("a\r\nlast"), Some("a\nlast")).patch));
+        assert!(!line_endings_only(&step(Some("a\r\nlast"), Some("a\nlast\n")).patch));
+        let mixed = step(Some("old\r\nsecond\nend\r"), Some("old\nchanged\nend\r"));
+        assert_eq!(
+            Track::new(&mixed).unwrap().now().unwrap().as_deref(),
+            Some("old\nchanged\nend\r")
+        );
+        assert!(mixed.patch.contains("-old\r\n"));
+    }
+
+    #[test]
+    fn git_text_follows_crlf_edits_and_a_change_of_endings_stays() {
+        let (crlf, clean) = ("one\r\nold\r\n", "one\nold\n");
+        let edit = step(Some("one\r\nfirst\r\n"), Some(crlf));
+        let edit = Change { patch: format!("Index: a.rs\n===\n{}", edit.patch).into(), ..edit };
+        let edit = write(1.0, edit, true, true);
+        // Committed with `core.autocrlf`: nothing new.
+        let commit = write(2.0, step(Some("one\nfirst\n"), Some(clean)), false, false);
+        assert_eq!(settle(vec![edit.clone(), commit]).len(), 1);
+        // Converted by a command: the endings changed.
+        for exact in [false, true] {
+            let converted = write(2.0, step(Some(crlf), Some(clean)), false, exact);
+            let left = settle(vec![edit.clone(), converted]);
+            assert_eq!(left.len(), 2);
+            assert!(line_endings_only(&left[1].change.patch));
+        }
+        // Changed again by a command, as the recorder (exact) or Git sees it: still one row.
+        for (before, exact) in [("one\nold\n", true), ("one\nfirst\n", false)] {
+            let again = write(2.0, step(Some(before), Some("one\nthree\n")), false, exact);
+            let left = settle(vec![edit.clone(), again]);
+            assert_eq!(left.len(), 2);
+            assert_eq!(net(left.iter().map(|w| (&w.change, false))).len(), 1, "exact: {exact}");
+        }
     }
 
     #[test]
