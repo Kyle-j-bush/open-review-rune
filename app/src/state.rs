@@ -11,7 +11,7 @@ use rune_kit::diff::{DiffMode, DiffState, Expand, FileDiff, LineRef, Side, parse
 
 use crate::activity::{self, Activity, Kind};
 use crate::client::{self, Endpoint, Event};
-use crate::model::{self, Change, Session, Turn};
+use crate::model::{self, Change, Listed, Session, Turn};
 use crate::shell_edits::{git, git_root, is_scratch};
 use crate::symbols::{self, SymbolChange};
 use crate::theme::size;
@@ -255,7 +255,8 @@ pub struct State {
     pub(crate) update: Option<Update>,
     update_job: Latest<Option<Update>>,
     dirty: Dirty,
-    sessions_job: Latest<Answer<Vec<Session>>>,
+    /// The answer comes with the selection it was asked to keep.
+    sessions_job: Latest<(Option<String>, Answer<Listed>)>,
     turns_job: Latest<(String, Answer<Vec<Turn>>)>,
     diff_job: Latest<(DiffKey, Answer<Loaded>)>,
     activity_job: Latest<(ActKey, Answer<History>)>,
@@ -425,7 +426,10 @@ impl State {
     fn request_sessions(&mut self) {
         let Some(ep) = self.endpoint().cloned() else { return };
         self.dirty.sessions = false;
-        self.sessions_job.request(ep, |ep| model::load_sessions(&ep));
+        self.sessions_job.request((ep, self.session.clone()), |(ep, keep)| {
+            let sessions = model::load_sessions(&ep, keep.as_deref());
+            (keep, sessions)
+        });
     }
 
     fn request_turns(&mut self) {
@@ -1204,9 +1208,9 @@ impl State {
             self.now_ms = now;
         }
         tx.wake_after_key(CLOCK_WAKE, Duration::from_millis((step - now % step).max(1.0) as u64));
-        if let Some(answer) = self.sessions_job.take() {
+        if let Some((keep, answer)) = self.sessions_job.take() {
             changed = true;
-            self.apply_sessions(answer);
+            self.apply_listed(keep, answer);
         }
         if let Some((id, answer)) = self.turns_job.take() {
             changed = true;
@@ -1299,9 +1303,11 @@ impl State {
     }
 
     /// The live stream reconnected; events sent while it was away are lost. Refresh the session
-    /// list, and everything the selection shows when its session was working.
+    /// list, everything the selection shows when its session was working, and missing turns.
     fn resync(&mut self) {
         self.dirty.sessions = true;
+        // An empty session's first prompt may have come and gone while the stream was away.
+        self.dirty.turns |= self.turns.is_empty();
         if self.selected().is_some_and(|s| s.busy) {
             self.dirty.turns = true;
             self.dirty.activity = true;
@@ -1347,6 +1353,28 @@ impl State {
         }
     }
 
+    /// Applies a loaded list without letting a session drop out for merely not being in it.
+    fn apply_listed(&mut self, keep: Option<String>, answer: Answer<Listed>) {
+        let Listed { mut sessions, error, gone } = match answer {
+            Ok(listed) => listed,
+            Err(e) => return self.apply_sessions(Err(e)),
+        };
+        let listed: HashSet<String> = sessions.iter().map(|s| s.id.clone()).collect();
+        let missing = |s: &&Session| !listed.contains(&s.id) && Some(&s.id) != gone.as_ref();
+        if error.is_some() {
+            // An incomplete list proves nothing about what it leaves out.
+            sessions.extend(self.sessions.iter().filter(missing).cloned());
+        } else if keep != self.session
+            && let Some(selected) = self.selected().filter(missing)
+        {
+            // Picked while the list was loading, so it wasn't asked about: ask again.
+            sessions.push(selected.clone());
+            self.dirty.sessions = true;
+        }
+        self.apply_sessions(Ok(sessions));
+        self.sessions_error = error;
+    }
+
     fn apply_sessions(&mut self, answer: Answer<Vec<Session>>) {
         match answer {
             Ok(sessions) => {
@@ -1380,7 +1408,8 @@ impl State {
             }
         };
         self.turns_error = None;
-        let first_load = !self.turns_ready();
+        // A session's first turn is followed like a first load.
+        let first_load = !self.turns_ready() || (self.turns.is_empty() && !turns.is_empty());
         let before = self.diff_key();
         // Where the selection's ends were, by message ID, so it survives reordering.
         let ends = match self.source {
@@ -1960,6 +1989,58 @@ mod tests {
     }
 
     #[test]
+    fn the_first_prompt_of_an_empty_session_is_followed() {
+        let mut s = with_session();
+        s.apply_turns("ses_1", Ok(Vec::new()));
+        s.show_changes(s.diff_key().unwrap(), vec![change("a.rs")]);
+        s.apply_turns("ses_1", Ok(Vec::new()));
+        assert!(s.source == Source::Working && s.changes.len() == 1, "still empty, so nothing reloads");
+        s.apply_turns("ses_1", Ok(turns(1)));
+        assert_eq!(s.source, Source::Turns(0, 0));
+    }
+
+    fn list(ids: &[&str], error: Option<&str>, gone: Option<&str>) -> Answer<Listed> {
+        Ok(Listed { sessions: ids.iter().map(|id| session(id)).collect(), error: error.map(Into::into), gone: gone.map(Into::into) })
+    }
+
+    #[test]
+    fn an_incomplete_list_drops_only_what_the_server_lost() {
+        let mut s = with_session();
+        s.sessions.push(session("ses_old"));
+        s.select_session("ses_old".into());
+        s.apply_listed(Some("ses_old".into()), list(&["ses_2"], Some("timed out"), None));
+        assert_eq!(s.sessions.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), ["ses_2", "ses_1", "ses_old"]);
+        assert!(s.session.as_deref() == Some("ses_old") && s.sessions_error.as_deref() == Some("timed out"));
+        s.apply_listed(Some("ses_old".into()), list(&["ses_2"], Some("timed out"), Some("ses_old")));
+        assert!(s.session.as_deref() == Some("ses_2") && s.sessions.len() == 2);
+        // At startup there is nothing older to keep; the pages that loaded are usable.
+        let mut s = State::new(Viewed::in_memory());
+        s.apply_listed(None, list(&["ses_1"], Some("OpenCode answered 500"), None));
+        assert!(s.session.as_deref() == Some("ses_1") && s.sessions_error.is_some());
+    }
+
+    #[test]
+    fn a_reconnect_looks_for_an_empty_sessions_first_prompt() {
+        let mut s = with_session();
+        s.apply_turns("ses_1", Ok(Vec::new()));
+        s.dirty = Dirty::default();
+        s.resync();
+        assert!(s.dirty.turns);
+    }
+
+    #[test]
+    fn a_session_picked_while_the_list_loads_is_not_dropped() {
+        let mut s = with_session();
+        s.sessions.push(session("ses_old"));
+        s.select_session("ses_old".into());
+        s.apply_listed(Some("ses_1".into()), list(&["ses_1"], None, None));
+        assert!(s.session.as_deref() == Some("ses_old") && s.dirty.sessions);
+        // Asked about and still missing: it is gone.
+        s.apply_listed(Some("ses_old".into()), list(&["ses_1"], None, Some("ses_old")));
+        assert_eq!(s.session.as_deref(), Some("ses_1"));
+    }
+
+    #[test]
     fn pin_tracks_the_message_until_following_resumes() {
         let mut s = with_session();
         s.apply_turns("ses_1", Ok(turns(3)));
@@ -2196,7 +2277,7 @@ mod tests {
         let (tx, rx) = channel();
         let mut s = State::new(Viewed::in_memory());
         s.live = Some(rx);
-        s.sessions_job.request((), |()| Err("old server".into()));
+        s.sessions_job.request((), |()| (None, Err("old server".into())));
         while s.sessions_job.is_pending() {
             std::thread::yield_now();
         }
@@ -2514,8 +2595,8 @@ mod tests {
             && (s.changes_for.is_none() && s.diff_error.is_none() || s.activity_for.is_none() && s.activity_error.is_none())
         {
             s.drain_live();
-            if let Some(a) = s.sessions_job.take() {
-                s.apply_sessions(a);
+            if let Some((keep, a)) = s.sessions_job.take() {
+                s.apply_listed(keep, a);
             }
             if let Some((id, a)) = s.turns_job.take() {
                 s.apply_turns(&id, a);

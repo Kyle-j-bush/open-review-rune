@@ -2,6 +2,7 @@
 //! Layout follows `docs/design-system.md`.
 
 use std::collections::HashSet;
+use std::rc::Rc;
 
 use rune::{Align, Color, Cursor, Cx, Cycle, El, GrowthSpec, Icon, Key, Orientation, Phase as DragPhase, ScrollSpec, Side, Tx, col, el, icon, row, text};
 use rune_kit::diff::{DiffMode, DiffRowKind, DiffRowMeta, DiffView, Expand, FoldRow};
@@ -10,7 +11,7 @@ use rune_kit::{AnsiLog, AnsiPalette, Kit, Markdown, SegmentedControl};
 use rune_theme_opencode::icons as ic;
 
 use crate::activity::{self, Activity, Kind, Phase, Step};
-use crate::model::{Change, Status};
+use crate::model::{Change, Session, Status};
 use crate::state::{ACTIVITY_ROWS, Conn, Context, JUMP_FADE, Jump, Picker, Preview, Source, State, View};
 use crate::theme::{self, Tokens, size};
 use crate::update::RELEASE_PAGE;
@@ -491,25 +492,23 @@ fn picker_menu(s: &State, k: &Kit, t: &Tokens, picker: Picker) -> El {
         let project = picker == Picker::Project;
         // Keep OpenCode's order, using the first session to represent each other project.
         let mut folders = HashSet::new();
-        for item in s.sessions.iter().filter(|item| {
-            if project { folders.insert(item.root.as_str()) } else { item.root == selected.root }
-        }) {
-            let item = if project && item.root == selected.root { selected } else { item };
-            let id = item.id.clone();
-            let name = if project { folder_name(&item.root) } else { &item.title };
-            // A chat in a worktree (or a subfolder) says which one.
-            let place = (!project && item.directory != item.root).then(|| folder_name(&item.directory));
-            let detail = if project { item.root.clone() } else if place.is_some() { format!("{}\n{}", item.title, item.directory) } else { item.title.clone() };
-            let current = selected.id == id;
-            list = list.child(
-                list_row(format!("pick-{id}"), t, size::ROW_H, if current { Sel::Quiet } else { Sel::None }, false)
-                    .role("button").focusable(true).press_on_return().label(name.to_owned()).help(detail)
-                    .child(text(name.to_owned()).font(k.ty.ui).color(t.text).grow(1.0).shrink().max_lines(1))
-                    .children(place.map(|place| text(place.to_owned()).font(k.ty.small).color(t.text3).max_lines(1).max_w(110.0)))
-                    .child(text(if current { "✓" } else { "" }).font(k.ty.ui_medium).color(t.accent))
-                    .on_press(move |s: &mut State| s.select_session(id.clone())),
-            );
-        }
+        // The current project is represented by the chat on screen.
+        let current = s.sessions.iter().position(|item| item.id == selected.id);
+        let shown: Rc<[usize]> = s.sessions.iter().enumerate()
+            .filter(|(_, item)| if project { folders.insert(item.root.as_str()) } else { item.root == selected.root })
+            .map(|(i, item)| current.filter(|_| project && item.root == selected.root).unwrap_or(i))
+            .collect();
+        let keys = shown.clone();
+        let (row_k, row_t) = (k.clone(), *t);
+        // Projects can hold thousands of chats, so only the rows near the view are built.
+        list = list.child(col().key("picker-rows").w_full().growth(GrowthSpec::default()).virtual_rows(
+            shown.len(),
+            size::ROW_H,
+            move |s: &State, i| keys.get(i).and_then(|&i| s.sessions.get(i))
+                .map_or_else(|| format!("pick-gone-{i}"), |item| format!("pick-{}", item.id)).into(),
+            move |s: &State, i| shown.get(i).and_then(|&i| s.sessions.get(i))
+                .map_or_else(el, |item| picker_row(s, &row_k, &row_t, item, project)),
+        ));
     }
     let backdrop = el().key("picker-backdrop").pin(Some(0.0), Some(size::TOOLBAR_H), Some(0.0), Some(0.0)).fill(Color::TRANSPARENT)
         .on_press(|s: &mut State| s.picker = None);
@@ -526,6 +525,21 @@ fn picker_menu(s: &State, k: &Kit, t: &Tokens, picker: Picker) -> El {
     // left open to the keys.
     let card = if picker == Picker::Turn { card } else { card.modal(true, |s: &mut State| s.picker = None) };
     col().key("picker-layer").absolute(0.0, 0.0).w_full().h_full().child(backdrop).child(card)
+}
+
+fn picker_row(s: &State, k: &Kit, t: &Tokens, item: &Session, project: bool) -> El {
+    let id = item.id.clone();
+    let name = if project { folder_name(&item.root) } else { &item.title };
+    // A chat in a worktree (or a subfolder) says which one.
+    let place = (!project && item.directory != item.root).then(|| folder_name(&item.directory));
+    let detail = if project { item.root.clone() } else if place.is_some() { format!("{}\n{}", item.title, item.directory) } else { item.title.clone() };
+    let current = s.session.as_ref() == Some(&id);
+    list_row(format!("pick-{id}"), t, size::ROW_H, if current { Sel::Quiet } else { Sel::None }, false)
+        .role("button").focusable(true).press_on_return().label(name.to_owned()).help(detail)
+        .child(text(name.to_owned()).font(k.ty.ui).color(t.text).grow(1.0).shrink().max_lines(1))
+        .children(place.map(|place| text(place.to_owned()).font(k.ty.small).color(t.text3).max_lines(1).max_w(110.0)))
+        .child(text(if current { "✓" } else { "" }).font(k.ty.ui_medium).color(t.accent))
+        .on_press(move |s: &mut State| s.select_session(id.clone()))
 }
 
 // ---------- now: what the agent is doing ----------
@@ -1072,6 +1086,10 @@ fn changes_status(s: &State, k: &Kit, t: &Tokens) -> El {
     }
     if let Some(error) = s.turns_failed() {
         return error_note(k, t, "Couldn't load turns", error);
+    }
+    // Without local Git, a session with no turns has nothing to ask for.
+    if s.turns_ready() && s.turns.is_empty() && !s.working_available() {
+        return note(k, t, "No turns yet");
     }
     let waiting = matches!(s.source, Source::Turns(..)) && s.current_activity().is_none() && s.activity_error.is_none();
     let words = match (s.diff_loading || waiting || s.changes_for.is_none(), s.source) {
@@ -1676,6 +1694,50 @@ mod tests {
     }
 
     #[test]
+    fn a_long_chat_picker_builds_a_window_and_its_last_chat_works() {
+        let mut s = demo();
+        let first = s.selected().unwrap().clone();
+        s.sessions = (0..10_000).map(|i| crate::model::Session { id: format!("ses_{i}"), ..first.clone() }).collect();
+        s.session = Some("ses_0".into());
+        s.picker = Some(Picker::Session);
+        let mut rt = laid_out(s);
+        settle(&mut rt);
+        assert!(rt.find("pick-ses_0").is_some() && rt.find("pick-ses_200").is_none());
+        let (x, y) = rt.find("pick-ses_0").unwrap();
+        rt.wheel(x, y, -1_000_000.0);
+        settle(&mut rt);
+        click(&mut rt, "pick-ses_9999");
+        assert_eq!(rt.state.session.as_deref(), Some("ses_9999"));
+    }
+
+    #[test]
+    fn the_project_picker_shows_the_current_project_as_the_chat_on_screen() {
+        let mut s = demo();
+        let first = s.selected().unwrap().clone();
+        s.sessions = (0..3).map(|i| crate::model::Session { id: format!("ses_{i}"), ..first.clone() }).collect();
+        s.session = Some("ses_2".into());
+        s.picker = Some(Picker::Project);
+        let rt = laid_out(s);
+        assert!(rt.find("pick-ses_2").is_some() && rt.find("pick-ses_0").is_none());
+    }
+
+    #[test]
+    fn a_remote_session_with_no_turns_does_not_claim_to_load() {
+        let mut s = demo();
+        let id = s.session.clone();
+        s.sessions.iter_mut().filter(|x| Some(&x.id) == id.as_ref()).for_each(|x| x.workspace = Some("wrk_1".into()));
+        s.turns.clear();
+        s.source = Source::Working;
+        s.changes.clear();
+        s.changes_for = None;
+        s.activity = None;
+        s.activity_for = None;
+        s.sidebar_hidden = true;
+        let shown = format!("{:?}", laid_out(s).accessibility_tree());
+        assert!(shown.contains("No turns yet") && !shown.contains("Loading changes"));
+    }
+
+    #[test]
     fn a_failed_load_of_a_new_turn_replaces_the_held_timeline_with_retry() {
         let mut s = demo();
         s.source = Source::Turns(1, 1);
@@ -2047,5 +2109,21 @@ mod tests {
             let at = rt.state.current_file();
             assert!(!rt.state.sidebar_hidden && listed(&rt, at), "reopened with {reopen} at {at}");
         }
+    }
+
+    #[test]
+    fn arrows_walk_a_long_chat_picker_past_the_built_rows() {
+        let mut s = demo();
+        let first = s.selected().unwrap().clone();
+        s.sessions = (0..10_000).map(|i| crate::model::Session { id: format!("ses_{i}"), ..first.clone() }).collect();
+        s.session = Some("ses_0".into());
+        let mut rt = laid_out(s);
+        rt.on_key = Some(|s, ev, tx| s.on_key(ev, tx));
+        click(&mut rt, "session-picker-button");
+        for _ in 0..100 {
+            press(&mut rt, rune::Key::Down);
+        }
+        press(&mut rt, rune::Key::Enter);
+        assert_eq!(rt.state.session.as_deref(), Some("ses_100"));
     }
 }
