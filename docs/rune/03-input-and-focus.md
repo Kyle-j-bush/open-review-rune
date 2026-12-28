@@ -121,7 +121,7 @@ fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
 
 ### Pitfalls
 
-- `on_key` on `AppSpec` is a plain `fn`. It cannot capture; put logic on `State` and call `State::on_key` (as `app/src/state.rs:509` does).
+- `on_key` on `AppSpec` is a plain `fn`. It cannot capture; put logic on `State` and call `State::on_key` (as `on_key` in [`app/src/main.rs`](../../app/src/main.rs) does).
 - Return `false` for keys you do not use, or Tab, Space and Return stop working.
 - Space presses any focused control; Return presses only list and link rows. Add `.press_on_return()` to a focusable `role("button")` row that should act on Return (`El::press_on_return`, `rune-el/src/el/focus.rs`; checked in `rune-runtime/src/runtime/input/focus/query.rs` `takes_return`).
 - Bail out on `mods.cmd || mods.ctrl || mods.alt` for plain-letter shortcuts, so Cmd+C is never swallowed.
@@ -149,7 +149,7 @@ fn click(&mut self, i: usize, mods: Mods) {
 }
 ```
 
-Up/Down live in the `AppSpec.on_key` handler: `Key::Up => self.move_by(-1, ev.mods.shift, tx)`. Full program: `_list`. The real app does the same with `step_turn(up, ev.mods.shift)` (`app/src/state.rs:514`) and `click_turn(i, tx.mods().shift)` (`app/src/ui.rs:369`).
+Up/Down live in the `AppSpec.on_key` handler: `Key::Up => self.move_by(-1, ev.mods.shift, tx)`. Full program: `_list`. In the app, `State::on_key` in [`app/src/state.rs`](../../app/src/state.rs) passes `ev.mods.shift` to `step_turn`, and `turn_list` in [`app/src/ui.rs`](../../app/src/ui.rs) passes `tx.mods().shift` to `click_turn`.
 
 Alternative for a list that should own its keys: put `.focusable(true).on_key(...)` on the list container (handler runs only while focus is inside, a click inside focuses it).
 

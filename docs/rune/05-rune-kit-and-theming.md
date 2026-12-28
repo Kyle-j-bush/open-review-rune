@@ -155,7 +155,7 @@ fn load() -> Vec<FileDiff> {
 | Selection | `diff.selection()`, `diff.selected_text()` |
 | Key routing | `diff.key(&ev, tx) -> bool`: arrows, `j/k` hunks, `]`/`[` files, Space, Escape, Cmd+C |
 
-Handle app shortcuts first, then call `s.diff.key(ev, tx)` (`app/src/state.rs:509`). Navigation respects editor, annotation and unrelated control focus (`diff/state/nav.rs:106-119`).
+Handle app shortcuts first, then call `s.diff.key(ev, tx)` (see `State::on_key` in [`app/src/state.rs`](../../app/src/state.rs)). Navigation respects editor, annotation and unrelated control focus (`diff/state/nav.rs:106-119`).
 
 ### DiffLook
 
@@ -239,13 +239,13 @@ fn reload(s: &mut State, files: Vec<FileDiff>, tx: &mut Tx) {
 }
 ```
 
-(`app/src/state.rs:484` compares its own `Change` list instead, and re-applies `set_mode` after building a fresh `DiffState`.) Re-apply collapses (viewed files) after `set_files`; they were reset.
+(`State::display_changes` in [`app/src/state.rs`](../../app/src/state.rs) compares its `Change` list and viewed marks before updating files on the existing `DiffState`.) Re-apply collapses (viewed files) after `set_files`; they were reset.
 
 ### Folding
 
 - `fold` takes `u32` context lines. `parse(p).into_iter().map(|f| f.fold(n))` pairs lines twice; use `parse_folded(patch, n)`, which pairs once (`parse.rs:115`).
 - Only single-hunk, whole-file (full-context) patches fold and become expandable; others come back unchanged. For a normal `git diff` with 3 lines of context, expect the "folded" look only if you asked git for full context (`-U999999`).
-- Parse large diffs on a worker (`prepare`, `app/src/state.rs:540`). Send `Vec<FileDiff>` back and build `DiffState` on the UI thread.
+- Parse large diffs on a worker (see `prepare` in [`app/src/state.rs`](../../app/src/state.rs)). Send `Vec<FileDiff>` back and update `DiffState` on the UI thread.
 
 ### Collapsing
 
