@@ -2,15 +2,15 @@
 
 use super::*;
 use std::io::Read;
-use std::path::Path;
-use std::process::{Command, Stdio};
+use std::path::{Component, Path, PathBuf};
+use std::process::Stdio;
 use std::time::{Duration, Instant};
 
 // Ask Git for names only. Read the working files, including local edits.
 fn files(root: &Path) -> Option<Vec<u8>> {
-    let mut child = Command::new("git").current_dir(root)
-        .args(["-c", "core.fsmonitor=false", "ls-files", "-z", "--cached"])
-        .stdin(Stdio::null()).stderr(Stdio::null()).stdout(Stdio::piped()).spawn().ok()?;
+    let mut child = crate::shell_edits::git(root)
+        .args(["ls-files", "-z", "--cached"])
+        .stdout(Stdio::piped()).spawn().ok()?;
     let mut names = Vec::new();
     let result = child.stdout.take()?.take(2 << 20).read_to_end(&mut names);
     let status = child.wait().ok()?;
@@ -23,7 +23,7 @@ fn files(root: &Path) -> Option<Vec<u8>> {
 fn read(root: &Path, path: &str, budget: &mut u64) -> Option<String> {
     let mut file = root.to_owned();
     for part in Path::new(path).components() {
-        let std::path::Component::Normal(name) = part else { return None };
+        let Component::Normal(name) = part else { return None };
         file.push(name);
         if file.is_symlink() { return None; }
     }
@@ -92,8 +92,18 @@ pub(super) fn extend(map: &mut Map, root: &Path, changes: &[Change], nodes: &[Ve
         }
     }
     if named.is_empty() { return; }
-    let Some(root) = crate::shell_edits::git_root(root).and_then(|root| root.canonicalize().ok()) else { return };
-    let Some(names) = files(&root) else { return };
+    let folder = root.canonicalize().unwrap_or_else(|_| root.to_owned());
+    let Some(root) = crate::shell_edits::git_root(&folder) else { return };
+    let Some(names) = files(root) else { return };
+    // Git names files from the top of the repo, which can be above the session folder. Compare
+    // everything that way until the scan is done.
+    let inside = slashed(&folder.strip_prefix(root).unwrap_or(Path::new("")).to_string_lossy());
+    let full: Vec<String> = map.cards.iter().map(|c| in_repo(root, &folder, &c.path)).collect();
+    let renamed: Vec<(String, &HashSet<String>)> = map.cards.iter().zip(&full)
+        .filter_map(|(c, full)| Some((full.clone(), passed.get(c.path.as_str())?))).collect();
+    let passed: &HashMap<&str, HashSet<String>> = &renamed.iter().map(|(path, names)| (path.as_str(), (*names).clone())).collect();
+    let user_paths: Vec<String> = map.users.iter().map(|u| in_repo(root, &folder, &u.path)).collect();
+    let shown: Vec<String> = map.cards.iter_mut().zip(full).map(|(c, full)| std::mem::replace(&mut c.path, full)).collect();
     // shortcut: a bounded scan can miss references; use a persistent index if large checkouts need full coverage.
     let deadline = Instant::now() + Duration::from_millis(600);
     let mut budget = 12 << 20;
@@ -106,7 +116,7 @@ pub(super) fn extend(map: &mut Map, root: &Path, changes: &[Change], nodes: &[Ve
     paths.sort_by_key(|(p, _)| !(p.contains("test") || p.contains(".spec.")));
     for (path, (lang, syntax)) in paths.into_iter().take(3000) {
         if remaining == 0 || budget == 0 || Instant::now() > deadline { break; }
-        let Some(text) = read(&root, path, &mut budget) else { continue };
+        let Some(text) = read(root, path, &mut budget) else { continue };
         let mentions = |text: &str| text.split(|c: char| c.is_ascii() && !is_word(c as u8)).any(|w| named.contains_key(&(lang, w)));
         let incoming = mentions(&text);
         if !incoming && !text.split(|c: char| c.is_ascii() && !is_word(c as u8)).any(|w| wanted.contains_key(&(lang, w))) { continue; }
@@ -133,9 +143,9 @@ pub(super) fn extend(map: &mut Map, root: &Path, changes: &[Change], nodes: &[Ve
                     if !evidence(lang, &card.path, path, r, source) { continue; }
                     let slot = candidates.entry((at, r)).or_insert_with(|| {
                         remaining -= 1;
-                        Some(local(path, &x.name, x.line, &s))
+                        Some(local(&from_folder(&inside, path), &x.name, x.line, &s))
                     });
-                    if slot.as_ref().is_some_and(|prev| prev.path != path || prev.line != x.line) { *slot = None; }
+                    if slot.as_ref().is_some_and(|prev| prev.path != from_folder(&inside, path) || prev.line != x.line) { *slot = None; }
                 }
             }
             if !incoming || !mentions(&code[x.text.clone()]) { continue; }
@@ -165,13 +175,16 @@ pub(super) fn extend(map: &mut Map, root: &Path, changes: &[Change], nodes: &[Ve
                 }
             }
             for (at, line) in hits.into_iter().take(remaining) {
-                if map.users.iter().any(|u| u.to == at && u.path == path && u.name == x.name) { continue; }
+                if map.users.iter().zip(&user_paths).any(|(u, p)| u.to == at && p == path && u.name == x.name) { continue; }
                 let extra = map.checkout.entry(at).or_default();
                 let list = if x.test { &mut extra.tests } else { &mut extra.used_by };
-                list.push(local(path, &x.name, line, &s));
+                list.push(local(&from_folder(&inside, path), &x.name, line, &s));
                 remaining -= 1;
             }
         }
+    }
+    for (card, path) in map.cards.iter_mut().zip(shown) {
+        card.path = path;
     }
     for ((at, _), candidate) in candidates {
         let extra = map.checkout.entry(at).or_default();
@@ -183,7 +196,7 @@ pub(super) fn extend(map: &mut Map, root: &Path, changes: &[Change], nodes: &[Ve
     }
 }
 
-fn script_tests(s: &Side, defs: &mut Vec<Symbol>) {
+pub(super) fn script_tests(s: &Side, defs: &mut Vec<Symbol>) {
     let mut start = 0;
     for (i, line) in s.code.split(|b| *b == b'\n').enumerate() {
         let at = start + skip_space(line, 0);
@@ -192,8 +205,46 @@ fn script_tests(s: &Side, defs: &mut Vec<Symbol>) {
         if !matches!(w, "it" | "test") { continue; }
         let open = skip_space(&s.code, at + w.len());
         if s.code.get(open) != Some(&b'(') { continue; }
-        let name = s.text[open + 1..].split(',').next().unwrap_or("").trim().trim_matches(['\'', '"', '`']);
-        defs.push(Symbol { name: name.chars().take(100).collect(), sig: String::new(), line: (i + 1) as u32,
+        defs.push(Symbol { name: test_name(&s.text[open + 1..]), sig: String::new(), line: (i + 1) as u32,
             text: at..close(&s.code, open), head: open, test: true });
     }
+}
+
+/// The first argument of a test call: a string up to its closing quote, or whatever else is there.
+fn test_name(args: &str) -> String {
+    let args = args.trim_start();
+    let Some(quote @ ('\'' | '"' | '`')) = args.chars().next() else {
+        return args.split(',').next().unwrap_or("").trim().chars().take(100).collect();
+    };
+    let mut escaped = false;
+    args[1..].chars().take_while(|&c| {
+        let end = c == quote && !escaped;
+        escaped = c == '\\' && !escaped;
+        !end
+    }).take(100).collect()
+}
+
+/// A card's path as Git lists it. Cards name files from the session `folder`, or in full.
+fn in_repo(repo: &Path, folder: &Path, path: &str) -> String {
+    let file = Path::new(path);
+    // A full path may be spelled through a link, unlike `repo`.
+    let real = file.parent().filter(|_| file.is_absolute()).and_then(|dir| Some(dir.canonicalize().ok()?.join(file.file_name()?)));
+    let mut full = PathBuf::new();
+    for part in real.unwrap_or_else(|| folder.join(file)).components() {
+        if part == Component::ParentDir { full.pop(); } else { full.push(part); }
+    }
+    slashed(&full.strip_prefix(repo).unwrap_or(&full).to_string_lossy())
+}
+
+/// A repo path as the session in `folder` names it.
+fn from_folder(folder: &str, path: &str) -> String {
+    if folder.is_empty() { return path.to_owned(); }
+    match path.strip_prefix(folder).and_then(|p| p.strip_prefix('/')) {
+        Some(inside) => inside.to_owned(),
+        None => "../".repeat(folder.split('/').count()) + path,
+    }
+}
+
+fn slashed(path: &str) -> String {
+    if cfg!(windows) { path.replace('\\', "/") } else { path.to_owned() }
 }

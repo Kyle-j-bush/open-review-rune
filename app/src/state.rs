@@ -468,11 +468,12 @@ impl State {
         };
         self.diff_loading = true;
         let first = self.turns.first().map(|t| t.id.clone());
-        self.diff_job.request((ep, key, first), |(ep, key, first)| {
+        let folder = self.selected().map(|s| s.directory.clone()).unwrap_or_default();
+        self.diff_job.request((ep, key, first, folder), |(ep, key, first, folder)| {
             let loaded = match &key {
                 DiffKey::Working { session, directory } => working(&ep, session, directory, first.as_deref()),
                 DiffKey::Turns { session, from, to } => model::load_turn_diff(&ep, session, from, to)
-                    .map(|changes| prepare(session, changes)),
+                    .map(|changes| prepare(session, from_folder(changes, &folder))),
             };
             (key, loaded)
         });
@@ -1721,6 +1722,24 @@ fn prepare_history(session: &str, root: &str, activity: Activity, store: Option<
     (activity, prepare(session, patches), Loaded { extra, ..prepare(session, files) })
 }
 
+/// OpenCode names a diff's files from the top of the repo. The rest of the app, like the session's
+/// own edits, names them from its folder, which can be further down, and in full when outside it.
+fn from_folder(mut changes: Vec<Change>, directory: &str) -> Vec<Change> {
+    let directory = Path::new(directory);
+    // Through a symlink, only the real folder shows where it is in the repo.
+    let Ok(real) = directory.canonicalize() else { return changes };
+    let Some(top) = git_root(&real).filter(|top| *top != real) else { return changes };
+    // Name outside files the way the session's folder is spelled, when that leads to the same repo.
+    let repo = git_root(directory).filter(|repo| repo.canonicalize().is_ok_and(|r| r == top)).unwrap_or(top);
+    let folder = real.strip_prefix(top).unwrap_or(Path::new(""));
+    for change in &mut changes {
+        // By parts, so Windows gets its own separators.
+        let full = repo.join(Path::new(&change.file).components().collect::<PathBuf>());
+        change.file = full.strip_prefix(repo.join(folder)).unwrap_or(&full).to_string_lossy().into_owned();
+    }
+    changes
+}
+
 /// The files a snapshot of `root` leaves out: those in another checkout (a worktree, another
 /// project) and those Git ignores there.
 fn outside_snapshot(root: &Path, patches: &[Change]) -> HashSet<String> {
@@ -1763,7 +1782,8 @@ fn working(ep: &Endpoint, session: &str, directory: &str, first: Option<&str>) -
                 git_root(path.parent()?)?.to_str().map(str::to_owned)
             }).ok_or("No Git repository found in this session's edits")?;
     }
-    let mut loaded = prepare(&format!("git:{target}"), model::load_working_diff(ep, &target)?);
+    let changes = from_folder(model::load_working_diff(ep, &target)?, &target);
+    let mut loaded = prepare(&format!("git:{target}"), changes);
     loaded.repo = (target != directory).then_some(target);
     Ok(loaded)
 }
@@ -1857,6 +1877,35 @@ fn spawn_watcher(tx: Sender<Live>, nudged: Receiver<()>, wake: Waker, recorder: 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn diff_files_are_named_from_the_session_folder() -> std::io::Result<()> {
+        let root = std::env::current_dir()?.join("target").join(format!("test-folder-{}", std::process::id()));
+        std::fs::create_dir_all(root.join(".git"))?;
+        std::fs::create_dir_all(root.join("pkg/pkg"))?;
+        let named = |folder: &Path| {
+            let changes = ["pkg/gate.go", "pkg/pkg/gate.go", "web/pay.ts"].map(|file| Change {
+                file: file.into(), patch: "".into(), additions: 0, deletions: 0, status: model::Status::Modified, truncated: false,
+            });
+            from_folder(changes.to_vec(), &folder.to_string_lossy()).into_iter().map(|c| c.file).collect::<Vec<_>>()
+        };
+        let (top, inside) = (named(&root), named(&root.join("pkg")));
+        #[cfg(unix)]
+        {
+            // A link to the subfolder, from somewhere with no repo above it in its spelling.
+            let link = std::env::temp_dir().join(format!("test-folder-link-{}", std::process::id()));
+            std::os::unix::fs::symlink(root.join("pkg"), &link)?;
+            let linked = named(&link);
+            std::fs::remove_file(link)?;
+            assert_eq!(linked[..2], inside[..2]);
+            assert!(linked[2].ends_with("web/pay.ts") && Path::new(&linked[2]).is_absolute());
+        }
+        std::fs::remove_dir_all(&root)?;
+        assert_eq!(top, ["pkg/gate.go", "pkg/pkg/gate.go", "web/pay.ts"]);
+        let outside = root.join("web").join("pay.ts").to_string_lossy().into_owned();
+        assert_eq!(inside, ["gate.go", "pkg/gate.go", outside.as_str()]);
+        Ok(())
+    }
 
     #[test]
     fn changes_width_clamps_to_available_space() {

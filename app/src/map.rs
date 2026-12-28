@@ -838,14 +838,22 @@ fn last_byte(code: &[u8]) -> Option<u8> {
     code.iter().rev().find(|b| !b.is_ascii_whitespace()).copied()
 }
 
+fn ends_in_word(code: &[u8], words: &[&str]) -> bool {
+    let code = code.trim_ascii_end();
+    let start = code.iter().rposition(|b| !is_word(*b)).map_or(0, |i| i + 1);
+    words.iter().any(|w| &code[start..] == w.as_bytes())
+}
+
 /// Where a declaration's header stops: at its body, its `;`, or the end of the line it completes.
-fn header_end(code: &[u8], from: usize, lang: Lang) -> (usize, bool) {
+/// `func` says it's a Go function's header, where `interface{}` and `struct{}` are only types.
+fn header_end(code: &[u8], from: usize, lang: Lang, func: bool) -> (usize, bool) {
     let mut i = from;
     while i < code.len() {
         match code[i] {
             b'(' | b'[' => i = close(code, i),
             // `f(): { a: number } {` returns an object type.
             b'{' if lang == Lang::Script && last_byte(&code[..i]).is_some_and(|b| b":|&<,".contains(&b)) => i = close(code, i),
+            b'{' if func && ends_in_word(&code[..i], &["interface", "struct"]) => i = close(code, i),
             b'{' => return (i, true),
             b';' => return (i, false),
             b'\n' | b')' if lang == Lang::Go => return (i, false),
@@ -1107,7 +1115,7 @@ fn scan(s: &Side, lang: Lang, range: Range<usize>, owner: &str, test: bool, star
             i = skip_space(code, name_at + 1);
             while i < stop && is_word(code[i]) {
                 let base = word(code, i);
-                let (end, body) = header_end(code, i, lang);
+                let (end, body) = header_end(code, i, lang, false);
                 let last = if body { close(code, end) } else { end };
                 push(s, owner, base, i, end, last, test, starts, out);
                 i = skip_space(code, last + usize::from(code.get(last) == Some(&b';')));
@@ -1150,7 +1158,7 @@ fn scan(s: &Side, lang: Lang, range: Range<usize>, owner: &str, test: bool, star
             i = stop;
             continue;
         }
-        let (end, body) = header_end(code, after, lang);
+        let (end, body) = header_end(code, after, lang, lang == Lang::Go && w == "func");
         let base = match (lang, w) {
             (Lang::Rust, "impl") => {
                 let at = after_generics(&code[..end], name_at.min(end));
@@ -1434,6 +1442,78 @@ mod tests {
         let got: Vec<_> = map.users.iter().map(|u| (u.patch, u.name.as_str(), u.test, u.line, u.to)).collect();
         assert_eq!(got, [(0, "near", false, 9, (0, 0)), (0, "it_retries", true, 12, (0, 0)), (1, "far", false, 3, (0, 0))]);
         assert_eq!((map.cards.len(), map.other.len()), (1, 1));
+    }
+
+    #[test]
+    fn go_types_with_braces_are_not_a_function_body() {
+        let map = mapped(&[change("a.go", "@@ -0,0 +1,14 @@\n+func helper() {}\n+func a(x int) map[string]interface{} {\n+\thelper()\n+}\n+func b() <-chan struct{} {\n+\thelper()\n+}\n+func c() (x []interface {\n+}, y struct{ n int }) {\n+\thelper()\n+}\n+type T struct {\n+\tn int\n+}\n")]);
+        let mut got = uses(&map);
+        got.sort();
+        assert_eq!(got, [("a", "helper", Link::Added), ("b", "helper", Link::Added), ("c", "helper", Link::Added)]);
+        assert!(map.cards[0].items.iter().any(|i| i.change.name == "T"));
+    }
+
+    #[test]
+    fn test_names_are_read_to_their_closing_quote() {
+        let s = side("typescript", "it('adds a, b', () => {})\ntest(\n  \"say \\\"a, b\\\"\", run)\nit(name, run)\n".to_owned()).expect("a script");
+        let mut defs = Vec::new();
+        checkout::script_tests(&s, &mut defs);
+        assert_eq!(defs.iter().map(|d| d.name.as_str()).collect::<Vec<_>>(), ["adds a, b", "say \\\"a, b\\\"", "name"]);
+    }
+
+    #[test]
+    fn checkout_finds_callers_from_a_folder_inside_the_repo() -> std::io::Result<()> {
+        use std::{fs, process::Command};
+        let root = std::env::current_dir()?.join("target").join(format!("map-monorepo-test-{}", std::process::id()));
+        fs::create_dir_all(root.join("pkg"))?;
+        fs::create_dir_all(root.join("web"))?;
+        let git = |args: &[&str]| Command::new("git").current_dir(&root).args(args).status();
+        assert!(git(&["init", "-q"])?.success());
+        fs::write(root.join("pkg/gate.go"), "package pkg\nfunc Gate() {}\nfunc near() { Gate() }\n")?;
+        fs::write(root.join("pkg/user.go"), "package pkg\nfunc caller() {\n\tGate()\n}\n")?;
+        fs::write(root.join("pkg/billing.ts"), "export function charge() {}\n")?;
+        fs::write(root.join("web/pay.ts"), "import { charge } from '../pkg/billing';\nexport function pay() {\n  charge();\n}\n")?;
+        assert!(git(&["add", "."])?.success());
+        // Card paths are from the session folder, possibly by way of its parent, or absolute.
+        let absolute = root.join("pkg/").to_string_lossy().into_owned();
+        let maps: Vec<_> = ["", "../pkg/", &absolute].into_iter().map(|dir| {
+            let changes = [
+                change(&format!("{dir}gate.go"), "@@ -1,3 +1,3 @@\n package pkg\n-func Gate(n int) {}\n+func Gate() {}\n func near() { Gate() }\n"),
+                change(&format!("{dir}billing.ts"), "@@ -0,0 +1 @@\n+export function charge() {}\n"),
+            ];
+            let symbols: Vec<_> = changes.iter().map(|c| crate::symbols::changed_symbols(&c.file, &c.patch)).collect();
+            build_in(&changes, &symbols, Some(&root.join("pkg")))
+        }).collect();
+        fs::remove_dir_all(root)?;
+        for map in maps {
+            let used = |c| map.about((c, 0)).used_by.iter().map(|r| (r.name.clone(), r.path.rsplit('/').next().unwrap_or("").to_owned())).collect::<Vec<_>>();
+            assert_eq!(used(0), [("near".into(), "gate.go".into()), ("caller".into(), "user.go".into())]);
+            assert_eq!(map.about((0, 0)).used_by[1].path, "user.go");
+            assert_eq!(map.about((1, 0)).used_by[0].path, "../web/pay.ts");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn checkout_places_a_changed_file_outside_the_session_folder() -> std::io::Result<()> {
+        use std::{fs, process::Command};
+        let root = std::env::current_dir()?.join("target").join(format!("map-sibling-test-{}", std::process::id()));
+        fs::create_dir_all(root.join("pkg"))?;
+        fs::create_dir_all(root.join("web"))?;
+        let git = |args: &[&str]| Command::new("git").current_dir(&root).args(args).status();
+        assert!(git(&["init", "-q"])?.success());
+        fs::write(root.join("web/billing.ts"), "export function charge() {}\n")?;
+        fs::write(root.join("web/pay.ts"), "import { charge } from './billing';\nexport function pay() {\n  charge();\n}\n")?;
+        assert!(git(&["add", "."])?.success());
+        // A diff names a file outside the session folder in full.
+        let billing = root.join("web/billing.ts").to_string_lossy().into_owned();
+        let changes = [change(&billing, "@@ -0,0 +1 @@\n+export function charge() {}\n")];
+        let symbols: Vec<_> = changes.iter().map(|c| crate::symbols::changed_symbols(&c.file, &c.patch)).collect();
+        let map = build_in(&changes, &symbols, Some(&root.join("pkg")));
+        fs::remove_dir_all(root)?;
+        assert_eq!(map.about((0, 0)).used_by[0].path, "../web/pay.ts");
+        assert_eq!(map.cards[0].path, billing);
+        Ok(())
     }
 
     #[test]
