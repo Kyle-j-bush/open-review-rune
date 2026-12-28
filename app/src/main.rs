@@ -21,28 +21,33 @@ mod update;
 mod viewed;
 mod work;
 
-use rune::{App, AppSpec, ColorScheme, KeyEvent, Tx, Waker};
+use std::sync::OnceLock;
+
+use rune::{App, AppSpec, ColorScheme, KeyEvent, Tx, Waker, tooling::Args};
 
 use crate::state::State;
 use crate::viewed::Viewed;
 
-fn has_arg(names: &[&str]) -> bool {
-    std::env::args().any(|a| names.contains(&a.as_str()))
+fn launch_args() -> &'static Args {
+    static ARGS: OnceLock<Args> = OnceLock::new();
+    ARGS.get_or_init(Args::parse)
 }
 
 /// Captures never read or save local preferences or viewed marks.
-fn is_capture() -> bool {
-    has_arg(&["--scene", "--snap", "--tree", "--script"])
+fn is_capture(args: &Args) -> bool {
+    args.headless() || args.scene.is_some() || args.script.is_some() || args.trace.is_some()
 }
 
 fn setup(s: &mut State, waker: Waker) {
-    if !is_capture() {
+    let args = launch_args();
+    let capture = is_capture(args);
+    if !capture {
         s.check_for_update(waker.clone());
     }
     // Scenes are made-up data; everything else (including a live --snap) connects.
-    if !has_arg(&["--scene"]) {
+    if args.scene.is_none() {
         // A capture leaves nothing behind.
-        s.connect(waker, if is_capture() { None } else { recorder::store() });
+        s.connect(waker, if capture { None } else { recorder::store() });
     }
 }
 
@@ -90,7 +95,7 @@ fn main() {
         families: rune_theme_opencode::FAMILIES,
         ..AppSpec::without_init("Open Review", (1360.0, 860.0), ui::view)
     };
-    let capture = is_capture();
+    let capture = is_capture(launch_args());
     let viewed = if capture { Viewed::in_memory() } else { Viewed::load() };
     App::new(spec)
         // The title bar, menus and tooltips too, whatever the system is set to.
@@ -106,4 +111,28 @@ fn main() {
             state
         })
         .run();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn capture_args_disable_local_state() -> Result<(), rune::tooling::StartError> {
+        let capture = |args: &[&str]| {
+            Args::try_parse_from(args.iter().map(|a| (*a).to_owned()).collect())
+                .map(|(args, _)| is_capture(&args))
+        };
+        for (flag, value) in [
+            ("--scene", "demo"), ("--snap", "out.png"), ("--tree", "out.json"),
+            ("--video", "out.mp4"), ("--frames", "2"), ("--strip", "out.png"),
+            ("--html", "out.html"), ("--trace", "out.jsonl"), ("--script", "steps.json"),
+        ] {
+            assert!(capture(&[flag, value])?, "{flag}");
+        }
+        assert!(capture(&["--native", "--script", "steps.json"])?);
+        assert!(capture(&["--native", "--trace", "out.jsonl"])?);
+        assert!(!capture(&["--theme", "dark"])?);
+        Ok(())
+    }
 }
