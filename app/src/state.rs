@@ -868,7 +868,7 @@ impl State {
             return;
         }
         self.map.set_pick(symbol, tx);
-        if symbol.is_some() {
+        if self.map.pick.is_some() {
             self.show_pick(tx);
         } else if let Some(c) = self.changes.get(file) {
             self.map.reveal(&c.file, tx);
@@ -1002,7 +1002,7 @@ impl State {
             }
             // Its canvas is a different size now.
             if was != view {
-                self.fit_map(tx);
+                self.fit_map(false, tx);
             }
         }
         tx.instant();
@@ -1021,7 +1021,7 @@ impl State {
     /// The panes around the Map changed size: fit its cards to the new room once it's laid out.
     pub fn resized(&mut self, tx: &mut Tx) {
         if self.view() != View::Diff {
-            tx.after_presented(|s: &mut State, _, tx| s.fit_map(tx));
+            tx.after_presented(|s: &mut State, _, tx| s.fit_map(false, tx));
         }
     }
 
@@ -1034,10 +1034,14 @@ impl State {
         self.resized(tx);
     }
 
+    pub fn file_by_path(&self, path: &str) -> Option<usize> {
+        self.changes.iter().rposition(|c| c.file == path)
+    }
+
     /// Opens a file picked on the Map's overview or folder list: its links when it has any to
     /// draw, and the diff beside them. A file with no symbols can only open in the diff.
     pub fn open_from_map(&mut self, path: &str, tx: &mut Tx) {
-        let Some(file) = self.changes.iter().rposition(|c| c.file == path) else { return };
+        let Some(file) = self.file_by_path(path) else { return };
         let drawn = self.map.has_card(path);
         if drawn {
             self.map.set_focus(Some(path.to_owned()), tx);
@@ -1050,7 +1054,7 @@ impl State {
     /// Switches what the Map shows (the tabs above it).
     pub fn show_page(&mut self, page: crate::ui::map::Page, tx: &mut Tx) {
         self.map.set_page(page, tx);
-        self.fit_map(tx);
+        self.fit_map(false, tx);
     }
 
     /// `⇧ A`: the API review, opening the Map the way you last had it.
@@ -1064,8 +1068,12 @@ impl State {
         self.show(View::Map, tx);
     }
 
-    fn fit_map(&mut self, tx: &mut Tx) {
-        let current = self.changes.get(self.current_file()).map(|c| c.file.clone());
+    fn fit_map(&mut self, first: bool, tx: &mut Tx) {
+        let current = if first || self.target.is_some() || self.map.page() == Some(crate::ui::map::Page::Graph) {
+            self.changes.get(self.current_file()).map(|c| c.file.clone())
+        } else {
+            None
+        };
         self.map.fit(current, tx);
     }
 
@@ -1224,10 +1232,11 @@ impl State {
             changed = true;
             self.apply_activity(key, answer, Some(tx));
         }
+        let first_map = self.map.map.is_none();
         if self.map.poll(tx) {
             changed = true;
-            if self.map.needs_fit() {
-                self.fit_map(tx);
+            if first_map || self.map.needs_fit() {
+                self.fit_map(first_map, tx);
             }
         }
         self.pump();
@@ -1565,6 +1574,7 @@ impl State {
         self.changes = loaded.changes[range.clone()].to_vec();
         self.marks = loaded.marks[range.clone()].to_vec();
         self.symbols = loaded.symbols[range].to_vec();
+        self.map.changes_replaced();
         if self.map.open {
             self.request_map();
         }

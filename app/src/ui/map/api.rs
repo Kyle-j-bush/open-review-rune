@@ -9,7 +9,7 @@ use rune::{Color, El, GrowthSpec, ScrollSpec, TextHighlight, Tx, col, el, row, t
 use rune_kit::Kit;
 use rune_kit::diff::Side;
 
-use super::{is_here, plural, rail};
+use super::{is_here, jump_from_map, plural, rail};
 use crate::map::{At, Item, Map};
 use crate::state::State;
 use crate::symbols::Delta;
@@ -137,8 +137,8 @@ fn change_row(k: &Kit, t: &Tokens, at: At, path: &str, item: &Item, on: bool) ->
     if on {
         out = out.child(rail(t, 36.0));
     }
-    let (file, line, old_side) = (item.patch, c.line, c.old_side);
-    out.on_press(move |s: &mut State, tx: &mut Tx| s.jump_to_symbol(file, line, old_side, tx))
+    let to = (item.patch, c.line, c.old_side);
+    out.on_press(move |s: &mut State, tx: &mut Tx| jump_from_map(s, to, tx))
 }
 
 pub fn pane(s: &State, k: &Kit, t: &Tokens, map: Rc<Map>) -> El {
@@ -166,7 +166,7 @@ pub fn pane(s: &State, k: &Kit, t: &Tokens, map: Rc<Map>) -> El {
         .child(text("Callers may break").font(k.ty.small).color(t.text3).max_lines(1).shrink()
             .help("Read from public declarations; callers aren't checked"))
         .child(spacer()).children(unread);
-    let here = s.preview.is_none().then(|| (s.current_file(), s.current_line().map(|(_, at)| at)));
+    let here = (s.preview.is_none() && !s.map.stale).then(|| (s.current_file(), s.current_line().map(|(_, at)| at)));
     let (k, t, count) = (k.clone(), *t, lines.len());
     let keys = lines.clone();
     let rows = col().key("map-api-rows").w_full().growth(GrowthSpec::default()).virtual_rows(

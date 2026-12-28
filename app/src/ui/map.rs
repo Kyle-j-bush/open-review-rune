@@ -90,6 +90,8 @@ pub struct MapView {
     graph: NodeGraphState,
     /// Different cards are on the canvas, so the camera has to find them.
     unfitted: bool,
+    /// The retained map's patch indexes belong to a previous list of changes.
+    stale: bool,
     job: Latest<Map>,
 }
 
@@ -109,6 +111,7 @@ impl Default for MapView {
             notes: Rc::default(),
             graph: NodeGraphState::default(),
             unfitted: false,
+            stale: false,
             job: Latest::default(),
         }
     }
@@ -122,11 +125,17 @@ impl MapView {
     pub fn clear(&mut self) {
         self.job.cancel();
         self.map = None;
+        self.stale = false;
         self.focus = None;
         self.pick = None;
         self.preview = None;
         self.back = false;
         self.shown.clear();
+    }
+
+    pub fn changes_replaced(&mut self) {
+        self.job.cancel();
+        self.stale = self.map.is_some();
     }
 
     pub fn request(&mut self, changes: &[Change], symbols: &[Vec<SymbolChange>], root: Option<std::path::PathBuf>) {
@@ -144,6 +153,7 @@ impl MapView {
             Some((c, map.cards[c].items.iter().position(|i| i.change.name == name)?))
         });
         self.map = Some(Rc::new(map));
+        self.stale = false;
         self.draw(tx);
         true
     }
@@ -179,6 +189,9 @@ impl MapView {
     }
 
     pub fn item_at(&self, patch: usize, line: u32, old_side: bool) -> Option<At> {
+        if self.stale {
+            return None;
+        }
         self.map.as_ref()?.item_at(patch, line, old_side)
     }
 
@@ -189,6 +202,12 @@ impl MapView {
     /// Shows a symbol's details and its links, or none.
     pub fn set_pick(&mut self, pick: Option<At>, tx: &mut Tx) {
         if self.pick != pick {
+            // Following a symbol can move to a different group of linked files.
+            if self.focus.is_some() && let Some((c, _)) = pick
+                && !self.shown.contains(&c) && let Some(card) = self.map.as_ref().and_then(|m| m.cards.get(c))
+            {
+                self.set_focus(Some(card.path.clone()), tx);
+            }
             self.pick = pick;
             self.preview = None;
             self.draw(tx);
@@ -203,10 +222,6 @@ impl MapView {
     pub fn set_focus(&mut self, path: Option<String>, tx: &mut Tx) {
         let was = std::mem::replace(&mut self.focus, path);
         let back = was.filter(|_| self.page() != Some(Page::Graph));
-        if back.is_some() {
-            self.pick = None;
-            self.preview = None;
-        }
         self.draw(tx);
         self.fit(self.focus.clone(), tx);
         // Back on the overview or the list, at the file you came from.
@@ -233,8 +248,11 @@ impl MapView {
     /// Fits the cards to the canvas. Beside the diff they keep a readable size, and `current`
     /// stays in view when they don't all fit.
     pub fn fit(&mut self, current: Option<String>, tx: &mut Tx) {
+        if self.map.is_none() {
+            return;
+        }
         self.unfitted = false;
-        tx.read_layout("diff-pane", |s: &mut State, rect, tx| {
+        tx.read_layout("diff-pane", move |s: &mut State, rect, tx| {
             let pane = rect.map_or([800.0, 640.0], |[_, _, w, h]| [w, h]);
             let size = canvas_size(pane, &s.map);
             s.map.graph.measure_viewport(size, FIT_PAD, if s.map.beside { READ_SCALE } else { MIN_SCALE }, MAX_SCALE);
@@ -243,7 +261,7 @@ impl MapView {
                 // A page of rows opens at the top, or where you were in it.
                 if s.map.is_api() {
                     api::reveal(s, tx);
-                } else if let Some(path) = current.filter(|_| s.target.is_some()) {
+                } else if let Some(path) = current {
                     s.map.reveal(&path, tx);
                 }
             } else if s.map.beside {
@@ -253,8 +271,11 @@ impl MapView {
                     let first = s.map.shown.iter().min_by(|a, b| at(a)[0].total_cmp(&at(b)[0]).then(at(a)[1].total_cmp(&at(b)[1]))).unwrap_or(first).to_string();
                     s.map.graph.reveal_node(&first.into(), tx);
                 }
-                if let Some(path) = current {
-                    s.map.reveal(&path, tx);
+                let path = s.map.focus.as_ref().or(current.as_ref());
+                if let Some(c) = path.and_then(|path| s.map.map.as_ref()?.cards.iter().position(|card| &card.path == path))
+                    .filter(|c| s.map.shown.contains(c))
+                {
+                    s.map.graph.reveal_node(&c.to_string().into(), tx);
                 }
             }
         });
@@ -268,11 +289,15 @@ impl MapView {
         let was: Vec<String> = self.graph.nodes().iter().map(|n| n.title.clone()).collect();
         let focus = self.focus.as_ref().and_then(|p| map.cards.iter().position(|c| &c.path == p));
         self.focus = focus.map(|c| map.cards[c].path.clone());
-        self.shown = match focus {
-            Some(c) => std::iter::once(c).chain(map.neighbours(c)).collect(),
-            None if map.cards.len() <= CARD_LIMIT => (0..map.cards.len()).collect(),
-            None => Vec::new(),
+        self.shown = match (self.page(), focus) {
+            (Some(Page::Graph), Some(c)) => std::iter::once(c).chain(map.neighbours(c)).collect(),
+            (Some(Page::Graph), None) => (0..map.cards.len()).collect(),
+            _ => Vec::new(),
         };
+        if self.pick.is_some_and(|(c, _)| !self.shown.contains(&c)) {
+            self.pick = None;
+            self.preview = None;
+        }
         self.notes = Rc::new(self.shown.iter().map(|&c| (c, evidence(&map, c, focus == Some(c)))).collect());
         let camera = self.graph.viewport_snapshot();
         self.graph = graph(&map, &self.shown, &self.notes, focus, self.pick);
@@ -597,6 +622,24 @@ fn is_here(item: &Item, here: Option<Here>) -> bool {
     here.is_some_and(|(file, at)| item.patch == file && at.is_some_and(|at| at.line == c.line && c.old_side == (at.side == Side::Old)))
 }
 
+fn jump_from_map(s: &mut State, (file, line, old_side): (usize, u32, bool), tx: &mut Tx) {
+    if !s.map.stale {
+        s.jump_to_symbol(file, line, old_side, tx);
+    }
+}
+
+fn press_symbol(s: &mut State, at: At, (file, line, old_side): (usize, u32, bool), tx: &mut Tx) {
+    if s.map.stale {
+        return;
+    }
+    // In the Map alone the first press shows the details, the next one opens the diff.
+    if s.view() == View::Map && s.map.pick == Some(at) {
+        s.jump_to_symbol(file, line, old_side, tx);
+    } else {
+        s.explore(at, (file, line, old_side), tx);
+    }
+}
+
 fn item_row(k: &Kit, t: &Tokens, c: usize, i: usize, path: &str, item: &Item, on: bool) -> El {
     let slot = el().size(12.0, 16.0).center();
     let change = &item.change;
@@ -638,14 +681,7 @@ fn item_row(k: &Kit, t: &Tokens, c: usize, i: usize, path: &str, item: &Item, on
         out = out.child(rail(t, ROW_H));
     }
     let to = (item.patch, change.line, change.old_side);
-    out.on_press(move |s: &mut State, tx: &mut Tx| {
-        // In the Map alone the first press shows the details, the next one opens the diff.
-        if s.view() == View::Map && s.map.pick == Some((c, i)) {
-            s.jump_to_symbol(to.0, to.1, to.2, tx);
-        } else {
-            s.explore((c, i), to, tx);
-        }
-    })
+    out.on_press(move |s: &mut State, tx: &mut Tx| press_symbol(s, (c, i), to, tx))
 }
 
 fn quiet_row(k: &Kit, t: &Tokens, words: String) -> El {
@@ -673,18 +709,12 @@ fn note_row(k: &Kit, t: &Tokens, key: String, note: &LinkNote) -> El {
         .child(el().size(12.0, 16.0).center().child(text(sign).font(k.ty.ui_medium).color(ink)))
         .child(text(note.words()).font(k.ty.small).color(t.text2).max_lines(1))
         .child(text(note.name.clone()).font(k.ty.mono).color(if note.link == Link::Removed { t.text3 } else { t.text }).max_lines(1).shrink().elide_middle())
-        .on_press(move |s: &mut State, tx: &mut Tx| {
-            if s.view() == View::Map && s.map.pick == Some(at) {
-                s.jump_to_symbol(to.0, to.1, to.2, tx);
-            } else {
-                s.explore(at, to, tx);
-            }
-        })
+        .on_press(move |s: &mut State, tx: &mut Tx| press_symbol(s, at, to, tx))
 }
 
 #[allow(clippy::too_many_arguments)]
 fn card_el(k: &Kit, t: &Tokens, c: usize, card: &Card, notes: &Evidence, all: bool, current: bool, here: Option<Here>, pick: Option<usize>) -> El {
-    let patch = card.patch;
+    let path = card.path.clone();
     let (rows, more) = shown_rows(card, all, pick);
     // One selection: a symbol takes it from its file, as in Changes.
     let picked = pick.or_else(|| rows.iter().copied().find(|&i| current && is_here(&card.items[i], here)));
@@ -701,7 +731,11 @@ fn card_el(k: &Kit, t: &Tokens, c: usize, card: &Card, notes: &Evidence, all: bo
         // The folder takes only what the name leaves.
         .child(row().w(0.0).grow(1.0).shrink().child(text(dir.to_owned()).font(k.ty.small).color(t.text3).max_lines(1).shrink().elide_middle()))
         .child(counts(k, t, card.additions, card.deletions))
-        .on_press(move |s: &mut State, tx: &mut Tx| s.go_to_file(patch, tx));
+        .on_press(move |s: &mut State, tx: &mut Tx| {
+            if let Some(file) = s.file_by_path(&path) {
+                s.go_to_file(file, tx);
+            }
+        });
     let head = if on { head.child(rail(t, HEAD_H)) } else { head };
     // A removed file is an outline of what was there.
     let frame = col().w_full().h_full().radius(8.0).fill(t.list);
@@ -839,9 +873,14 @@ fn ref_row(k: &Kit, t: &Tokens, key: String, r: &Ref, preview: Option<&str>) -> 
         out = out.child(text("Not changed").font(k.ty.small).color(t.text3).max_lines(1));
     }
     let (at, to) = (r.at, (patch, r.line, r.old_side));
-    out.on_press(move |s: &mut State, tx: &mut Tx| match at {
-        Some(at) => s.explore(at, to, tx),
-        None => s.open_use(to.0, to.1, to.2, tx),
+    out.on_press(move |s: &mut State, tx: &mut Tx| {
+        if s.map.stale {
+            return;
+        }
+        match at {
+            Some(at) => s.explore(at, to, tx),
+            None => s.open_use(to.0, to.1, to.2, tx),
+        }
     })
 }
 
@@ -879,7 +918,7 @@ fn details(s: &State, k: &Kit, t: &Tokens, map: &Map, at: At, wide: bool) -> Opt
     head = head.child(spacer());
     if s.view() == View::Map {
         let to = (item.patch, change.line, change.old_side);
-        head = head.child(button(k, t, "map-details-open", "Show in diff").on_press(move |s: &mut State, tx: &mut Tx| s.jump_to_symbol(to.0, to.1, to.2, tx)));
+        head = head.child(button(k, t, "map-details-open", "Show in diff").on_press(move |s: &mut State, tx: &mut Tx| jump_from_map(s, to, tx)));
     }
     head = head.child(super::crumb_button(t, "map-details-close", &ic::CLOSE, "Close details  Esc").on_press(|s: &mut State, tx: &mut Tx| s.close_details(tx)));
     // A new symbol to read starts at the top.
@@ -1019,8 +1058,9 @@ pub fn pane(s: &State, area: [f32; 2], k: &Kit, t: &Tokens) -> El {
     let out = out.child(tabs(s, k, t, &map, page, wide));
     let foot = footer(k, t, &map);
     // Activity details hide the diff, and Changes drops its selection then too.
-    let here = s.preview.is_none().then(|| (s.current_file(), s.current_line().map(|(_, at)| at)));
-    let current = here.and_then(|(file, _)| s.changes.get(file)).map(|c| c.file.clone());
+    let file = s.preview.is_none().then(|| s.current_file());
+    let current = file.and_then(|i| s.changes.get(i)).map(|c| c.file.clone());
+    let here = file.filter(|_| !s.map.stale).map(|i| (i, s.current_line().map(|(_, at)| at)));
     match page {
         Page::Api => return out.child(api::pane(s, k, t, map)).child(foot),
         Page::Overview => return out.child(overview::pane(k, t, map, current, canvas_size(area, &s.map)[0])).child(foot),
@@ -1449,6 +1489,134 @@ mod tests {
             settle(&mut rt);
         }
         assert_eq!(rt.state.map.graph.world_to_screen([0.0, 0.0]), camera);
+    }
+
+    #[test]
+    fn resizing_keeps_the_focused_file_when_the_diff_is_elsewhere() {
+        let mut rt = opened(crate::fixture::linked_large, View::Both);
+        let path = rt.state.changes[1].file.clone();
+        rt.state.map.set_focus(Some(path.clone()), &mut Tx::default());
+        rt.invalidate();
+        settle(&mut rt);
+        assert_eq!(rt.state.current_file(), 0);
+        click(&mut rt, "sidebar-toggle");
+        for id in rt.core_mut().take_after_presented() {
+            rt.core_mut().answer_after_presented(id, rune::PresentedOutcome::Presented(None));
+        }
+        settle(&mut rt);
+        assert!(rt.state.sidebar_hidden);
+        assert_eq!(rt.state.map.focus.as_deref(), Some(path.as_str()));
+    }
+
+    #[test]
+    fn focusing_an_unrelated_card_clears_the_details() {
+        let mut rt = opened(crate::fixture::linked_large, View::Map);
+        let path = rt.state.changes[1].file.clone();
+        rt.state.map.set_focus(Some(rt.state.changes[0].file.clone()), &mut Tx::default());
+        let c = rt.state.map.shown[0];
+        rt.state.map.set_pick(Some((c, 0)), &mut Tx::default());
+        assert!(rt.state.map.pick.is_some());
+        rt.state.map.set_focus(Some(path), &mut Tx::default());
+        assert!(!rt.state.map.shown.contains(&c));
+        assert!(rt.state.map.pick.is_none());
+    }
+
+    #[test]
+    fn a_changes_symbol_jump_reveals_its_file_without_leaving_a_hidden_selection() {
+        for page in [Page::Overview, Page::Folders] {
+            let mut rt = opened(crate::fixture::linked_large, View::Both);
+            let path = &rt.state.changes[59].file;
+            let (list, entry) = if page == Page::Overview {
+                ("map-overview", tile(&rt, path))
+            } else {
+                let c = card(&rt, "handler_59.rs");
+                let map = rt.state.map.map.as_ref().unwrap();
+                let line = list_lines(map).iter().position(|l| matches!(l, Line::File(at) if *at == c)).unwrap();
+                click(&mut rt, "map-page-folders");
+                ("map-list", format!("map-line-{line}"))
+            };
+            let visible = |rt: &rune::Runtime<State>| {
+                let [_, top, _, height] = rect(rt, list);
+                rt.presented(&entry).is_some_and(|([_, y, _, h], _)| y >= top && y + h <= top + height)
+            };
+            assert!(!visible(&rt), "the file starts outside {page:?}");
+            press(&mut rt, text_key("M"));
+            let (x, y) = rt.find("file-list-None").unwrap();
+            rt.wheel(x, y, -1_000_000.0);
+            settle(&mut rt);
+            click(&mut rt, "symbol-59-0");
+            assert_eq!(rt.state.current_line().map(|(file, _)| file), Some(59));
+            assert_eq!(rt.state.map.page(), Some(page));
+            assert!(rt.state.map.pick.is_none());
+            assert!(visible(&rt), "the file is visible in {page:?}");
+            press(&mut rt, rune::Key::Escape);
+            assert_eq!(rt.state.view(), View::Diff);
+        }
+    }
+
+    #[test]
+    fn the_first_overview_opens_at_the_current_file() {
+        let mut s = State::new(crate::viewed::Viewed::in_memory());
+        crate::fixture::linked_large(&mut s);
+        let mut rt = rune::Runtime::new(s, crate::ui::view, (960.0, 560.0), rune::Env { system_dark: false, scale: 1.0 });
+        settle(&mut rt);
+        for _ in 0..48 {
+            click(&mut rt, "next-file");
+        }
+        assert_eq!(rt.state.current_file(), 48);
+        click(&mut rt, "view-map");
+        assert!(rt.state.map.map.is_none());
+        for _ in 0..3 {
+            settle(&mut rt);
+        }
+        rt.poll = Some(|s, _, tx| s.poll(tx));
+        let start = std::time::Instant::now();
+        while rt.state.map.map.is_none() {
+            assert!(start.elapsed().as_secs() < 5, "map did not load");
+            rt.frame(FRAME);
+            std::thread::yield_now();
+        }
+        settle(&mut rt);
+        let tile = tile(&rt, &rt.state.changes[48].file);
+        let [_, y, _, h] = rect(&rt, &tile);
+        let [_, top, _, height] = rect(&rt, "map-overview");
+        assert!(y >= top && y + h <= top + height);
+    }
+
+    #[test]
+    fn stale_map_rows_cannot_jump_to_a_replacement_patch() {
+        let mut rt = opened(crate::fixture::linked, View::Both);
+        let (c, i) = at(&rt, "client.rs", "Client::send_with_retry");
+        let patch = rt.state.map.map.as_ref().unwrap().cards[c].items[i].patch;
+        let mut changes = rt.state.changes.clone();
+        changes.swap(0, patch);
+        rt.state.show_changes(rt.state.diff_key().unwrap(), changes);
+        rt.state.map.graph.reveal_node(&c.to_string().into(), &mut Tx::default());
+        rt.invalidate();
+        settle(&mut rt);
+        click(&mut rt, &format!("map-item-{c}-{i}"));
+        assert!(rt.state.current_line().is_none(), "the stale symbol location must not be used");
+        click(&mut rt, &format!("map-card-{c}"));
+        assert_eq!(rt.state.changes[rt.state.current_file()].file, "src/net/client.rs");
+        let (_, removed) = at(&rt, "client.rs", "Client::send_once");
+        press(&mut rt, text_key("A"));
+        click(&mut rt, &format!("api-{c}-{removed}"));
+        assert!(rt.state.current_line().is_none(), "the API review must not use a stale location either");
+    }
+
+    #[test]
+    fn stale_overview_tiles_keep_viewed_with_the_right_file() {
+        let mut rt = opened(crate::fixture::linked_large, View::Map);
+        let mut changes = rt.state.changes.clone();
+        changes.swap(0, 1);
+        rt.state.show_changes(rt.state.diff_key().unwrap(), changes);
+        rt.state.mark_viewed_quietly(0);
+        rt.invalidate();
+        settle(&mut rt);
+        let tree = rt.accessibility_tree();
+        let viewed: Vec<_> = tree.nodes.iter().filter_map(|(_, node)| node.label())
+            .filter(|label| label.ends_with(", viewed")).collect();
+        assert_eq!(viewed, ["src/service_00/handler_01.rs, Modified, 3 added, 2 removed, API risk, viewed"]);
     }
 
     #[test]
