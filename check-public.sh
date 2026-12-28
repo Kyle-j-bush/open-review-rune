@@ -17,9 +17,11 @@ if [ -n "$big" ]; then
   fail=1
 fi
 
-personal='/Users/[A-Za-z0-9._-]+|/home/[A-Za-z0-9._-]+/|[A-Za-z]:\\\\Users\\\\[A-Za-z0-9._-]+|ses_[A-Za-z0-9]{20,}|gh[opsu]_[A-Za-z0-9]{30,}|sk-[A-Za-z0-9_-]{20,}|[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}'
-allowed='(/Users/|/home/|\\\\Users\\\\)(me|you|example)([/\\" ]|$)|@example\.(com|org|net)|@users\.noreply\.github\.com|git@github\.com'
-found=$(git grep --cached -nIE "$personal" -- . ':!check-public.sh' | grep -vE "$allowed" || true)
+home='(/Users/|/home/|[A-Za-z]:[\\]{1,2}Users[\\]{1,2})'
+personal="${home}"'[A-Za-z0-9._-]+|ses_[A-Za-z0-9]{20,}|gh[oprsu]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{30,}|sk-[A-Za-z0-9_-]{20,}|[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}'
+allowed="^.*:[0-9]+:(${home}"'(me|you|example)|[^@]+@(example\.(com|org|net)|users\.noreply\.github\.com)|git@github\.com)$'
+matches=$(git grep --cached --no-color -noIE "$personal" -- . ':!check-public.sh') || [ "$?" -eq 1 ]
+found=$(printf '%s\n' "$matches" | grep -vE "^$|$allowed") || [ "$?" -eq 1 ]
 if [ -n "$found" ]; then
   echo "Personal details (use a placeholder such as /Users/me or ses_1):" >&2
   echo "$found" >&2
