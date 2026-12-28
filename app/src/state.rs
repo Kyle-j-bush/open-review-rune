@@ -3,7 +3,7 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::time::{Duration, Instant};
 
 use rune::{Key, KeyEvent, Latest, Tx, WakeKey, Waker};
@@ -191,6 +191,8 @@ pub struct State {
     pub conn: Conn,
     pub sessions: Vec<Session>,
     pub sessions_error: Option<String>,
+    /// A session list has arrived since connecting with nothing to show, so an empty one is real.
+    pub sessions_loaded: bool,
     pub session: Option<String>,
     pub turns: Vec<Turn>,
     /// Which session `turns` belong to; differs from `session` while its turns load.
@@ -258,6 +260,8 @@ pub struct State {
     diff_job: Latest<(DiffKey, Answer<Loaded>)>,
     activity_job: Latest<(ActKey, Answer<History>)>,
     live: Option<Receiver<Live>>,
+    /// Asks the watcher to try the connection now.
+    nudge: Option<Sender<()>>,
 }
 
 impl State {
@@ -266,6 +270,7 @@ impl State {
             conn: Conn::Searching,
             sessions: Vec::new(),
             sessions_error: None,
+            sessions_loaded: false,
             session: None,
             turns: Vec::new(),
             turns_for: None,
@@ -315,6 +320,7 @@ impl State {
             diff_job: Latest::default(),
             activity_job: Latest::default(),
             live: None,
+            nudge: None,
         }
     }
 
@@ -383,7 +389,9 @@ impl State {
         self.map.set_waker(waker.clone());
         let (tx, rx) = channel();
         self.live = Some(rx);
-        spawn_watcher(tx, waker, record.and_then(crate::recorder::start));
+        let (nudge, nudged) = channel();
+        self.nudge = Some(nudge);
+        spawn_watcher(tx, nudged, waker, record.and_then(crate::recorder::start));
     }
 
     pub fn check_for_update(&mut self, waker: Waker) {
@@ -499,7 +507,8 @@ impl State {
         }
         let key = self.act_key()?;
         let held = self.activity_for.as_ref()?;
-        (held.session == key.session && self.activity_error.is_none()).then_some(self.activity.as_ref()).flatten()
+        // A failed load replaces it with the error, except while OpenCode is away: that is the reason.
+        (held.session == key.session && (self.activity_error.is_none() || self.down().is_some())).then_some(self.activity.as_ref()).flatten()
     }
 
     /// True while an older timeline stands in for the one loading.
@@ -545,8 +554,40 @@ impl State {
         self.apply_activity(key, Ok(answer), None);
     }
 
-    /// The session is busy and the selection includes its latest turn.
+    /// The first session list is on its way.
+    pub fn sessions_loading(&self) -> bool {
+        matches!(self.conn, Conn::Live(_)) && !self.sessions_loaded && self.sessions_error.is_none()
+    }
+
+    /// Why OpenCode can't be reached, while it can't.
+    pub fn down(&self) -> Option<&str> {
+        match &self.conn {
+            Conn::Down(why) => Some(why),
+            _ => None,
+        }
+    }
+
+    /// The last refresh of the timeline on screen failed, so it may be out of date.
+    pub fn refresh_error(&self) -> Option<&str> {
+        self.shown_activity()?;
+        if self.down().is_some() && self.activity_is_stale() {
+            return None; // Already labelled as the earlier timeline.
+        }
+        self.activity_error.as_deref().or(self.turns_error.as_deref())
+    }
+
+    /// Why the selected session's turns couldn't load, while there are none to show.
+    pub fn turns_failed(&self) -> Option<&str> {
+        self.turns_error.as_deref().filter(|_| !self.turns_ready())
+    }
+
+    /// The session is busy, the selection includes its latest turn, and OpenCode is there to say so.
     pub fn live_now(&self) -> bool {
+        self.down().is_none() && self.busy_on_latest()
+    }
+
+    /// Like [`State::live_now`], going by what was last heard.
+    pub fn busy_on_latest(&self) -> bool {
         let latest = self.turns.len().checked_sub(1);
         let on_latest = match self.source {
             Source::Turns(a, b) => latest == Some(a.max(b)),
@@ -597,6 +638,9 @@ impl State {
     /// Reloads everything (the `r` key, and each time the connection comes up).
     pub fn reload(&mut self) {
         self.dirty = Dirty { sessions: true, turns: true, diff: true, activity: true };
+        if self.down().is_some() && let Some(nudge) = &self.nudge {
+            let _ = nudge.send(()); // Don't sit out the watcher's backoff.
+        }
     }
 
     /// Starts the refreshes events asked for, one at a time per kind.
@@ -1182,6 +1226,19 @@ impl State {
         for message in messages {
             match message {
                 Live::Up(ep) => {
+                    // What the last connection was still fetching doesn't answer for this one.
+                    self.sessions_job.cancel();
+                    self.turns_job.cancel();
+                    self.diff_job.cancel();
+                    self.activity_job.cancel();
+                    self.turns_error = None;
+                    self.diff_error = None;
+                    self.activity_error = None;
+                    // With nothing to show, the last server's answer says nothing about this one.
+                    if self.sessions.is_empty() {
+                        self.sessions_loaded = false;
+                        self.sessions_error = None;
+                    }
                     self.conn = Conn::Live(ep);
                     self.reload();
                 }
@@ -1285,6 +1342,7 @@ impl State {
                 let before = self.diff_key();
                 self.sessions = sessions;
                 self.sessions_error = None;
+                self.sessions_loaded = true;
                 if self.selected().is_none() {
                     self.clear_session();
                     if let Some(first) = self.sessions.first().map(|s| s.id.clone()) {
@@ -1630,8 +1688,25 @@ fn working(ep: &Endpoint, session: &str, directory: &str, first: Option<&str>) -
     Ok(loaded)
 }
 
+/// Waits `seconds` before the next try, less if a nudge comes (even one sent during the last try) or
+/// `changed` says the registration did. True when cut short; None once the app has quit.
+fn back_off(nudged: &Receiver<()>, seconds: u64, mut changed: impl FnMut() -> bool) -> Option<bool> {
+    for _ in 0..seconds / 2 {
+        match nudged.recv_timeout(Duration::from_secs(2)) {
+            Ok(()) => {
+                while nudged.try_recv().is_ok() {} // Several presses are one try.
+                return Some(true);
+            }
+            Err(RecvTimeoutError::Timeout) if changed() => return Some(true),
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => return None,
+        }
+    }
+    Some(false)
+}
+
 /// Watches for OpenCode until the app quits: finds it, streams its events, and retries when it goes away.
-fn spawn_watcher(tx: Sender<Live>, wake: Waker, recorder: Option<Sender<Event>>) {
+fn spawn_watcher(tx: Sender<Live>, nudged: Receiver<()>, wake: Waker, recorder: Option<Sender<Event>>) {
     let spawned = std::thread::Builder::new().name("opencode-watch".into()).spawn(move || {
         let send = |message: Live| {
             let ok = tx.send(message).is_ok();
@@ -1687,12 +1762,10 @@ fn spawn_watcher(tx: Sender<Live>, wake: Waker, recorder: Option<Sender<Event>>)
             }
             let wait = delay;
             delay = (delay * 2).min(30);
-            for _ in 0..wait / 2 {
-                std::thread::sleep(Duration::from_secs(2));
-                if client::discover() != registration {
-                    delay = 2;
-                    break;
-                }
+            match back_off(&nudged, wait, || client::discover() != registration) {
+                Some(true) => delay = 2,
+                Some(false) => {}
+                None => return, // The app has quit.
             }
         }
     });
@@ -2047,6 +2120,96 @@ mod tests {
         s.apply_turns("ses_1", Err("boom".into()));
         assert_eq!(s.turns_error.as_deref(), Some("boom"));
         assert!(!s.turns_ready());
+    }
+
+    #[test]
+    fn a_dropped_connection_ends_live_but_keeps_what_was_loaded() {
+        let mut s = with_session();
+        s.sessions[0].busy = true;
+        s.apply_turns("ses_1", Ok(turns(2)));
+        assert!(s.live_now());
+        s.conn = Conn::Down("OpenCode is not running".into());
+        assert!(!s.live_now() && s.busy_on_latest());
+        assert_eq!(s.turns.len(), 2);
+    }
+
+    #[test]
+    fn reload_while_down_asks_the_watcher_to_try_now() {
+        let (nudge, nudged) = channel();
+        let mut s = with_session();
+        s.nudge = Some(nudge);
+        s.reload();
+        assert!(nudged.try_recv().is_err());
+        s.conn = Conn::Down("OpenCode is not running".into());
+        s.reload();
+        assert!(nudged.try_recv().is_ok());
+    }
+
+    #[test]
+    fn a_nudge_sent_during_an_attempt_cuts_the_next_wait_short() {
+        let (nudge, nudged) = channel();
+        nudge.send(()).unwrap();
+        nudge.send(()).unwrap();
+        assert_eq!(back_off(&nudged, 30, || false), Some(true));
+        assert!(nudged.try_recv().is_err(), "two presses are one try");
+        drop(nudge);
+        assert_eq!(back_off(&nudged, 30, || false), None);
+    }
+
+    #[test]
+    fn an_answer_still_coming_from_the_last_connection_is_dropped() {
+        let (tx, rx) = channel();
+        let mut s = State::new(Viewed::in_memory());
+        s.live = Some(rx);
+        s.sessions_job.request((), |()| Err("old server".into()));
+        while s.sessions_job.is_pending() {
+            std::thread::yield_now();
+        }
+        tx.send(Live::Up(Endpoint::local("http://127.0.0.1:1".into()))).unwrap();
+        s.drain_live();
+        assert!(s.sessions_job.take().is_none() && s.sessions_loading());
+    }
+
+    #[test]
+    fn a_new_turn_that_fails_to_load_in_an_outage_keeps_the_earlier_timeline() {
+        let (tx, rx) = channel();
+        let mut s = State::new(Viewed::in_memory());
+        crate::fixture::demo(&mut s);
+        s.live = Some(rx);
+        s.source = Source::Turns(1, 1);
+        let key = s.act_key().unwrap();
+        // The request's failure can be heard before or after the watcher's.
+        s.apply_activity(key.clone(), Err("refused".into()), None);
+        tx.send(Live::Down("OpenCode is not running".into())).unwrap();
+        s.drain_live();
+        assert!(s.activity_is_stale() && s.refresh_error().is_none());
+        s.apply_activity(key, Err("refused".into()), None);
+        assert!(s.activity_is_stale() && s.refresh_error().is_none());
+        tx.send(Live::Up(Endpoint::local("http://127.0.0.1:1".into()))).unwrap();
+        s.drain_live();
+        assert!(s.activity_error.is_none() && s.activity_is_stale(), "held until the new answer");
+    }
+
+    #[test]
+    fn sessions_are_loading_until_the_first_list_arrives() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut s = State::new(Viewed::in_memory());
+        s.live = Some(rx);
+        let up = || Live::Up(Endpoint::local("http://127.0.0.1:1".into()));
+        tx.send(up()).unwrap();
+        s.drain_live();
+        assert!(s.sessions_loading());
+        s.apply_sessions(Err("boom".into()));
+        assert!(!s.sessions_loading(), "the error shows instead");
+        s.apply_sessions(Ok(vec![]));
+        assert!(!s.sessions_loading(), "an empty list is real once it has arrived");
+        tx.send(up()).unwrap();
+        s.drain_live();
+        assert!(s.sessions_loading(), "another server with nothing to show yet");
+        s.apply_sessions(Err("boom".into()));
+        tx.send(up()).unwrap();
+        s.drain_live();
+        assert!(s.sessions_loading() && s.sessions_error.is_none(), "an old error doesn't outlive its connection");
     }
 
     #[test]

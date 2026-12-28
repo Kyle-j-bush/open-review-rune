@@ -203,13 +203,16 @@ Graph links come from the selected patches. Symbol details also look for callers
 
 | State | Where | Shows |
 | --- | --- | --- |
-| Not connected | whole window when there are no sessions to show | Plug glyph · "Looking for OpenCode", "OpenCode not running" or "Can't reach OpenCode" · "Checking every 2s" · raw detail when available |
+| Not connected | whole window when there are no sessions to show | Plug glyph · "Looking for OpenCode", "OpenCode not running" or "Can't reach OpenCode" · "Checking every 2s" · raw detail when available · a toolbar-high strip at the top moves the window |
+| Loading sessions | whole window until the first session list arrives | Plug glyph · "Loading sessions" |
+| Connection lost | strip above the hint bar, content stays | "OpenCode not running, checking every 2s" (or "Can't reach OpenCode, …", reason in help); `r` tries at once; anything not yet loaded reads "Waiting for OpenCode"; a timeline held from the previous turn stays, under "Earlier timeline, waiting for OpenCode"; a turn that was running reads "Last seen running" and nothing ticks or pulses |
+| Refresh failed | header and Activity, timeline stays | "Out of date" · "Refresh failed, may be out of date" · button "Retry" |
 | Loading | the affected pane | "Loading turns", "Loading activity" or "Loading changes"; keep the last timeline on screen when loading another for the same session |
 | No sessions | review area | "No sessions yet" |
 | Empty session | Turn menu and Activity | "No turns yet" |
 | No changes | files pane | "No uncommitted changes", "No recorded changes in this turn" or "No recorded changes in these turns" |
 | No session selected | files pane | "Select a session" |
-| Error | the affected pane | "Couldn't load changes", "Couldn't load activity", "Couldn't load turns" or "Couldn't load sessions" · button "Retry" · up to 2 lines of mono tertiary detail |
+| Error | the affected pane | "Couldn't load changes", "Couldn't load activity", "Couldn't load turns" or "Couldn't load sessions" · button "Retry" · up to 2 lines of mono tertiary detail. Turns that never loaded also say so, with Retry, in the header, Activity and Changes |
 | Large diff (truncated) | diff file header | "Truncated" badge · help "OpenCode sent part of this file" |
 | No symbols (outline on) | top of the Changes list | "No changed functions or types found", 12 / 400 tertiary, 20 px row, text at x = 8. Only when there are changed files but none have symbols; a file with none just has no rows under it, and files in languages it can't read need no note |
 | Partial patch (outline on) | first row under a truncated file with symbols, above its symbols | "From the part OpenCode sent", 12 / 400 tertiary, 20 px, at x = 32; the guide runs through it |
